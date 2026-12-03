@@ -87,6 +87,7 @@ fun TransferResultCard(
     onExportAll: () -> Unit = { onExportFile() },
     onShareAll: () -> Unit = { onShareFile() },
     onOpenFolder: ((String?) -> Unit)? = null,
+    onSendMoreFiles: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val haptics = dev.glide.designsystem.GlideTheme.haptics
@@ -115,6 +116,7 @@ fun TransferResultCard(
                 onExportAll = onExportAll,
                 onShareAll = onShareAll,
                 onOpenFolder = onOpenFolder,
+                onSendMoreFiles = onSendMoreFiles,
                 modifier = modifier
             )
         }
@@ -152,6 +154,7 @@ private fun CompletedResultCard(
     onExportAll: () -> Unit = { onExportFile() },
     onShareAll: () -> Unit = { onShareFile() },
     onOpenFolder: ((String?) -> Unit)? = null,
+    onSendMoreFiles: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isReceiver = state.role == DeviceRole.Receiver
@@ -418,6 +421,16 @@ private fun CompletedResultCard(
                     )
                 }
             }
+            if (!isReceiver && onSendMoreFiles != null) {
+                OutlinedButton(
+                    onClick = onSendMoreFiles,
+                    shape = PrimaryButtonShape,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
+                        contentDescription = "Send more files"
+                    }
+                ) { Text("Send more files") }
+            }
+
             Button(
                 onClick = onBack,
                 shape = PrimaryButtonShape,

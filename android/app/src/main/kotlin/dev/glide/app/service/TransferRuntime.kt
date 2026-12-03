@@ -4,7 +4,9 @@ import android.content.Context
 import dev.glide.app.discovery.ProductionDiscoveryController
 import dev.glide.app.diagnostics.AndroidTransferDiagnosticsObserver
 import dev.glide.app.lan.LanReceiverRuntimeState
+import dev.glide.app.lan.LanSenderHostState
 import dev.glide.app.lan.ProductionLanController
+import dev.glide.transport.lan.discovery.DiscoveredHotspotHost
 import dev.glide.app.ui.discovery.BlockedReason
 import dev.glide.app.ui.discovery.DeviceType
 import dev.glide.app.ui.discovery.DiscoveredPeer
@@ -148,6 +150,42 @@ class TransferRuntime private constructor(
     val lanReceiverState: StateFlow<LanReceiverRuntimeState> =
         lanController?.receiverState ?: _fallbackLanReceiverState.asStateFlow()
 
+    private val _fallbackLanSenderHostState =
+        MutableStateFlow<LanSenderHostState>(LanSenderHostState.Idle)
+    val lanSenderHostState: StateFlow<LanSenderHostState> =
+        lanController?.senderHostState ?: _fallbackLanSenderHostState.asStateFlow()
+
+    private val _fallbackHotspotHosts =
+        MutableStateFlow<List<DiscoveredHotspotHost>>(emptyList())
+    val discoveredHotspotHosts: StateFlow<List<DiscoveredHotspotHost>> =
+        lanController?.discoveredHotspotHosts ?: _fallbackHotspotHosts.asStateFlow()
+
+    fun startHotspotBleScan(): Boolean = lanController?.startHotspotBleScan() ?: false
+
+    fun stopHotspotBleScan() {
+        lanController?.stopHotspotBleScan()
+    }
+
+    fun pauseNearbyDiscoveryForConnection() {
+        discoveryController?.pauseDiscoveryTimerForConnection()
+    }
+
+    fun prepareForNewTransfer(initialPairingState: PairingUiState = PairingUiState.Idle) {
+        synchronized(lock) {
+            if (_isSessionActive.value) return
+            pendingVerifiedPeer = null
+            _trustState.value = _trustState.value.copy(pendingEnrollment = null)
+            _transferState.value = TransferUiState.Idle
+            _autoSaveStatus.value = ExportUiStatus.Idle
+            _autoSavedItemIds.value = emptySet()
+            statePresenter.reset()
+            _pairingState.value = initialPairingState
+        }
+    }
+
+    suspend fun fetchHotspotInvitationViaBle(deviceAddress: String): String? =
+        lanController?.fetchHotspotInvitationViaBle(deviceAddress)
+
     private val _onlineLanPeers = MutableStateFlow<List<DiscoveredPeer>>(emptyList())
     val onlineLanPeers: StateFlow<List<DiscoveredPeer>> = _onlineLanPeers.asStateFlow()
     private val lanPeerDiscoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -230,8 +268,10 @@ class TransferRuntime private constructor(
             pairingSuccessCallback = null
             trustObservationJob?.cancel()
             trustObservationJob = null
-            pendingVerifiedPeer = null
-            _trustState.value = _trustState.value.copy(pendingEnrollment = null)
+            if (coordinatorToStop?.state?.value?.phase != SessionPhase.Completed) {
+                pendingVerifiedPeer = null
+                _trustState.value = _trustState.value.copy(pendingEnrollment = null)
+            }
 
             if (coordinatorToStop != null) {
                 captureTerminalSnapshot(coordinatorToStop)
@@ -446,6 +486,10 @@ class TransferRuntime private constructor(
                 startNearbySenderPairing(command)
             is TransferRuntimeCommand.StartLanSenderPairing ->
                 startLanSenderPairing(command)
+            is TransferRuntimeCommand.StartLanSenderHost ->
+                startLanSenderHost(command)
+            TransferRuntimeCommand.StopLanSenderHost ->
+                stopLanSenderHost()
             is TransferRuntimeCommand.StartTrustedSender ->
                 startTrustedSender(command)
             is TransferRuntimeCommand.StartLanReceiverPairing ->
@@ -489,6 +533,75 @@ class TransferRuntime private constructor(
         }
     }
 
+    private fun startLanSenderHost(
+        command: TransferRuntimeCommand.StartLanSenderHost
+    ): Boolean {
+        if (_isSessionActive.value) {
+            return failPairing("Device is busy", "Finish the current transfer, then try again.")
+        }
+        val controller = lanController ?: return failPairing(
+            "LAN unavailable",
+            "Production LAN transport is unavailable."
+        )
+        val scope = synchronized(lock) { serviceScope } ?: return failPairing(
+            "Transfer service unavailable",
+            "Foreground transfer service is not attached."
+        )
+        val prepared = SelectedTransferStore.get(command.selectionId) ?: return failPairing(
+            "Selection unavailable",
+            "The selected files are no longer available. Choose them again."
+        )
+        if (prepared.batch.items.isEmpty() || prepared.sourceMap.isEmpty()) {
+            return failPairing(
+                "Selection unavailable",
+                "No selected files are available for transfer."
+            )
+        }
+
+        // Stop Nearby Wi-Fi discovery so single-radio devices never trigger OEM SoftAP teardown.
+        discoveryController?.stopDiscovery()
+        discoveryController?.stopAdvertising()
+        stopLanPeerDiscovery()
+        clearPairingBinding()
+        prepareForNewTransfer(PairingUiState.Idle)
+
+        return controller.startSenderHotspotHost(
+            ownerScope = scope,
+            localDeviceName = command.localDeviceName,
+            onConnected = { transport, peer ->
+                _pairingState.value = PairingUiState.Connected(peer)
+                val started = startSender(
+                    TransferRuntimeCommand.StartSender(
+                        selectionId = command.selectionId,
+                        transport = transport,
+                        peerId = peer.id,
+                        peerDisplayName = peer.displayName,
+                        localDisplayName = command.localDeviceName
+                    )
+                )
+                if (!started) {
+                    failPairing(
+                        "Transfer could not start",
+                        "The selected files became unavailable after hotspot connection."
+                    )
+                    terminalCallback?.invoke()
+                }
+            },
+            onFailure = { reason ->
+                failPairing("Hotspot connection failed", reason)
+            }
+        )
+    }
+
+    private fun stopLanSenderHost(): Boolean {
+        val controller = lanController ?: return false
+        controller.stopSenderHotspotHost()
+        if (!_isSessionActive.value) {
+            _pairingState.value = PairingUiState.Idle
+        }
+        return true
+    }
+
     private fun startLanSenderPairing(
         command: TransferRuntimeCommand.StartLanSenderPairing
     ): Boolean {
@@ -516,10 +629,12 @@ class TransferRuntime private constructor(
         clearPairingBinding()
 
         val peerId = PeerId("lan-${command.invitation.invitationId}")
-        _pairingState.value = PairingUiState.Connecting(
-            peerId = peerId,
-            peerName = command.invitation.name,
-            deviceType = DeviceType.fromDeviceName(command.invitation.name)
+        prepareForNewTransfer(
+            PairingUiState.Connecting(
+                peerId = peerId,
+                peerName = command.invitation.name,
+                deviceType = DeviceType.fromDeviceName(command.invitation.name)
+            )
         )
 
         return controller.startSender(
@@ -585,10 +700,12 @@ class TransferRuntime private constructor(
         discoveryController?.stopDiscovery()
         discoveryController?.stopAdvertising()
         clearPairingBinding()
-        _pairingState.value = PairingUiState.Connecting(
-            peerId = PeerId("saved-${trustedPeer.peerFingerprintHex.take(16)}"),
-            peerName = trustedPeer.displayName,
-            deviceType = DeviceType.fromDeviceName(trustedPeer.displayName)
+        prepareForNewTransfer(
+            PairingUiState.Connecting(
+                peerId = PeerId("saved-${trustedPeer.peerFingerprintHex.take(16)}"),
+                peerName = trustedPeer.displayName,
+                deviceType = DeviceType.fromDeviceName(trustedPeer.displayName)
+            )
         )
         return controller.startTrustedSender(
             ownerScope = scope,
@@ -632,9 +749,27 @@ class TransferRuntime private constructor(
         controller.configureTrustedReceive(persistentTrustManager)
         val scope = synchronized(lock) { serviceScope } ?: return false
 
-        discoveryController?.stopAdvertising()
-        clearPairingBinding()
-        _pairingState.value = PairingUiState.Idle
+        val currentReceive = discoveryController?.receiveReadinessState?.value
+        val nearbyReceiveActive = currentReceive is ReceiveReadinessUiState.Advertising ||
+            currentReceive is ReceiveReadinessUiState.IncomingConnection
+        val currentPairing = _pairingState.value
+        val pairingActive = currentPairing is PairingUiState.Connecting ||
+            currentPairing is PairingUiState.Verifying ||
+            currentPairing is PairingUiState.Connected
+
+        if (command.idleAutoStart) {
+            if (_isSessionActive.value || pairingActive || nearbyReceiveActive) {
+                return true
+            }
+        } else {
+            discoveryController?.stopAdvertising()
+        }
+        if (!pairingActive && !_isSessionActive.value) {
+            clearPairingBinding()
+            if (!nearbyReceiveActive && (!command.idleAutoStart || _pairingState.value !is PairingUiState.Failed)) {
+                _pairingState.value = PairingUiState.Idle
+            }
+        }
 
         return controller.startReceiver(
             ownerScope = scope,
@@ -686,10 +821,12 @@ class TransferRuntime private constructor(
         clearPairingBinding()
 
         val peerId = PeerId("lan-${command.invitation.invitationId}")
-        _pairingState.value = PairingUiState.Connecting(
-            peerId = peerId,
-            peerName = command.invitation.name,
-            deviceType = DeviceType.fromDeviceName(command.invitation.name)
+        prepareForNewTransfer(
+            PairingUiState.Connecting(
+                peerId = peerId,
+                peerName = command.invitation.name,
+                deviceType = DeviceType.fromDeviceName(command.invitation.name)
+            )
         )
 
         return controller.startReceiverViaInvitation(
@@ -762,12 +899,14 @@ class TransferRuntime private constructor(
             "Nearby permissions or required radios are unavailable."
         )
 
-        controller.stopDiscovery()
+        controller.pauseDiscoveryTimerForConnection()
         controller.stopAdvertising()
-        _pairingState.value = PairingUiState.Connecting(
-            peerId = command.peerId,
-            peerName = command.peerDisplayName,
-            deviceType = DeviceType.fromDeviceName(command.peerDisplayName)
+        prepareForNewTransfer(
+            PairingUiState.Connecting(
+                peerId = command.peerId,
+                peerName = command.peerDisplayName,
+                deviceType = DeviceType.fromDeviceName(command.peerDisplayName)
+            )
         )
 
         val bound = bindPairingTransport(transport) { connectedPeerId ->
@@ -799,7 +938,9 @@ class TransferRuntime private constructor(
         scope.launch {
             try {
                 transport.initiateConnection(command.peerId, command.localDeviceName)
+                controller.stopDiscovery()
             } catch (error: Throwable) {
+                controller.stopDiscovery()
                 if (error is CancellationException) throw error
                 failPairing(
                     "Connection failed",
@@ -968,6 +1109,7 @@ class TransferRuntime private constructor(
             lastSourceMap = emptyMap()
             _autoSaveStatus.value = ExportUiStatus.Idle
             _autoSavedItemIds.value = emptySet()
+            _transferState.value = TransferUiState.Idle
             _activeSessionId.value = coordinator.sessionId.value
             _isSessionActive.value = true
             statePresenter.reset()
@@ -1541,7 +1683,7 @@ class TransferRuntime private constructor(
         fingerprintHex: String
     ): Boolean {
         val manager = persistentTrustManager ?: return false
-        val scope = synchronized(lock) { serviceScope } ?: return false
+        val scope = synchronized(lock) { serviceScope } ?: lanPeerDiscoveryScope
         val peer = synchronized(lock) {
             val pending = pendingVerifiedPeer ?: return false
             if (pending.fingerprintHex != fingerprintHex) return false
@@ -1646,7 +1788,7 @@ class TransferRuntime private constructor(
                                 id = lanTrustedPeerId(peer.peerFingerprintHex),
                                 displayName = peer.displayName,
                                 deviceType = DeviceType.fromDeviceName(peer.displayName),
-                                routeSubtitle = "Hotspot / Local Wi-Fi"
+                                routeSubtitle = "Saved device · Instant Wi-Fi"
                             )
                         }
                         _onlineLanPeers.value = matched
@@ -1940,6 +2082,13 @@ class TransferRuntime private constructor(
         }
 
         coordinator.stop()
+        if (terminalSessionState.phase == SessionPhase.Completed &&
+            terminalSessionState.role == dev.glide.core.domain.DeviceRole.Sender
+        ) {
+            (terminalScope ?: lanPeerDiscoveryScope).launch {
+                runCatching { coordinator.transport.disconnect(coordinator.peerId) }
+            }
+        }
         bumpRetainedTransfersVersion()
         diagnosticsObserver?.onTerminalState(
             scope = terminalScope ?: coordinator.scope,
@@ -2011,6 +2160,13 @@ sealed interface TransferRuntimeCommand {
         val localDeviceName: String = "Glide Device"
     ) : TransferRuntimeCommand
 
+    data class StartLanSenderHost(
+        val selectionId: BatchId? = null,
+        val localDeviceName: String = "Glide Device"
+    ) : TransferRuntimeCommand
+
+    data object StopLanSenderHost : TransferRuntimeCommand
+
     data class StartTrustedSender(
         val selectionId: BatchId,
         val peerFingerprintHex: String,
@@ -2023,7 +2179,8 @@ sealed interface TransferRuntimeCommand {
     ) : TransferRuntimeCommand
 
     data class StartLanReceiver(
-        val localDeviceName: String = "Glide Device"
+        val localDeviceName: String = "Glide Device",
+        val idleAutoStart: Boolean = false
     ) : TransferRuntimeCommand
 
     data object StopLanReceiver : TransferRuntimeCommand

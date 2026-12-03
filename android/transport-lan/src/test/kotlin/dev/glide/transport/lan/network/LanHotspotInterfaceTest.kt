@@ -115,4 +115,62 @@ class LanHotspotInterfaceTest {
             scope.close()
         }
     }
+
+    @Test
+    fun refreshExtraLocalInterfaces_preservesActiveGenerationAndPromotesWhenAvailable() {
+        val scope = LanNetworkScope(null)
+        try {
+            val loopback = java.net.InetAddress.getByName("127.0.0.1")
+            scope.updateNetworkStateForTesting(
+                LanNetworkState.Available(
+                    network = null,
+                    localAddresses = listOf(loopback),
+                    subnets = listOf(SubnetPrefix(loopback, 8)),
+                    generation = 7L
+                )
+            )
+            val refreshed = scope.refreshExtraLocalInterfaces() as LanNetworkState.Available
+            assertEquals(7L, refreshed.generation)
+            assertTrue(refreshed.localAddresses.contains(loopback))
+        } finally {
+            scope.close()
+        }
+    }
+
+    @Test
+    fun hotspotBleSignaler_encodesCompactMetadataSafely() {
+        val tag = byteArrayOf(0x11, 0x22, 0x33, 0x44)
+        val encoded = dev.glide.transport.lan.discovery.HotspotBleSignaler.encodeScanMeta(
+            hasHotspotCredentials = true,
+            sessionTag = tag,
+            senderName = "Galaxy A54 Ultra Long Name Beyond Limit"
+        )
+        assertTrue(encoded.size <= 24)
+        val decoded = dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeScanMeta(encoded)
+        assertEquals(true, decoded?.hasHotspotCredentials)
+        assertEquals("11223344", decoded?.sessionTagHex)
+        assertTrue((decoded?.senderName?.length ?: 0) > 0)
+
+        // Verify >512B invitation payloads split cleanly into <= 242B single-MTU-friendly chunks.
+        val largeUri = "glide://hotspot/v1#" + "A".repeat(740)
+        val chunks = dev.glide.transport.lan.discovery.HotspotBleSignaler.encodeChunks(largeUri.toByteArray())
+        assertEquals(4, chunks.size)
+        assertTrue(chunks.all { it.size <= 242 })
+        val reassembled = ByteArray(chunks.sumOf { it.size - 2 })
+        var cursor = 0
+        for ((idx, chunk) in chunks.withIndex()) {
+            assertEquals(idx, chunk[0].toInt() and 0xFF)
+            assertEquals(chunks.size, chunk[1].toInt() and 0xFF)
+            System.arraycopy(chunk, 2, reassembled, cursor, chunk.size - 2)
+            cursor += chunk.size - 2
+        }
+        assertEquals(largeUri, String(reassembled))
+    }
+
+    @Test
+    fun directP2pSsidDetectsWifiDirectNetworksOnly() {
+        assertTrue(AndroidHotspotConnections.isDirectP2pSsid("DIRECT-GL-123456"))
+        assertFalse(AndroidHotspotConnections.isDirectP2pSsid("AndroidShare_1637"))
+        assertFalse(AndroidHotspotConnections.isDirectP2pSsid(""))
+    }
 }

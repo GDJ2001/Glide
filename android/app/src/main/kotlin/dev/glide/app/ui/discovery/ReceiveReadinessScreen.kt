@@ -24,10 +24,12 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -64,6 +66,10 @@ fun ReceiveReadinessScreen(
     onDismissManualHotspotFallback: () -> Unit = {},
     isHotspotActive: Boolean = false,
     onUseHotspotInstead: (() -> Unit)? = null,
+    nearbyHotspotSenders: List<HotspotSenderNearby> = emptyList(),
+    onSelectHotspotSender: ((HotspotSenderNearby) -> Unit)? = null,
+    isConnectingHotspotSender: Boolean = false,
+    hotspotJoinNotice: String? = null,
     onResolveBlocker: ((BlockedReason) -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
@@ -78,6 +84,97 @@ fun ReceiveReadinessScreen(
     ) {
         GlideCompactTopBar("Receive files") {
             GlideIconAction(Icons.Default.Stop, "Stop receiving", onStopReceiving, tone = ActionTone.Destructive)
+        }
+
+        if (nearbyHotspotSenders.isNotEmpty() && onSelectHotspotSender != null) {
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WifiTethering,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "Nearby Sender Hotspots",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    nearbyHotspotSenders.forEach { sender ->
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = sender.senderName.isolateBidi(),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (sender.hasCredentials) {
+                                            "Hotspot open • Tap Connect to join & receive"
+                                        } else {
+                                            "Mobile Hotspot active • Tap to connect"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = { onSelectHotspotSender(sender) },
+                                    enabled = !isConnectingHotspotSender,
+                                    shape = PrimaryButtonShape,
+                                    modifier = Modifier.heightIn(min = 44.dp)
+                                ) {
+                                    if (isConnectingHotspotSender) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Text("Connect")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        hotspotJoinNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
         }
 
         when (uiState) {
@@ -266,7 +363,7 @@ fun ReceiveReadinessScreen(
                 ReceiveDockAction(Icons.Default.QrCode2, "Show QR", "Show QR code for receiving files", it)
             }
             onScanPcQr?.let {
-                ReceiveDockAction(Icons.Default.QrCodeScanner, "Scan QR", "Scan PC QR code", it)
+                ReceiveDockAction(Icons.Default.QrCodeScanner, "Scan QR", "Scan sender QR code", it)
             }
             onShowQrCode?.let {
                 ManualHotspotAction(

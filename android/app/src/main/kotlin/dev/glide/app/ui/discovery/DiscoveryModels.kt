@@ -62,6 +62,8 @@ data class DiscoveredPeer(
 sealed interface BlockedReason {
     data object BluetoothDisabled : BlockedReason
     data object WifiDisabled : BlockedReason
+    data object LocationDisabled : BlockedReason
+    data object HotspotActiveOnReceiver : BlockedReason
     data object LanPermissionDenied : BlockedReason
     data object NoLocalNetwork : BlockedReason
     data object VpnActive : BlockedReason
@@ -96,6 +98,13 @@ sealed interface DiscoveryUiState {
         val reason: BlockedReason
     ) : DiscoveryUiState
 }
+
+@Immutable
+data class HotspotSenderNearby(
+    val address: String,
+    val senderName: String,
+    val hasCredentials: Boolean = true
+)
 
 /**
  * Immutable UI state governing the receiver readiness route.

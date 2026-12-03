@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.TabletAndroid
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -77,6 +78,7 @@ fun DiscoveryScreen(
     lanPeers: List<DiscoveredPeer> = emptyList(),
     isHotspotActive: Boolean = false,
     onUseHotspot: (() -> Unit)? = null,
+    onStartHotspotSend: (() -> Unit)? = null,
     onResolveBlocker: ((BlockedReason) -> Unit)? = null
 ) {
     val haptics = dev.glide.designsystem.GlideTheme.haptics
@@ -90,7 +92,11 @@ fun DiscoveryScreen(
         item {
             GlideCompactTopBar("Select recipient", onBack = onBack, backLabel = "Back to file selection") {
                 GlideIconAction(Icons.Default.QrCodeScanner, "Scan QR code or paste invite", onScanQrClicked)
-                ManualHotspotAction(host = false, onReady = onScanQrClicked)
+                if (onStartHotspotSend != null) {
+                    GlideIconAction(Icons.Default.WifiTethering, "Send via Hotspot", onStartHotspotSend)
+                } else {
+                    ManualHotspotAction(host = false, onReady = onScanQrClicked)
+                }
             }
         }
 
@@ -160,8 +166,42 @@ fun DiscoveryScreen(
             }
         }
 
-        // Main Discovery Content State Presentation
-        if (isHotspotActive && uiState !is DiscoveryUiState.Searching) {
+        if (onStartHotspotSend != null) {
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = if (isHotspotActive) "Hotspot active" else "No Wi-Fi router? Send via Hotspot",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "Opens a direct hotspot on this phone so the receiver connects straight to you.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Button(
+                            onClick = onStartHotspotSend,
+                            shape = PrimaryButtonShape,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) {
+                            Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (isHotspotActive) "Show Hotspot invite & QR" else "Send via Hotspot")
+                        }
+                    }
+                }
+            }
+        } else if (isHotspotActive && uiState !is DiscoveryUiState.Searching) {
             item {
                 Card(
                     shape = MaterialTheme.shapes.medium,
@@ -307,11 +347,11 @@ fun DiscoveryScreen(
                     if (uiState.reason is BlockedReason.WifiDisabled) {
                         item {
                             OutlinedButton(
-                                onClick = { (onUseHotspot ?: onScanQrClicked).invoke() },
+                                onClick = { (onStartHotspotSend ?: onUseHotspot ?: onScanQrClicked).invoke() },
                                 shape = PrimaryButtonShape,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                             ) {
-                                Text("Use Hotspot / Scan QR instead")
+                                Text(if (onStartHotspotSend != null) "Send via Hotspot instead" else "Use Hotspot / Scan QR instead")
                             }
                         }
                     }
@@ -522,6 +562,7 @@ fun DiscoveryBlockedCard(
         is BlockedReason.BluetoothDisabled -> Icons.Default.BluetoothDisabled
         is BlockedReason.WifiDisabled, is BlockedReason.NoLocalNetwork -> Icons.Default.WifiOff
         is BlockedReason.PermissionsRequired, is BlockedReason.LanPermissionDenied -> Icons.Default.Security
+        is BlockedReason.LocationDisabled, is BlockedReason.HotspotActiveOnReceiver,
         is BlockedReason.VpnActive, is BlockedReason.TransportError -> Icons.Default.Warning
     }
 

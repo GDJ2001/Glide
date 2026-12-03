@@ -133,12 +133,18 @@ class TransferService : Service() {
             }
 
             ACTION_START_NEARBY_RECEIVER -> {
+                if (isBusyWithForegroundTransferOrPairing()) {
+                    return START_NOT_STICKY
+                }
                 idleReceiver = true
                 val rawLocalName = intent?.getStringExtra(EXTRA_LOCAL_DEVICE_NAME)
                 resolveDeviceNameAsync(rawLocalName) { localDeviceName ->
+                    if (isBusyWithForegroundTransferOrPairing()) {
+                        return@resolveDeviceNameAsync
+                    }
                     if (!runtime().dispatch(
                             TransferRuntimeCommand.StartReceiveAvailability(localDeviceName)
-                        )
+                        ) && !isBusyWithForegroundTransferOrPairing()
                     ) {
                         handleTerminalTeardown()
                     }
@@ -169,6 +175,29 @@ class TransferService : Service() {
                         )
                         if (!started) handleTerminalTeardown()
                     }
+                }
+            }
+
+            ACTION_START_LAN_SENDER_HOST -> {
+                startForegroundWithNotification()
+                startNotificationUpdates()
+                val selectionId = intent?.getStringExtra(EXTRA_SELECTION_ID)?.let(::BatchId)
+                val rawLocalName = intent?.getStringExtra(EXTRA_LOCAL_DEVICE_NAME)
+                resolveDeviceNameAsync(rawLocalName) { localDeviceName ->
+                    val started = runtime().dispatch(
+                        TransferRuntimeCommand.StartLanSenderHost(
+                            selectionId = selectionId,
+                            localDeviceName = localDeviceName
+                        )
+                    )
+                    if (!started) handleTerminalTeardown()
+                }
+            }
+
+            ACTION_STOP_LAN_SENDER_HOST -> {
+                if (!runtime().isSessionActive.value) {
+                    runtime().dispatch(TransferRuntimeCommand.StopLanSenderHost)
+                    handleTerminalTeardown()
                 }
             }
 
@@ -230,17 +259,10 @@ class TransferService : Service() {
             }
 
             ACTION_START_LAN_RECEIVER -> {
-                val idleAutoStart = intent?.getBooleanExtra(EXTRA_IDLE_AUTO_START, false) == true
-                fun isBusyForIdleAutoStart(): Boolean {
-                    val pairing = runtime().pairingState.value
-                    return foreground || runtime().isSessionActive.value ||
-                        pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
-                        pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying ||
-                        pairing is dev.glide.app.ui.pairing.PairingUiState.Connected
-                }
-                if (idleAutoStart && isBusyForIdleAutoStart()) {
+                if (isBusyWithForegroundTransferOrPairing()) {
                     return START_NOT_STICKY
                 }
+                val idleAutoStart = intent?.getBooleanExtra(EXTRA_IDLE_AUTO_START, false) == true
                 idleReceiver = true
                 val activeHost = dev.glide.transport.lan.network.AndroidHotspotConnections.host
                 if (!dev.glide.transport.lan.network.AndroidHotspotConnections.isHostClaimed(activeHost)) {
@@ -249,14 +271,19 @@ class TransferService : Service() {
                 }
                 val rawLocalName = intent?.getStringExtra(EXTRA_LOCAL_DEVICE_NAME)
                 resolveDeviceNameAsync(rawLocalName) { localDeviceName ->
-                    if (idleAutoStart && isBusyForIdleAutoStart()) {
+                    if (isBusyWithForegroundTransferOrPairing()) {
                         return@resolveDeviceNameAsync
                     }
                     if (!runtime().refreshPersistentTrustState() ||
                         !runtime().dispatch(
-                            TransferRuntimeCommand.StartLanReceiver(localDeviceName)
+                            TransferRuntimeCommand.StartLanReceiver(
+                                localDeviceName = localDeviceName,
+                                idleAutoStart = idleAutoStart
+                            )
                         )) {
-                        handleTerminalTeardown()
+                        if (!isBusyWithForegroundTransferOrPairing()) {
+                            handleTerminalTeardown()
+                        }
                     }
                 }
             }
@@ -501,9 +528,13 @@ class TransferService : Service() {
     }
 
     private fun handleTerminalTeardown() {
+        releaseHotspotHostLease?.invoke()
+        releaseHotspotHostLease = null
         releaseHotspotClientLease?.invoke()
         releaseHotspotClientLease = null
+        runtime().dispatch(TransferRuntimeCommand.StopLanSenderHost)
         dev.glide.transport.lan.network.AndroidHotspotConnections.releaseClaimedClient()
+        dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
         notificationObserverJob?.cancel()
         notificationObserverJob = null
         try {
@@ -518,6 +549,14 @@ class TransferService : Service() {
         } catch (_: Throwable) {
             // Handled when running in unit test environment without attached Service context
         }
+    }
+
+    private fun isBusyWithForegroundTransferOrPairing(): Boolean {
+        val pairing = runtime().pairingState.value
+        return foreground || runtime().isSessionActive.value ||
+            pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
+            pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying ||
+            pairing is dev.glide.app.ui.pairing.PairingUiState.Connected
     }
 
     override fun onDestroy() {
@@ -614,6 +653,10 @@ class TransferService : Service() {
             "dev.glide.app.action.START_NEARBY_RECEIVER"
         const val ACTION_START_LAN_SENDER =
             "dev.glide.app.action.START_LAN_SENDER"
+        const val ACTION_START_LAN_SENDER_HOST =
+            "dev.glide.app.action.START_LAN_SENDER_HOST"
+        const val ACTION_STOP_LAN_SENDER_HOST =
+            "dev.glide.app.action.STOP_LAN_SENDER_HOST"
         const val ACTION_START_TRUSTED_SENDER =
             "dev.glide.app.action.START_TRUSTED_SENDER"
         const val ACTION_START_LAN_RECEIVER =
@@ -714,6 +757,31 @@ class TransferService : Service() {
             } else {
                 context.startService(intent)
             }
+        }
+
+        fun startLanSenderHotspot(
+            context: Context,
+            selectionId: BatchId? = null,
+            localDeviceName: String = "Glide Device"
+        ) {
+            val intent = Intent(context, TransferService::class.java).apply {
+                action = ACTION_START_LAN_SENDER_HOST
+                putExtra(EXTRA_LOCAL_DEVICE_NAME, localDeviceName)
+                selectionId?.let { putExtra(EXTRA_SELECTION_ID, it.value) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stopLanSenderHotspot(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, TransferService::class.java).apply {
+                action = ACTION_STOP_LAN_SENDER_HOST
+            }
+            context.startService(intent)
         }
 
         fun startTrustedSender(

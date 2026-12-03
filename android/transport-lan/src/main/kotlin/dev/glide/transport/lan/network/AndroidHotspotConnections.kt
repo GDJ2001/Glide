@@ -3,17 +3,23 @@ package dev.glide.transport.lan.network
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.SoftApConfiguration
+import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
+import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import dev.glide.core.pairing.HotspotInvitationCodec
+import dev.glide.core.pairing.LanEndpoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -31,20 +37,92 @@ object AndroidHotspotConnections {
         val ssid: String,
         val passphrase: String,
         val addresses: Set<String>,
+        val security: String = HotspotInvitationCodec.SECURITY_WPA2,
+        val isExternalSystemHotspot: Boolean = false,
         private val release: () -> Unit
     ) : Closeable {
         override fun close() = release()
         override fun toString(): String = "Hotspot host (credentials redacted)"
     }
 
-    private class Client(val network: Network, val release: () -> Unit)
+    private class Client(
+        val network: Network?,
+        val release: () -> Unit,
+        val localAddresses: Set<String> = emptySet()
+    )
     @Volatile var host: Host? = null
         private set
     @Volatile private var client: Client? = null
     val preferredNetwork: Network? get() = client?.network
+    val clientAddresses: Set<String> get() = client?.localAddresses.orEmpty()
     private var claimedHost: Host? = null
     private var claimedClient: Client? = null
     private var generation = 0L
+
+    internal fun isDirectP2pSsid(ssid: String): Boolean = ssid.startsWith("DIRECT-")
+
+    fun isStaApConcurrencySupported(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && runCatching {
+            context.applicationContext.getSystemService(WifiManager::class.java)?.isStaApConcurrencySupported
+        }.getOrNull() == true
+
+    @Suppress("DEPRECATION")
+    fun isWifiEnabled(context: Context): Boolean = runCatching {
+        context.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled
+    }.getOrNull() == true
+
+    @Synchronized
+    fun hasActiveHost(): Boolean {
+        pruneStaleHostIfDown()
+        return host != null || claimedHost != null
+    }
+
+    @Synchronized
+    fun closeActiveHost() {
+        generation++
+        val active = host ?: claimedHost
+        if (active != null) {
+            runCatching { active.close() }
+        }
+        host = null
+        claimedHost = null
+    }
+
+    fun hasExternalSystemSoftAp(context: Context): Boolean {
+        val active = synchronized(this) {
+            pruneStaleHostIfDown()
+            host ?: claimedHost
+        }
+        if (active != null) return false
+        val wifiStaEnabled = isWifiEnabled(context)
+        return externalSoftApAddresses(wifiStaEnabled).isNotEmpty()
+    }
+
+    fun listHotspotAddresses(context: Context? = null): List<Inet4Address> {
+        val wifiStaEnabled = context?.let { isWifiEnabled(it) } ?: false
+        val activeHostAddrs = synchronized(this) {
+            pruneStaleHostIfDown()
+            (host ?: claimedHost)?.addresses.orEmpty()
+        }
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { ni ->
+                    val name = ni.name.orEmpty()
+                    val isSoftAp = isSoftApInterfaceCandidate(name, wifiStaEnabled)
+                    ni.inetAddresses.asSequence()
+                        .filterIsInstance<Inet4Address>()
+                        .filter { addr ->
+                            !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
+                                (addr.hostAddress in activeHostAddrs ||
+                                    (isSoftAp && addr.isSiteLocalAddress) ||
+                                    isWellKnownHotspotSubnet(addr))
+                        }
+                }
+                .distinctBy { it.hostAddress }
+                .toList()
+        }.getOrDefault(emptyList())
+    }
 
     @Synchronized
     fun claimCurrentLease(): () -> Unit {
@@ -171,14 +249,18 @@ object AndroidHotspotConnections {
         var published = false
         try {
             withContext(Dispatchers.IO) {
+                val wifiEnabled = isWifiEnabled(appContext)
                 reservation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val order = p2pBandOrder()
-                    createLocalOnlyHost(appContext)
-                        ?: createP2pHost(appContext, order[0])
-                        ?: createP2pHost(appContext, order[1])
+                    // Prefer 2.4 GHz P2P GO when Wi-Fi STA is ON (avoids Android 10 WPA3-SAE transition
+                    // mismatch on WifiNetworkSpecifier and runs without disturbing wlan0); otherwise SoftAP.
+                    (if (wifiEnabled) {
+                        createP2pHost(appContext, order[0]) ?: createP2pHost(appContext, order[1])
+                    } else null)
+                        ?: createLocalOnlyHost(appContext)
+                        ?: attachExternalSystemSoftAp(appContext)
                 } else {
-                    createLocalOnlyHost(appContext)
-                        ?: createLegacyP2pHost(appContext)
+                    createLegacyAwareHost(appContext, wasWifiEnabled = wifiEnabled)
                 }
             }
             return synchronized(this) {
@@ -190,6 +272,92 @@ object AndroidHotspotConnections {
         } finally {
             if (!published) reservation?.close()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private suspend fun createLegacyAwareHost(context: Context, wasWifiEnabled: Boolean): Host? {
+        val wifi = context.getSystemService(WifiManager::class.java)
+        val restoreWifi = {
+            if (wifi != null) {
+                runCatching {
+                    if (wifi.isWifiEnabled != wasWifiEnabled) {
+                        wifi.setWifiEnabled(wasWifiEnabled)
+                    }
+                }
+            }
+            Unit
+        }
+        createLocalOnlyHost(context)?.let { return it }
+        attachExternalSystemSoftAp(context)?.let { return it }
+
+        if (wasWifiEnabled && wifi != null) {
+            // Single-radio Android 8/9: disable STA Wi-Fi momentarily so LocalOnlyHotspot can start.
+            runCatching { wifi.setWifiEnabled(false) }
+            waitForWifiState(wifi, expectedEnabled = false, timeoutMs = 2_500L)
+            createLocalOnlyHost(context)?.let { lohs ->
+                return Host(
+                    ssid = lohs.ssid,
+                    passphrase = lohs.passphrase,
+                    addresses = lohs.addresses,
+                    security = lohs.security,
+                    isExternalSystemHotspot = lohs.isExternalSystemHotspot
+                ) {
+                    runCatching { lohs.close() }
+                    restoreWifi()
+                }
+            }
+            runCatching { wifi.setWifiEnabled(true) }
+            waitForWifiState(wifi, expectedEnabled = true, timeoutMs = 3_500L)
+        } else if (!wasWifiEnabled && wifi != null) {
+            // Last resort on API 26-28: enable Wi-Fi STA so legacy Wi-Fi Direct GO can advertise.
+            runCatching { wifi.setWifiEnabled(true) }
+            waitForWifiState(wifi, expectedEnabled = true, timeoutMs = 3_500L)
+        }
+
+        val p2p = createLegacyP2pHost(context)
+        if (p2p != null) {
+            return Host(
+                ssid = p2p.ssid,
+                passphrase = p2p.passphrase,
+                addresses = p2p.addresses,
+                security = p2p.security,
+                isExternalSystemHotspot = p2p.isExternalSystemHotspot
+            ) {
+                runCatching { p2p.close() }
+                restoreWifi()
+            }
+        }
+        restoreWifi()
+        return null
+    }
+
+    private fun attachExternalSystemSoftAp(context: Context): Host? {
+        val addrs = externalSoftApAddresses(isWifiEnabled(context))
+        if (addrs.isEmpty()) return null
+        return Host(
+            ssid = "",
+            passphrase = "",
+            addresses = addrs,
+            security = HotspotInvitationCodec.SECURITY_OPEN,
+            isExternalSystemHotspot = true,
+            release = {}
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun waitForWifiState(
+        wifi: WifiManager,
+        expectedEnabled: Boolean,
+        timeoutMs: Long
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val enabled = runCatching { wifi.isWifiEnabled }.getOrNull() == expectedEnabled
+            if (enabled) return true
+            delay(150L)
+        }
+        return runCatching { wifi.isWifiEnabled }.getOrNull() == expectedEnabled
     }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
@@ -331,6 +499,16 @@ object AndroidHotspotConnections {
             }
         }
 
+    @SuppressLint("MissingPermission")
+    private suspend fun requestConnectionInfo(manager: WifiP2pManager, channel: WifiP2pManager.Channel): WifiP2pInfo? =
+        suspendCancellableCoroutine { continuation ->
+            try {
+                manager.requestConnectionInfo(channel) { if (continuation.isActive) continuation.resume(it) }
+            } catch (_: Exception) {
+                if (continuation.isActive) continuation.resume(null)
+            }
+        }
+
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     private suspend fun createLocalOnlyHost(context: Context): Host? {
@@ -366,23 +544,41 @@ object AndroidHotspotConnections {
         try {
             val name: String?
             val password: String?
+            val security: String
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val config = reservation.softApConfiguration
                 name = config.ssid?.removeSurrounding("\"")
-                password = config.passphrase
+                val secType = config.securityType
+                if (secType == SoftApConfiguration.SECURITY_TYPE_OPEN) {
+                    password = ""
+                    security = HotspotInvitationCodec.SECURITY_OPEN
+                } else if (secType == SoftApConfiguration.SECURITY_TYPE_WPA3_SAE) {
+                    password = config.passphrase
+                    security = HotspotInvitationCodec.SECURITY_WPA3
+                } else {
+                    password = config.passphrase
+                    security = HotspotInvitationCodec.SECURITY_WPA2
+                }
             } else {
                 name = reservation.wifiConfiguration?.SSID?.removeSurrounding("\"")
-                password = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"")
+                val rawPass = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"")
+                if (rawPass.isNullOrEmpty()) {
+                    password = ""
+                    security = HotspotInvitationCodec.SECURITY_OPEN
+                } else {
+                    password = rawPass
+                    security = HotspotInvitationCodec.SECURITY_WPA2
+                }
             }
             val ssid = name ?: return null
             val passphrase = password ?: return null
-            if (!validCredentials(ssid, passphrase)) return null
+            if (!validCredentials(ssid, passphrase, security)) return null
             return withTimeoutOrNull(7000) {
                 while (true) {
                     val addresses = (localAddresses() - before).ifEmpty { localSoftApAddresses(wifi) }
                     if (addresses.isNotEmpty()) {
                         retained = true
-                        return@withTimeoutOrNull Host(ssid, passphrase, addresses, reservation::close).also {
+                        return@withTimeoutOrNull Host(ssid, passphrase, addresses, security, false, reservation::close).also {
                             createdHost = it
                         }
                     }
@@ -400,28 +596,67 @@ object AndroidHotspotConnections {
         ((expiresAtSeconds - nowEpochSeconds) * 1_000L).coerceIn(15_000L, 60_000L)
 
     @SuppressLint("MissingPermission")
-    suspend fun join(context: Context, ssid: String, password: String, expiresAtSeconds: Long): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+    suspend fun join(
+        context: Context,
+        ssid: String,
+        password: String,
+        expiresAtSeconds: Long,
+        security: String = if (password.isEmpty()) HotspotInvitationCodec.SECURITY_OPEN else HotspotInvitationCodec.SECURITY_WPA2,
+        targetEndpoints: List<LanEndpoint> = emptyList()
+    ): Boolean {
+        val appContext = context.applicationContext
+        closeActiveHost()
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
+        val wifi = appContext.getSystemService(WifiManager::class.java)
+        val attempt = beginSetup(forHost = false) ?: return false
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return joinLegacyWifi(appContext, wifi, cm, ssid, password, security, targetEndpoints, expiresAtSeconds, attempt)
+        }
+
+        if (wifi != null && !isWifiEnabled(appContext)) {
+            waitForWifiState(wifi, expectedEnabled = true, timeoutMs = 1_500L)
+            if (!isWifiEnabled(appContext)) return false
+        }
+
+        if (isDirectP2pSsid(ssid) && password.isNotEmpty()) {
+            if (joinP2pGroup(appContext, cm, ssid, password, targetEndpoints, expiresAtSeconds, attempt)) {
+                return true
+            }
+            if (synchronized(this) { generation != attempt }) return false
+        }
+
         val request = try {
-            val specifier = WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(password).build()
+            val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            when (security) {
+                HotspotInvitationCodec.SECURITY_OPEN -> Unit
+                HotspotInvitationCodec.SECURITY_WPA3 -> specifierBuilder.setWpa3Passphrase(password)
+                else -> if (password.isNotEmpty()) specifierBuilder.setWpa2Passphrase(password)
+            }
+            val specifier = specifierBuilder.build()
             NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(specifier).build()
         } catch (_: IllegalArgumentException) {
             return false
         }
-        val attempt = beginSetup(forHost = false) ?: return false
+
         val joinTimeoutMs = computeJoinTimeoutMs(java.time.Instant.now().epochSecond, expiresAtSeconds)
         val joined = withTimeoutOrNull(joinTimeoutMs + 2_000L) {
             suspendCancellableCoroutine<Client?> { continuation ->
                 lateinit var callback: ConnectivityManager.NetworkCallback
                 val release = { runCatching { cm.unregisterNetworkCallback(callback) }; Unit }
+                fun completeIfMatched(network: Network, lp: LinkProperties? = cm.getLinkProperties(network)) {
+                    if (continuation.isActive && matchesTargetSubnet(cm, network, lp, targetEndpoints)) {
+                        continuation.resume(Client(network, release)) { _, value, _ -> value.release() }
+                    }
+                }
                 callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (continuation.isActive) {
-                            continuation.resume(Client(network, release)) { _, value, _ -> value.release() }
-                        }
+                        completeIfMatched(network)
+                    }
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                        completeIfMatched(network, linkProperties)
                     }
                     override fun onUnavailable() {
                         release()
@@ -429,7 +664,7 @@ object AndroidHotspotConnections {
                     }
                     override fun onLost(network: Network) {
                         synchronized(this@AndroidHotspotConnections) {
-                            if (client?.network == network) {
+                            if (client?.network != null && client?.network == network) {
                                 release()
                                 client = null
                                 claimedClient = null
@@ -446,11 +681,234 @@ object AndroidHotspotConnections {
                 }
             }
         }
-        val remainingMs = (expiresAtSeconds - java.time.Instant.now().epochSecond)
-            .coerceIn(0L, 300L) * 1_000L
+        return publishJoinedClient(cm, attempt, joined, expiresAtSeconds)
+    }
+
+    @SuppressLint("MissingPermission")
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun joinP2pGroup(
+        context: Context,
+        cm: ConnectivityManager,
+        ssid: String,
+        password: String,
+        targetEndpoints: List<LanEndpoint>,
+        expiresAtSeconds: Long,
+        attempt: Long
+    ): Boolean {
+        val manager = context.getSystemService(WifiP2pManager::class.java) ?: return false
+        val channel = runCatching { manager.initialize(context, Looper.getMainLooper(), null) }.getOrNull()
+            ?: return false
+        var retained = false
+        try {
+            val existing = withTimeoutOrNull(1_500L) { requestGroup(manager, channel) }
+            if (existing != null) {
+                withTimeoutOrNull(1_500L) {
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        try {
+                            manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() {
+                                    if (continuation.isActive) continuation.resume(true)
+                                }
+                                override fun onFailure(reason: Int) {
+                                    if (continuation.isActive) continuation.resume(false)
+                                }
+                            })
+                        } catch (_: Exception) {
+                            if (continuation.isActive) continuation.resume(false)
+                        }
+                    }
+                }
+                delay(300L)
+            }
+            if (synchronized(this@AndroidHotspotConnections) { generation != attempt }) return false
+
+            val config = WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(password)
+                .enablePersistentMode(false)
+                .build()
+            val connected = withTimeoutOrNull(5_000L) {
+                suspendCancellableCoroutine<Boolean> { continuation ->
+                    try {
+                        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() {
+                                if (continuation.isActive) continuation.resume(true)
+                            }
+                            override fun onFailure(reason: Int) {
+                                if (continuation.isActive) continuation.resume(false)
+                            }
+                        })
+                    } catch (_: Exception) {
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }
+            } == true
+            if (!connected) return false
+
+            val matched = withTimeoutOrNull(15_000L) {
+                while (true) {
+                    if (synchronized(this@AndroidHotspotConnections) { generation != attempt }) {
+                        return@withTimeoutOrNull null
+                    }
+                    val info = withTimeoutOrNull(1_500L) { requestConnectionInfo(manager, channel) }
+                    val group = withTimeoutOrNull(1_500L) { requestGroup(manager, channel) }
+                    val ifaceAddrs = group?.`interface`?.let { localAddresses(it) }.orEmpty()
+                    val p2pAddrs = (ifaceAddrs + localP2pAddresses()).distinct().toSet()
+                    val isClientFormed = (info?.groupFormed == true && !info.isGroupOwner) ||
+                        (group != null && !group.isGroupOwner)
+                    if (isClientFormed && p2pAddrs.isNotEmpty()) {
+                        val prefixes = p2pAddrs.mapNotNull { ip ->
+                            runCatching { SubnetPrefix(java.net.InetAddress.getByName(ip), 24) }.getOrNull()
+                        }
+                        val matches = targetEndpoints.isEmpty() || targetEndpoints.any { ep ->
+                            LanAddressValidator.validateAddress(ep.address, prefixes) == LanAddressValidationResult.Valid
+                        }
+                        if (matches) {
+                            return@withTimeoutOrNull Client(
+                                network = null,
+                                release = {
+                                    runCatching { manager.removeGroup(channel, null) }
+                                    runCatching { channel.close() }
+                                },
+                                localAddresses = p2pAddrs
+                            )
+                        }
+                    }
+                    delay(250L)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            }
+            if (matched != null && publishJoinedClient(cm, attempt, matched, expiresAtSeconds)) {
+                retained = true
+                return true
+            }
+            return false
+        } finally {
+            if (!retained) {
+                runCatching { manager.cancelConnect(channel, null) }
+                runCatching { manager.removeGroup(channel, null) }
+                runCatching { channel.close() }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private suspend fun joinLegacyWifi(
+        context: Context,
+        wifi: WifiManager?,
+        cm: ConnectivityManager,
+        ssid: String,
+        password: String,
+        security: String,
+        targetEndpoints: List<LanEndpoint>,
+        expiresAtSeconds: Long,
+        attempt: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (wifi == null) return@withContext false
+        if (!runCatching { wifi.isWifiEnabled }.getOrDefault(false)) {
+            runCatching { wifi.setWifiEnabled(true) }
+            if (!waitForWifiState(wifi, expectedEnabled = true, timeoutMs = 5_000L)) {
+                return@withContext false
+            }
+        }
+        val quotedSsid = "\"${ssid.replace("\"", "\\\"")}\""
+        val existingNetId = runCatching {
+            wifi.configuredNetworks?.firstOrNull { it.SSID == quotedSsid }?.networkId
+        }.getOrNull() ?: -1
+
+        val config = WifiConfiguration().apply {
+            SSID = quotedSsid
+            if (security == HotspotInvitationCodec.SECURITY_OPEN || password.isEmpty()) {
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+            } else {
+                preSharedKey = "\"${password.replace("\"", "\\\"")}\""
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
+            }
+        }
+        val netId = if (existingNetId != -1) {
+            runCatching { wifi.updateNetwork(config).takeIf { it != -1 } ?: existingNetId }.getOrDefault(existingNetId)
+        } else {
+            runCatching { wifi.addNetwork(config) }.getOrDefault(-1)
+        }
+        if (netId == -1) return@withContext false
+        val createdNew = existingNetId == -1
+
+        runCatching { wifi.disconnect() }
+        // disableOthers = true explicitly prevents Android 8/9 from hopping back to saved home Wi-Fi.
+        if (!runCatching { wifi.enableNetwork(netId, true) }.getOrDefault(false)) {
+            if (createdNew) runCatching { wifi.removeNetwork(netId) }
+            return@withContext false
+        }
+        runCatching { wifi.reconnect() }
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val joined = withTimeoutOrNull(20_000L) {
+            suspendCancellableCoroutine<Client?> { continuation ->
+                lateinit var callback: ConnectivityManager.NetworkCallback
+                val cleanup: () -> Unit = {
+                    runCatching { cm.unregisterNetworkCallback(callback) }
+                    if (createdNew) {
+                        runCatching { wifi.removeNetwork(netId) }
+                    } else {
+                        runCatching { wifi.disableNetwork(netId) }
+                    }
+                    runCatching { wifi.reconnect() }
+                }
+                fun tryAccept(network: Network, lp: LinkProperties? = cm.getLinkProperties(network)) {
+                    if (!continuation.isActive) return
+                    val infoOk = targetEndpoints.isNotEmpty() ||
+                        runCatching { wifi.connectionInfo?.ssid == quotedSsid }.getOrDefault(false)
+                    if (infoOk && matchesTargetSubnet(cm, network, lp, targetEndpoints)) {
+                        continuation.resume(Client(network, cleanup)) { _, value, _ -> value.release() }
+                    }
+                }
+                callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = tryAccept(network)
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                        tryAccept(network, linkProperties)
+                    override fun onLost(network: Network) {
+                        synchronized(this@AndroidHotspotConnections) {
+                            if (client?.network == network) {
+                                cleanup()
+                                client = null
+                                claimedClient = null
+                            }
+                        }
+                    }
+                }
+                continuation.invokeOnCancellation { cleanup() }
+                try {
+                    cm.registerNetworkCallback(request, callback)
+                } catch (_: Exception) {
+                    cleanup()
+                    if (continuation.isActive) continuation.resume(null)
+                }
+            }
+        }
+        publishJoinedClient(cm, attempt, joined, expiresAtSeconds)
+    }
+
+    private fun publishJoinedClient(
+        cm: ConnectivityManager,
+        attempt: Long,
+        joined: Client?,
+        expiresAtSeconds: Long
+    ): Boolean {
+        val remainingMs = maxOf(
+            (expiresAtSeconds - java.time.Instant.now().epochSecond) * 1_000L,
+            180_000L
+        ).coerceAtMost(600_000L)
         return synchronized(this) {
-            if (generation == attempt && joined != null && remainingMs > 0 &&
-                runCatching { cm.getNetworkCapabilities(joined.network) }.getOrNull() != null) {
+            val isAlive = if (joined?.network != null) {
+                runCatching { cm.getNetworkCapabilities(joined.network) }.getOrNull() != null
+            } else {
+                joined?.localAddresses?.isNotEmpty() == true
+            }
+            if (generation == attempt && joined != null && isAlive) {
                 client = joined
                 Handler(Looper.getMainLooper()).postDelayed({
                     synchronized(this) {
@@ -466,6 +924,64 @@ object AndroidHotspotConnections {
                 false
             }
         }
+    }
+
+    private fun localP2pAddresses(): Set<String> = runCatching {
+        NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+            .filter { it.isUp && !it.isLoopback && it.name.orEmpty().lowercase().startsWith("p2p") }
+            .flatMap { it.inetAddresses.asSequence() }
+            .filterIsInstance<Inet4Address>()
+            .filter { it.isSiteLocalAddress }
+            .mapNotNull { it.hostAddress }
+            .toSet()
+    }.getOrDefault(emptySet())
+
+    private fun matchesTargetSubnet(
+        cm: ConnectivityManager,
+        network: Network,
+        linkProperties: LinkProperties?,
+        targetEndpoints: List<LanEndpoint>
+    ): Boolean {
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return false
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
+        val lp = linkProperties ?: runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return false
+        val prefixes = lp.linkAddresses.mapNotNull { la ->
+            val v4 = la.address as? Inet4Address ?: return@mapNotNull null
+            if (v4.isLoopbackAddress || v4.isLinkLocalAddress) return@mapNotNull null
+            val plen = if (la.prefixLength in 1..32) la.prefixLength else 24
+            SubnetPrefix(v4, plen)
+        }
+        if (prefixes.isEmpty()) return false
+        if (targetEndpoints.isEmpty()) return true
+        return targetEndpoints.any { ep ->
+            LanAddressValidator.validateAddress(
+                rawAddress = ep.address,
+                activeSubnets = prefixes
+            ) == LanAddressValidationResult.Valid
+        }
+    }
+
+    private fun externalSoftApAddresses(wifiStaEnabled: Boolean): Set<String> = runCatching {
+        NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+            .filter { ni ->
+                val name = ni.name.orEmpty().lowercase()
+                ni.isUp && !ni.isLoopback &&
+                    !name.startsWith("p2p") &&
+                    isSoftApInterfaceCandidate(name, wifiStaEnabled)
+            }
+            .flatMap { it.inetAddresses.asSequence() }
+            .filterIsInstance<Inet4Address>()
+            .filter { it.isSiteLocalAddress }
+            .mapNotNull { it.hostAddress }
+            .toSet()
+    }.getOrDefault(emptySet())
+
+    private fun isWellKnownHotspotSubnet(addr: Inet4Address): Boolean {
+        val raw = addr.address
+        val b0 = raw[0].toInt() and 0xFF
+        val b1 = raw[1].toInt() and 0xFF
+        val b2 = raw[2].toInt() and 0xFF
+        return (b0 == 192 && b1 == 168 && (b2 == 43 || b2 == 49))
     }
 
     private fun localAddresses(interfaceName: String? = null): Set<String> = runCatching {
@@ -486,7 +1002,13 @@ object AndroidHotspotConnections {
             .mapNotNull { it.hostAddress }.toSet()
     }.getOrDefault(emptySet())
 
-    private fun validCredentials(ssid: String?, password: String?): Boolean =
-        !ssid.isNullOrBlank() && ssid.encodeToByteArray().size <= 32 &&
-            password != null && password.length in 8..63 && password.all { it in ' '..'~' }
+    private fun validCredentials(
+        ssid: String?,
+        password: String?,
+        security: String = HotspotInvitationCodec.SECURITY_WPA2
+    ): Boolean {
+        if (ssid.isNullOrBlank() || ssid.encodeToByteArray().size > 32) return false
+        if (security == HotspotInvitationCodec.SECURITY_OPEN) return password.isNullOrEmpty()
+        return password != null && password.length in 8..63 && password.all { it in ' '..'~' }
+    }
 }

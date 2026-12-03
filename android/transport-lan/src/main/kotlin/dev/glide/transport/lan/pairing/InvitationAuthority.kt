@@ -48,6 +48,7 @@ class InvitationAuthority(
         val tokenHash: ByteArray,
         val networkGeneration: Long,
         val monotonicExpiresAtNs: Long,
+        val expectedRole: String,
         var isRevoked: Boolean = false
     ) {
         override fun equals(other: Any?): Boolean {
@@ -78,10 +79,15 @@ class InvitationAuthority(
         deviceName: String,
         platform: String = "android",
         ttlSeconds: Int = DEFAULT_TTL_SECONDS,
-        networkGeneration: Long = 0L
+        networkGeneration: Long = 0L,
+        expectedRole: String = LanBootstrapMessage.ROLE_SENDER
     ): LanInvitation {
         require(endpoints.isNotEmpty()) { "At least one endpoint is required to mint invitation" }
         require(spkiSha256.length == 64) { "spkiSha256 must be 64 lowercase hex characters" }
+        require(
+            expectedRole == LanBootstrapMessage.ROLE_SENDER ||
+                expectedRole == LanBootstrapMessage.ROLE_RECEIVER
+        ) { "Unsupported expectedRole: $expectedRole" }
 
         // Revoke existing active invitation immediately
         activeInvitation?.isRevoked = true
@@ -131,7 +137,8 @@ class InvitationAuthority(
             invitation = finalInvitation,
             tokenHash = tokenHash,
             networkGeneration = networkGeneration,
-            monotonicExpiresAtNs = monotonicExpiresAtNs
+            monotonicExpiresAtNs = monotonicExpiresAtNs,
+            expectedRole = expectedRole
         )
 
         return finalInvitation
@@ -155,7 +162,10 @@ class InvitationAuthority(
         }
 
         // 2. Profile / role validation
-        if (message.v != 1 || message.role != LanBootstrapMessage.ROLE_SENDER) {
+        if (message.v != 1 ||
+            (message.role != LanBootstrapMessage.ROLE_SENDER &&
+                message.role != LanBootstrapMessage.ROLE_RECEIVER)
+        ) {
             return LanBootstrapResult.rejected(LanBootstrapFailureCode.UNSUPPORTED_PROFILE)
         }
 
@@ -168,6 +178,11 @@ class InvitationAuthority(
         // 4. Verify invitation exists and matches ID
         if (active == null || active.invitation.invitationId != message.invitationId) {
             return LanBootstrapResult.rejected(LanBootstrapFailureCode.AUTHENTICATION_FAILED)
+        }
+
+        // 4b. Verify role matches the invitation host's expected counterparty role
+        if (message.role != active.expectedRole) {
+            return LanBootstrapResult.rejected(LanBootstrapFailureCode.UNSUPPORTED_PROFILE)
         }
 
         // 5. Check if revoked

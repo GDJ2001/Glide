@@ -16,6 +16,7 @@ import dev.glide.core.ports.AdvertisingEvent
 import dev.glide.core.ports.DiscoveryEvent
 import dev.glide.core.ports.TransferTransport
 import dev.glide.transport.nearby.AndroidNearbyAvailabilityChecker
+import dev.glide.transport.nearby.AndroidNearbyClientWrapper
 import dev.glide.transport.nearby.NearbyAvailabilityChecker
 import dev.glide.transport.nearby.NearbyConfig
 import dev.glide.transport.nearby.NearbyHardwareStatus
@@ -53,9 +54,7 @@ class ProductionDiscoveryController private constructor(
         @ApplicationContext context: Context
     ) : this(
         runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-        transportFactory = { scope ->
-            NearbyTransferTransport.create(context.applicationContext, scope)
-        },
+        transportFactory = createSharedTransportFactory(context.applicationContext),
         permissionChecker = { permission ->
             ContextCompat.checkSelfPermission(
                 context.applicationContext,
@@ -144,6 +143,11 @@ class ProductionDiscoveryController private constructor(
             }
         }
         return true
+    }
+
+    fun pauseDiscoveryTimerForConnection() {
+        discoveryTimerJob?.cancel()
+        discoveryTimerJob = null
     }
 
     fun stopDiscovery() {
@@ -368,6 +372,16 @@ class ProductionDiscoveryController private constructor(
     }
 
     companion object {
+        private fun createSharedTransportFactory(appContext: Context): (CoroutineScope) -> TransferTransport {
+            val sharedClientWrapper = AndroidNearbyClientWrapper(appContext)
+            return { scope ->
+                NearbyTransferTransport(
+                    clientWrapper = sharedClientWrapper,
+                    scope = scope
+                )
+            }
+        }
+
         internal fun forTesting(
             runtimeScope: CoroutineScope,
             transportFactory: (CoroutineScope) -> TransferTransport,

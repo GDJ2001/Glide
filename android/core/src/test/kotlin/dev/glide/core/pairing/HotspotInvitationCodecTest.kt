@@ -34,4 +34,54 @@ class HotspotInvitationCodecTest {
             HotspotInvitationCodec.decode("$uri=", expiry.minusSeconds(1))
         }
     }
+
+    @Test
+    fun supportsSenderRoleAndSecurityModesPreservingDefaults() {
+        val expiry = Instant.parse("2030-01-01T00:00:00Z")
+        val transfer = LanInvitation(
+            invitationId = "b227486b-3cd9-41d8-a9bb-9800bc3478ef",
+            presence = "bb".repeat(16),
+            name = "Sender Phone",
+            platform = "android",
+            endpoints = listOf(LanEndpoint("192.168.49.1", 43434)),
+            spkiSha256 = "5b".repeat(32),
+            token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 9 }),
+            expiresAt = expiry.epochSecond.toString()
+        )
+        val senderHotspot = HotspotInvitation(
+            ssid = "DIRECT-GL-123456",
+            passphrase = "secret-password-99",
+            pairing = transfer,
+            hostRole = HotspotInvitationCodec.ROLE_SENDER,
+            security = HotspotInvitationCodec.SECURITY_WPA2
+        )
+        val decodedSender = HotspotInvitationCodec.decode(
+            HotspotInvitationCodec.encode(senderHotspot),
+            expiry.minusSeconds(1)
+        )
+        assertEquals(HotspotInvitationCodec.ROLE_SENDER, decodedSender.hostRole)
+        assertEquals(HotspotInvitationCodec.SECURITY_WPA2, decodedSender.security)
+
+        val openHotspot = HotspotInvitation(
+            ssid = "OpenHotspot",
+            passphrase = "",
+            pairing = transfer,
+            hostRole = HotspotInvitationCodec.ROLE_SENDER,
+            security = HotspotInvitationCodec.SECURITY_OPEN
+        )
+        val decodedOpen = HotspotInvitationCodec.decode(
+            HotspotInvitationCodec.encode(openHotspot),
+            expiry.minusSeconds(1)
+        )
+        assertEquals("", decodedOpen.passphrase)
+        assertEquals(HotspotInvitationCodec.SECURITY_OPEN, decodedOpen.security)
+        assertEquals(HotspotInvitationCodec.ROLE_SENDER, decodedOpen.hostRole)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            HotspotInvitation("OpenHotspot", "non-empty", transfer, security = HotspotInvitationCodec.SECURITY_OPEN)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            HotspotInvitation("Wpa2Hotspot", "short", transfer, security = HotspotInvitationCodec.SECURITY_WPA2)
+        }
+    }
 }

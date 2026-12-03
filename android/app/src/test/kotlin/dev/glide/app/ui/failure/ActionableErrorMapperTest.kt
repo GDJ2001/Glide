@@ -54,6 +54,14 @@ class ActionableErrorMapperTest {
         val perms = ActionableErrorMapper.fromBlockedReason(BlockedReason.PermissionsRequired)
         assertEquals("Permissions required", perms.title)
         assertEquals("Open App settings", perms.primaryActionLabel)
+
+        val loc = ActionableErrorMapper.fromBlockedReason(BlockedReason.LocationDisabled)
+        assertEquals("Location is turned off", loc.title)
+        assertEquals("Open Location settings", loc.primaryActionLabel)
+
+        val hotspotConflict = ActionableErrorMapper.fromBlockedReason(BlockedReason.HotspotActiveOnReceiver)
+        assertEquals("Mobile Hotspot is active", hotspotConflict.title)
+        assertEquals("Open Hotspot settings", hotspotConflict.primaryActionLabel)
     }
 
     @Test

@@ -55,10 +55,10 @@ class NearbyPayloadBridge(
 
     private val lock = Any()
 
-    private val _controlMessages = MutableSharedFlow<ControlMessage>(extraBufferCapacity = 64)
+    private val _controlMessages = MutableSharedFlow<ControlMessage>(replay = 16, extraBufferCapacity = 64)
     val controlMessages: Flow<ControlMessage> = _controlMessages.asSharedFlow()
 
-    private val _incomingStreams = MutableSharedFlow<IncomingStream>(extraBufferCapacity = 16)
+    private val _incomingStreams = MutableSharedFlow<IncomingStream>(replay = 16, extraBufferCapacity = 16)
     val incomingStreams: Flow<IncomingStream> = _incomingStreams.asSharedFlow()
 
     private val _bulkProgress = MutableSharedFlow<BulkProgress>(extraBufferCapacity = 64)
@@ -395,10 +395,23 @@ class NearbyPayloadBridge(
                 }
             }
         }
+        resetSessionBuffers()
+    }
+
+    /**
+     * Clears replay caches and deduplication state between Nearby connection sessions so
+     * early post-SAS control frames (e.g. HELLO arriving before TransferCoordinator subscribes)
+     * are buffered within a session but never leak into subsequent sessions.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun resetSessionBuffers() {
+        _controlMessages.resetReplayCache()
+        _incomingStreams.resetReplayCache()
+        processedPayloadIds.clear()
     }
 
     private fun handlePayloadReceived(endpointId: String, payload: Payload) {
-        val peerId = PeerId(endpointId)
+        val peerId = NearbyDiscoveryAdapter.sanitizeEndpointId(endpointId)
         if (!isPeerConnected(peerId)) {
             // Threat model T01/T02: strictly drop unauthenticated payloads
             try { payload.close() } catch (_: Exception) {}
@@ -490,7 +503,7 @@ class NearbyPayloadBridge(
     }
 
     private fun handlePayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
-        val peerId = PeerId(endpointId)
+        val peerId = NearbyDiscoveryAdapter.sanitizeEndpointId(endpointId)
         if (!isPeerConnected(peerId)) {
             return
         }

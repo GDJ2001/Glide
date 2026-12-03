@@ -109,7 +109,7 @@ class LanListener(
             allowLoopbackForTesting = allowLoopbackForTesting
         )
         if (validation !is LanAddressValidationResult.Valid && networkScope != null) {
-            networkScope.evaluateLocalInterfacesFallback()
+            networkScope.refreshExtraLocalInterfaces()
             activeSubnets = (networkScope.networkState.value as? LanNetworkState.Available)?.subnets ?: emptyList()
             validation = LanAddressValidator.validateAddress(
                 address = remoteAddress,

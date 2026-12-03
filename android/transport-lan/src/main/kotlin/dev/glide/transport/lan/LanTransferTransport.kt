@@ -554,61 +554,67 @@ class LanTransferTransport(
             throw (lastError ?: IOException("Failed to connect to any invitation endpoint"))
         }
 
-        val inputStream = sslSocket.inputStream
-        val outputStream = sslSocket.outputStream
-        val writer = LanRecordWriter(outputStream, coalesceDataWrites = true)
+        try {
+            val inputStream = sslSocket.inputStream
+            val outputStream = sslSocket.outputStream
+            val writer = LanRecordWriter(outputStream, coalesceDataWrites = true)
 
-        // 2. Send BOOTSTRAP record
-        val senderSessionId = UUID.randomUUID().toString()
-        val bootstrap = LanBootstrapMessage(
-            v = 1,
-            invitationId = invitation.invitationId,
-            token = invitation.token,
-            invitationHash = invitation.invitationHash,
-            sessionId = senderSessionId,
-            role = pendingInvitation.bootstrapRole
-        )
-        val bootstrapBytes = LanBootstrapCodec.encodeBootstrap(bootstrap)
-        writer.writeBootstrap(bootstrapBytes)
-
-        // 3. Await BOOTSTRAP_RESULT record
-        val responseRecord = LanRecordReader.readRecord(inputStream)
-        if (responseRecord !is LanRecord.BootstrapResult) {
-            sslSocket.close()
-            throw IOException("Expected BOOTSTRAP_RESULT record, got: ${responseRecord.kind}")
-        }
-
-        val result = LanBootstrapCodec.decodeResult(responseRecord.jsonBytes)
-        if (!result.isAccepted) {
-            sslSocket.close()
-            throw IOException("LAN bootstrap rejected with code: ${result.code}")
-        }
-
-        // 4. Connection established
-        val peerDevice = PeerDevice(
-            id = peerId,
-            displayName = invitation.name
-        )
-
-        sslSocket.soTimeout = 0
-        val readerJob = coroutineScope.launch(start = CoroutineStart.LAZY) {
-            readLoop(peerId, sslSocket, inputStream)
-        }
-
-        activeConnections[peerId] = ActiveConnection(
-            peerId = peerId,
-            socket = sslSocket,
-            writer = writer,
-            readerJob = readerJob,
-            channelContext = AuthenticatedChannelContext(
-                sessionId = SessionId(senderSessionId),
-                channelBindingHex = invitation.spkiSha256
+            // 2. Send BOOTSTRAP record
+            val senderSessionId = UUID.randomUUID().toString()
+            val bootstrap = LanBootstrapMessage(
+                v = 1,
+                invitationId = invitation.invitationId,
+                token = invitation.token,
+                invitationHash = invitation.invitationHash,
+                sessionId = senderSessionId,
+                role = pendingInvitation.bootstrapRole
             )
-        )
+            val bootstrapBytes = LanBootstrapCodec.encodeBootstrap(bootstrap)
+            writer.writeBootstrap(bootstrapBytes)
 
-        readerJob.start()
+            // 3. Await BOOTSTRAP_RESULT record
+            val responseRecord = LanRecordReader.readRecord(inputStream)
+            if (responseRecord !is LanRecord.BootstrapResult) {
+                throw IOException("Expected BOOTSTRAP_RESULT record, got: ${responseRecord.kind}")
+            }
 
-        _connectionEvents.emit(ConnectionEvent.Connected(peerDevice))
+            val result = LanBootstrapCodec.decodeResult(responseRecord.jsonBytes)
+            if (!result.isAccepted) {
+                throw IOException("LAN bootstrap rejected with code: ${result.code}")
+            }
+
+            // 4. Connection established
+            val peerDevice = PeerDevice(
+                id = peerId,
+                displayName = invitation.name
+            )
+
+            sslSocket.soTimeout = 0
+            val readerJob = coroutineScope.launch(start = CoroutineStart.LAZY) {
+                readLoop(peerId, sslSocket, inputStream)
+            }
+
+            activeConnections[peerId] = ActiveConnection(
+                peerId = peerId,
+                socket = sslSocket,
+                writer = writer,
+                readerJob = readerJob,
+                channelContext = AuthenticatedChannelContext(
+                    sessionId = SessionId(senderSessionId),
+                    channelBindingHex = invitation.spkiSha256
+                )
+            )
+
+            readerJob.start()
+
+            _connectionEvents.emit(ConnectionEvent.Connected(peerDevice))
+        } catch (e: Throwable) {
+            if (activeConnections[peerId]?.socket === sslSocket) {
+                activeConnections.remove(peerId)
+            }
+            runCatching { sslSocket.close() }
+            throw e
+        }
     }
 
     private suspend fun initiateTrustedConnection(

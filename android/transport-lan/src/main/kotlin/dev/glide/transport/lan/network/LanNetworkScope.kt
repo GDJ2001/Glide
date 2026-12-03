@@ -122,9 +122,21 @@ open class LanNetworkScope(
                 synchronized(this@LanNetworkScope) {
                     val current = _networkState.value
                     if (current is LanNetworkState.Available && current.network == network) {
-                        invalidateAndCloseSockets("Network lost")
-                        _networkState.value = LanNetworkState.NoNetwork
-                        evaluateLocalInterfacesFallback()
+                        val (localAddrs, localSubnets) = collectLocalInterfaceSubnets()
+                        if ((AndroidHotspotConnections.hasActiveHost() || hasActiveSoftApOrP2pIpv4()) &&
+                            localSubnets.isNotEmpty()
+                        ) {
+                            // Dual-radio Android 11+: dropping wlan0 must not tear down active Hotspot listeners/sockets.
+                            _networkState.value = current.copy(
+                                network = null,
+                                localAddresses = localAddrs,
+                                subnets = localSubnets
+                            )
+                        } else {
+                            invalidateAndCloseSockets("Network lost")
+                            _networkState.value = LanNetworkState.NoNetwork
+                            evaluateLocalInterfacesFallback()
+                        }
                     }
                 }
             }
@@ -187,7 +199,10 @@ open class LanNetworkScope(
                 val isEligibleLocalLink = isLocalHotspotInterfaceName(ni.name.orEmpty())
                 for (ia in ni.interfaceAddresses) {
                     val addr = ia.address ?: continue
-                    if (!isEligibleLocalLink && addr.hostAddress !in AndroidHotspotConnections.host?.addresses.orEmpty()) continue
+                    if (!isEligibleLocalLink &&
+                        addr.hostAddress !in AndroidHotspotConnections.host?.addresses.orEmpty() &&
+                        addr.hostAddress !in AndroidHotspotConnections.clientAddresses
+                    ) continue
                     if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
                     val prefixLen = ia.networkPrefixLength.toInt().let {
                         if (it > 0) it else if (addr is java.net.Inet4Address) 24 else 64
@@ -240,6 +255,44 @@ open class LanNetworkScope(
                 generation = currentGeneration
             )
         }
+    }
+
+    /**
+     * Merges newly active local interfaces (such as a SoftAP/P2P Hotspot brought up while `wlan0`
+     * remains connected on dual-radio Android 11+ devices) into the current [LanNetworkState.Available]
+     * state WITHOUT incrementing [currentGeneration], dropping [network], or closing open sockets.
+     */
+    @Synchronized
+    fun refreshExtraLocalInterfaces(): LanNetworkState {
+        val current = _networkState.value
+        if (current is LanNetworkState.Closed) return current
+        val (localAddrs, localSubnets) = collectLocalInterfaceSubnets()
+        if (current is LanNetworkState.Available) {
+            if (localSubnets.isEmpty()) return current
+            val mergedAddrs = (current.localAddresses + localAddrs).distinct()
+            val mergedSubnets = (current.subnets + localSubnets).distinct()
+            if (mergedAddrs != current.localAddresses || mergedSubnets != current.subnets) {
+                val updated = current.copy(
+                    localAddresses = mergedAddrs,
+                    subnets = mergedSubnets
+                )
+                _networkState.value = updated
+                return updated
+            }
+            return current
+        }
+        if (localSubnets.isNotEmpty()) {
+            currentGeneration++
+            val available = LanNetworkState.Available(
+                network = null,
+                localAddresses = localAddrs,
+                subnets = localSubnets,
+                generation = currentGeneration
+            )
+            _networkState.value = available
+            return available
+        }
+        return current
     }
 
     @Synchronized
@@ -375,12 +428,9 @@ open class LanNetworkScope(
         val serverSocket = ServerSocket()
         try {
             serverSocket.reuseAddress = true
-            val bindAddress = state.localAddresses.firstOrNull()
-            if (bindAddress != null) {
-                serverSocket.bind(InetSocketAddress(bindAddress, port), backlog)
-            } else {
-                serverSocket.bind(InetSocketAddress(port), backlog)
-            }
+            // Bind wildcard (0.0.0.0) so dual-radio devices (e.g. wlan0 + ap0/p2p0) accept inbound
+            // connections on any active local interface; LanListener enforces on-link subnet checks.
+            serverSocket.bind(InetSocketAddress(port), backlog)
 
             activeServerSockets.add(serverSocket)
             return serverSocket

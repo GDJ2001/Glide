@@ -91,16 +91,26 @@ class MainActivity : ComponentActivity() {
             transferRuntime.refreshPersistentTrustState()
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 combine(
-                    persistentTrustManager.trustedPeers,
-                    transferRuntime.lanReceiverState,
-                    transferRuntime.isSessionActive,
-                    transferRuntime.pairingState
-                ) { peers, receiver, sessionActive, pairing ->
+                    combine(
+                        persistentTrustManager.trustedPeers,
+                        transferRuntime.lanReceiverState,
+                        transferRuntime.isSessionActive,
+                        transferRuntime.pairingState
+                    ) { peers, receiver, sessionActive, pairing ->
+                        Tuple4(peers, receiver, sessionActive, pairing)
+                    },
+                    transferRuntime.receiveReadinessState,
+                    transferRuntime.lanSenderHostState
+                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState ->
                     shouldAutoStartTrustedLanReceiver(
                         hasTrustedPeers = peers.isNotEmpty(),
                         lanReceiverState = receiver,
                         isSessionActive = sessionActive,
-                        pairingState = pairing
+                        pairingState = pairing,
+                        isNearbyAdvertisingActive =
+                            receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
+                                receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
+                        lanSenderHostState = senderHostState
                     )
                 }.collect { shouldStart ->
                     if (shouldStart) {
@@ -109,12 +119,17 @@ class MainActivity : ComponentActivity() {
                             ContextCompat.checkSelfPermission(this@MainActivity, it) ==
                                 PackageManager.PERMISSION_GRANTED
                         }
+                        val receiveStateNow = transferRuntime.receiveReadinessState.value
                         if (permitted &&
                             shouldAutoStartTrustedLanReceiver(
                                 hasTrustedPeers = persistentTrustManager.trustedPeers.first().isNotEmpty(),
                                 lanReceiverState = transferRuntime.lanReceiverState.value,
                                 isSessionActive = transferRuntime.isSessionActive.value,
-                                pairingState = transferRuntime.pairingState.value
+                                pairingState = transferRuntime.pairingState.value,
+                                isNearbyAdvertisingActive =
+                                    receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
+                                        receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
+                                lanSenderHostState = transferRuntime.lanSenderHostState.value
                             )
                         ) {
                             TransferService.startLanReceiver(
@@ -324,13 +339,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
 internal fun shouldAutoStartTrustedLanReceiver(
     hasTrustedPeers: Boolean,
     lanReceiverState: LanReceiverRuntimeState,
     isSessionActive: Boolean,
-    pairingState: dev.glide.app.ui.pairing.PairingUiState
+    pairingState: dev.glide.app.ui.pairing.PairingUiState,
+    isNearbyAdvertisingActive: Boolean = false,
+    lanSenderHostState: dev.glide.app.lan.LanSenderHostState = dev.glide.app.lan.LanSenderHostState.Idle
 ): Boolean {
     if (!hasTrustedPeers || lanReceiverState !is LanReceiverRuntimeState.Idle || isSessionActive) {
+        return false
+    }
+    if (isNearbyAdvertisingActive || lanSenderHostState !is dev.glide.app.lan.LanSenderHostState.Idle) {
         return false
     }
     return pairingState !is dev.glide.app.ui.pairing.PairingUiState.Connecting &&

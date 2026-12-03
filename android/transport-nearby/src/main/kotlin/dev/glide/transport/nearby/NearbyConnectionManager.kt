@@ -11,6 +11,7 @@ import dev.glide.core.domain.PeerDevice
 import dev.glide.core.domain.PeerId
 import dev.glide.core.ports.ConnectionEvent
 import dev.glide.core.ports.VerificationEvidence
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,7 +62,9 @@ sealed class LinkFailure {
 class NearbyConnectionManager(
     private val clientWrapper: NearbyClientWrapper,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
-    customPayloadCallback: PayloadCallback? = null
+    customPayloadCallback: PayloadCallback? = null,
+    private val onPeerDisconnected: ((PeerId) -> Unit)? = null,
+    private val onSessionInitiated: (() -> Unit)? = null
 ) {
     companion object {
         const val VERIFICATION_TIMEOUT_MS: Long = 60_000L
@@ -115,6 +118,7 @@ class NearbyConnectionManager(
 
         timeoutJob?.cancel()
         sdkApprovedBeforeLocal = false
+        onSessionInitiated?.invoke()
 
         val verifyingState = LinkState.Verifying(
             peerId = peerId,
@@ -137,7 +141,7 @@ class NearbyConnectionManager(
     }
 
     fun handleConnectionResult(endpointId: String, resolution: ConnectionResolution) {
-        val peerId = PeerId(endpointId.take(64))
+        val peerId = NearbyDiscoveryAdapter.sanitizeEndpointId(endpointId)
         val current = _linkState.value
 
         if (current is LinkState.Verifying && current.peerId == peerId) {
@@ -175,12 +179,13 @@ class NearbyConnectionManager(
 
     fun handleDisconnected(endpointId: String) {
         timeoutJob?.cancel()
-        val peerId = PeerId(endpointId.take(64))
+        val peerId = NearbyDiscoveryAdapter.sanitizeEndpointId(endpointId)
         val current = _linkState.value
 
         if ((current is LinkState.Connected && current.peer.id == peerId) ||
             (current is LinkState.Verifying && current.peerId == peerId) ||
             (current is LinkState.Connecting && current.peerId == peerId)) {
+            onPeerDisconnected?.invoke(peerId)
             _linkState.value = LinkState.Disconnected
             scope.launch {
                 _connectionEvents.emit(ConnectionEvent.Disconnected(peerId))
@@ -193,16 +198,37 @@ class NearbyConnectionManager(
         peerName: String,
         localDeviceName: String
     ) {
-        disconnectActiveConnection()
+        val hadActive = disconnectActiveConnection()
+        if (hadActive) {
+            delay(200L)
+        }
         val safeLocalName = NearbyDiscoveryAdapter.sanitizeDeviceName(localDeviceName, fallback = "Glide Sender")
         _linkState.value = LinkState.Connecting(peerId, peerName)
 
         try {
             clientWrapper.requestConnection(safeLocalName, peerId.value, connectionLifecycleCallback)
-        } catch (e: Exception) {
-            _linkState.value = LinkState.Failed(LinkFailure.TransportError(e.message ?: "Failed to request connection"))
-            _connectionEvents.emit(ConnectionEvent.Failed(peerId, e.message ?: "Request connection error"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (firstError: Exception) {
+            clientWrapper.disconnectActiveEndpoints()
+            delay(300L)
+            try {
+                clientWrapper.requestConnection(safeLocalName, peerId.value, connectionLifecycleCallback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (retryError: Exception) {
+                _linkState.value = LinkState.Failed(
+                    LinkFailure.TransportError(retryError.message ?: firstError.message ?: "Failed to request connection")
+                )
+                _connectionEvents.emit(
+                    ConnectionEvent.Failed(peerId, retryError.message ?: firstError.message ?: "Request connection error")
+                )
+            }
         }
+    }
+
+    fun disconnectAllActive() {
+        disconnectActiveConnection()
     }
 
     suspend fun acceptConnection(peerId: PeerId) {
@@ -243,6 +269,7 @@ class NearbyConnectionManager(
         val current = _linkState.value
         if (current is LinkState.Verifying && current.peerId == peerId) {
             timeoutJob?.cancel()
+            onPeerDisconnected?.invoke(peerId)
             try {
                 clientWrapper.rejectConnection(peerId.value)
             } catch (_: Exception) {}
@@ -250,6 +277,7 @@ class NearbyConnectionManager(
             _connectionEvents.emit(ConnectionEvent.Rejected(peerId))
         } else if (current is LinkState.Connecting && current.peerId == peerId) {
             timeoutJob?.cancel()
+            onPeerDisconnected?.invoke(peerId)
             try {
                 clientWrapper.disconnectFromEndpoint(peerId.value)
             } catch (_: Exception) {}
@@ -261,6 +289,7 @@ class NearbyConnectionManager(
     private suspend fun handleTimeout(peerId: PeerId) {
         val current = _linkState.value
         if (current is LinkState.Verifying && current.peerId == peerId) {
+            onPeerDisconnected?.invoke(peerId)
             try {
                 clientWrapper.rejectConnection(peerId.value)
             } catch (_: Exception) {
@@ -285,21 +314,31 @@ class NearbyConnectionManager(
         }
     }
 
-    private fun disconnectActiveConnection() {
+    private fun disconnectActiveConnection(): Boolean {
         timeoutJob?.cancel()
         val current = _linkState.value
-        when (current) {
+        val hadActive = when (current) {
             is LinkState.Connected -> {
+                onPeerDisconnected?.invoke(current.peer.id)
                 clientWrapper.disconnectFromEndpoint(current.peer.id.value)
+                _linkState.value = LinkState.Disconnected
+                true
             }
             is LinkState.Verifying -> {
+                onPeerDisconnected?.invoke(current.peerId)
                 clientWrapper.disconnectFromEndpoint(current.peerId.value)
+                _linkState.value = LinkState.Disconnected
+                true
             }
             is LinkState.Connecting -> {
+                onPeerDisconnected?.invoke(current.peerId)
                 clientWrapper.disconnectFromEndpoint(current.peerId.value)
+                _linkState.value = LinkState.Disconnected
+                true
             }
-            else -> {}
+            else -> false
         }
-        _linkState.value = LinkState.Disconnected
+        clientWrapper.disconnectActiveEndpoints()
+        return hadActive
     }
 }

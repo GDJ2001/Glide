@@ -49,10 +49,13 @@ class FakeNearbyClientWrapper : NearbyClientWrapper {
         private set
     var stopAllEndpointsCallCount: Int = 0
         private set
+    var disconnectActiveEndpointsCallCount: Int = 0
+        private set
 
     var startDiscoveryFailure: Exception? = null
     var startAdvertisingFailure: Exception? = null
     var requestConnectionFailure: Exception? = null
+    val queuedRequestConnectionFailures = ArrayDeque<Exception>()
     var acceptConnectionFailure: Exception? = null
     var rejectConnectionFailure: Exception? = null
     var sendPayloadFailure: Exception? = null
@@ -101,6 +104,9 @@ class FakeNearbyClientWrapper : NearbyClientWrapper {
         endpointId: String,
         callback: ConnectionLifecycleCallback
     ) {
+        if (queuedRequestConnectionFailures.isNotEmpty()) {
+            throw queuedRequestConnectionFailures.removeFirst()
+        }
         requestConnectionFailure?.let { throw it }
         requestedConnections.add(name to endpointId)
         connectionCallback = callback
@@ -141,6 +147,10 @@ class FakeNearbyClientWrapper : NearbyClientWrapper {
         endpointId: String
     ) {
         disconnectedEndpoints.add(endpointId)
+    }
+
+    override fun disconnectActiveEndpoints() {
+        disconnectActiveEndpointsCallCount++
     }
 
     override fun stopAllEndpoints() {

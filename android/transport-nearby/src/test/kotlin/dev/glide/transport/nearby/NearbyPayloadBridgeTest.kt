@@ -387,4 +387,41 @@ class NearbyPayloadBridgeTest {
 
         sendJob.cancel()
     }
+
+    @Test
+    fun `earlyControlPayloadBeforeCollectorSubscribes is buffered and cleared on disconnect`() = runTest {
+        val bridge = createBridge()
+        val helloBytes = "{\"type\":\"HELLO\",\"major\":1}".toByteArray(Charsets.UTF_8)
+
+        // Simulate fast sender transmitting HELLO immediately after SAS before receiver coordinator collects
+        bridge.payloadCallback.onPayloadReceived(peer1.value, Payload.fromBytes(helloBytes))
+        runCurrent()
+
+        val firstSessionControls = mutableListOf<ByteArray>()
+        val job1 = launch {
+            bridge.observeControl().collect { msg ->
+                firstSessionControls.add(msg.payload)
+            }
+        }
+        runCurrent()
+
+        assertEquals(1, firstSessionControls.size)
+        assertArrayEquals(helloBytes, firstSessionControls[0])
+        job1.cancel()
+
+        // Disconnect clears replay cache so subsequent session does not replay stale HELLO
+        bridge.onDisconnected(peer1)
+        runCurrent()
+
+        val secondSessionControls = mutableListOf<ByteArray>()
+        val job2 = launch {
+            bridge.observeControl().collect { msg ->
+                secondSessionControls.add(msg.payload)
+            }
+        }
+        runCurrent()
+
+        assertEquals(0, secondSessionControls.size)
+        job2.cancel()
+    }
 }

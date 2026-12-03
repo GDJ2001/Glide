@@ -50,4 +50,16 @@ class ConnectionSetupTest {
         assertNull(setup.blockedRequest)
         assertNull(setup.blocker)
     }
+
+    @Test
+    fun automaticActionMapsLocationAndHotspotConflictCleanly() {
+        assertEquals(
+            android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            dev.glide.app.connectivity.automaticActionFor(BlockedReason.LocationDisabled)
+        )
+        assertEquals(
+            android.provider.Settings.ACTION_WIRELESS_SETTINGS,
+            dev.glide.app.connectivity.automaticActionFor(BlockedReason.HotspotActiveOnReceiver)
+        )
+    }
 }

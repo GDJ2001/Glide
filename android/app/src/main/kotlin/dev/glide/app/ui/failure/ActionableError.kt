@@ -69,6 +69,22 @@ object ActionableErrorMapper {
                 category = FailureCategory.Environment,
                 isRecoverable = true
             )
+            is BlockedReason.LocationDisabled -> ActionableError(
+                title = "Location is turned off",
+                userWording = "Android requires Location services to start a Hotspot or discover nearby devices on this OS version.",
+                primaryActionLabel = "Open Location settings",
+                secondaryActionLabel = "Check again",
+                category = FailureCategory.Environment,
+                isRecoverable = true
+            )
+            is BlockedReason.HotspotActiveOnReceiver -> ActionableError(
+                title = "Mobile Hotspot is active",
+                userWording = "Turn off Mobile Hotspot on this receiving phone so Wi-Fi can connect to the sender's hotspot.",
+                primaryActionLabel = "Open Hotspot settings",
+                secondaryActionLabel = "Check again",
+                category = FailureCategory.Environment,
+                isRecoverable = true
+            )
             is BlockedReason.LanPermissionDenied -> ActionableError(
                 title = "Local network access denied",
                 userWording = "Allow local-network access to connect; Settings after permanent denial",

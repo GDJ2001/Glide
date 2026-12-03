@@ -12,6 +12,19 @@ import java.net.NetworkInterface
 
 internal object HotspotInterfaceWatcher {
 
+    internal fun isExternalSoftApInterfaceName(
+        rawName: String,
+        isWifiStaEnabled: Boolean,
+        wifiApEnabled: Boolean
+    ): Boolean {
+        val name = rawName.trim().lowercase()
+        // Wi-Fi Direct interfaces (e.g. p2p-wlan0-0 on a P2P client, or p2p0 on a GO owned via
+        // AndroidHotspotConnections.host) must never be mistaken for an external system SoftAP.
+        if (name.startsWith("p2p")) return false
+        return isSoftApInterfaceCandidate(name, isWifiStaEnabled) ||
+            (wifiApEnabled && isLocalHotspotInterfaceName(name))
+    }
+
     @Suppress("DEPRECATION")
     suspend fun hasActiveHotspotIpv4(context: Context? = null): Boolean = withContext(Dispatchers.IO) {
         if (AndroidHotspotConnections.host?.addresses?.isNotEmpty() == true) {
@@ -20,16 +33,20 @@ internal object HotspotInterfaceWatcher {
         val wifi = context?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val wifiStaEnabled = runCatching { wifi?.isWifiEnabled }.getOrNull() ?: true
         val wifiApEnabled = isWifiApEnabled(wifi)
+        val clientAddrs = AndroidHotspotConnections.clientAddresses
 
         runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
             interfaces.asSequence().any { ni ->
                 if (!ni.isUp || ni.isLoopback) return@any false
-                val matchesSoftAp = isSoftApInterfaceCandidate(ni.name.orEmpty(), wifiStaEnabled) ||
-                    (wifiApEnabled && isLocalHotspotInterfaceName(ni.name.orEmpty()))
-                if (!matchesSoftAp) return@any false
+                if (!isExternalSoftApInterfaceName(ni.name.orEmpty(), wifiStaEnabled, wifiApEnabled)) {
+                    return@any false
+                }
                 ni.inetAddresses.asSequence().any { addr ->
-                    addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress
+                    addr is Inet4Address &&
+                        !addr.isLoopbackAddress &&
+                        addr.isSiteLocalAddress &&
+                        addr.hostAddress !in clientAddrs
                 }
             }
         }.getOrDefault(false)

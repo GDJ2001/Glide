@@ -598,6 +598,50 @@ class Hard008LanQrProductionFlowTest {
         }
     }
 
+    @Test
+    fun senderHotspotHost_acceptsReceiverViaInvitationAndCompletesTlsBootstrap() = runBlocking {
+        val sender = controller()
+        val receiver = controller()
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val senderConnected = CompletableDeferred<PeerDevice>()
+        val receiverConnected = CompletableDeferred<PeerDevice>()
+        try {
+            assertTrue(
+                sender.startSenderHotspotHost(
+                    ownerScope = owner,
+                    localDeviceName = "Sender Hotspot Phone",
+                    hostCreator = { null },
+                    onConnected = { _, peer -> senderConnected.complete(peer) }
+                )
+            )
+            val ready = withTimeout(10_000) {
+                sender.senderHostState.filterIsInstance<dev.glide.app.lan.LanSenderHostState.Ready>().first()
+            }
+            assertTrue(
+                receiver.startReceiverViaInvitation(
+                    ownerScope = owner,
+                    invitation = ready.invitation,
+                    localDeviceName = "Receiver Wi-Fi Phone",
+                    onConnected = { _, peer -> receiverConnected.complete(peer) },
+                    onFailure = { reason ->
+                        if (!receiverConnected.isCompleted) {
+                            receiverConnected.completeExceptionally(AssertionError("Receiver failed: $reason"))
+                        }
+                    }
+                )
+            )
+            withTimeout(10_000) {
+                assertTrue(senderConnected.await().id.value.isNotEmpty())
+                assertTrue(receiverConnected.await().id.value.isNotEmpty())
+            }
+            assertTrue(sender.senderHostState.value is dev.glide.app.lan.LanSenderHostState.Connected)
+        } finally {
+            receiver.stopAll()
+            sender.stopSenderHotspotHost()
+            owner.cancel()
+        }
+    }
+
     private fun controller(): ProductionLanController =
         ProductionLanController.forTesting(
             networkScopeFactory = ::availableLoopbackScope

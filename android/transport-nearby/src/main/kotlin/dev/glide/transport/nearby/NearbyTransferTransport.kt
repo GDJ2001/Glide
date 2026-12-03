@@ -56,12 +56,15 @@ class NearbyTransferTransport(
         val connectionManager = NearbyConnectionManager(
             clientWrapper = clientWrapper,
             scope = scope,
-            customPayloadCallback = payloadBridge.payloadCallback
+            customPayloadCallback = payloadBridge.payloadCallback,
+            onPeerDisconnected = payloadBridge::onDisconnected,
+            onSessionInitiated = payloadBridge::resetSessionBuffers
         ).also { cmRef = it }
         val discoveryAdapter = NearbyDiscoveryAdapter(clientWrapper)
     }
 
     override suspend fun startDiscovery(serviceId: String): Flow<DiscoveryEvent> {
+        connectionManager.disconnectAllActive()
         return discoveryAdapter.discoverPeers(serviceId = serviceId)
     }
 
@@ -70,6 +73,7 @@ class NearbyTransferTransport(
     }
 
     override suspend fun startAdvertising(serviceId: String, localDeviceName: String): Flow<AdvertisingEvent> {
+        connectionManager.disconnectAllActive()
         return discoveryAdapter.advertiseReadiness(
             serviceId = serviceId,
             localDeviceName = localDeviceName,

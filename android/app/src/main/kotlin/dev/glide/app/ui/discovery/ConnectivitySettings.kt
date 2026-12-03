@@ -24,6 +24,8 @@ internal fun connectivitySettingsIntent(context: Context, reason: BlockedReason)
     when (reason) {
         is BlockedReason.BluetoothDisabled -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
         is BlockedReason.WifiDisabled, is BlockedReason.NoLocalNetwork -> Intent(Settings.ACTION_WIFI_SETTINGS)
+        is BlockedReason.LocationDisabled -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+        is BlockedReason.HotspotActiveOnReceiver -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
         is BlockedReason.VpnActive -> Intent(Settings.ACTION_VPN_SETTINGS)
         else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)

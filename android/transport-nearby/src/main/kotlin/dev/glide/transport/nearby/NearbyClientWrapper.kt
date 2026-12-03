@@ -3,13 +3,17 @@ package dev.glide.transport.nearby
 import android.content.Context
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
+import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
+import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.ConnectionsClient
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.nearby.connection.DiscoveryOptions
 import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
 import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.Collections
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -94,6 +98,11 @@ interface NearbyClientWrapper {
     )
 
     /**
+     * Disconnects any currently tracked active endpoints without tearing down discovery or advertising.
+     */
+    fun disconnectActiveEndpoints() {}
+
+    /**
      * Stops all active discovery, advertising, and endpoint connections.
      */
     fun stopAllEndpoints()
@@ -107,6 +116,29 @@ class AndroidNearbyClientWrapper(
 ) : NearbyClientWrapper {
 
     constructor(context: Context) : this(Nearby.getConnectionsClient(context.applicationContext))
+
+    private val activeEndpoints = Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun wrapLifecycleCallback(delegate: ConnectionLifecycleCallback): ConnectionLifecycleCallback {
+        return object : ConnectionLifecycleCallback() {
+            override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+                activeEndpoints.add(endpointId)
+                delegate.onConnectionInitiated(endpointId, info)
+            }
+
+            override fun onConnectionResult(endpointId: String, resolution: ConnectionResolution) {
+                if (resolution.status.statusCode != ConnectionsStatusCodes.STATUS_OK) {
+                    activeEndpoints.remove(endpointId)
+                }
+                delegate.onConnectionResult(endpointId, resolution)
+            }
+
+            override fun onDisconnected(endpointId: String) {
+                activeEndpoints.remove(endpointId)
+                delegate.onDisconnected(endpointId)
+            }
+        }
+    }
 
     override suspend fun startDiscovery(
         serviceId: String,
@@ -145,7 +177,7 @@ class AndroidNearbyClientWrapper(
             continuation.invokeOnCancellation {
                 client.stopAdvertising()
             }
-            client.startAdvertising(name, serviceId, callback, options)
+            client.startAdvertising(name, serviceId, wrapLifecycleCallback(callback), options)
                 .addOnSuccessListener {
                     if (continuation.isActive) {
                         continuation.resume(Unit)
@@ -172,7 +204,7 @@ class AndroidNearbyClientWrapper(
             continuation.invokeOnCancellation {
                 client.disconnectFromEndpoint(endpointId)
             }
-            client.requestConnection(name, endpointId, callback)
+            client.requestConnection(name, endpointId, wrapLifecycleCallback(callback))
                 .addOnSuccessListener {
                     if (continuation.isActive) {
                         continuation.resume(Unit)
@@ -261,10 +293,21 @@ class AndroidNearbyClientWrapper(
     }
 
     override fun disconnectFromEndpoint(endpointId: String) {
+        activeEndpoints.remove(endpointId)
         client.disconnectFromEndpoint(endpointId)
     }
 
+    override fun disconnectActiveEndpoints() {
+        val snapshot = synchronized(activeEndpoints) {
+            activeEndpoints.toList().also { activeEndpoints.clear() }
+        }
+        snapshot.forEach { endpointId ->
+            client.disconnectFromEndpoint(endpointId)
+        }
+    }
+
     override fun stopAllEndpoints() {
+        activeEndpoints.clear()
         client.stopAllEndpoints()
     }
 }

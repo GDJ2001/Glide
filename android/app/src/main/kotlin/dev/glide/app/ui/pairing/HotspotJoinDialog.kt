@@ -14,10 +14,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,11 +31,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import dev.glide.app.ui.components.GlideIconAction
 import dev.glide.app.connectivity.ConnectionKind
+import dev.glide.app.ui.discovery.BlockedReason
+import dev.glide.app.ui.discovery.ConnectionSetupRecovery
 import dev.glide.app.ui.discovery.rememberConnectionSetup
 import dev.glide.core.pairing.HotspotInvitation
 import dev.glide.transport.lan.network.AndroidHotspotConnections
@@ -89,27 +96,32 @@ internal fun HotspotJoinDialog(
         joining = false
     }
     val tryJoin: () -> Unit = {
-        joining = true
-        joinJob = scope.launch {
-            try {
-                if (AndroidHotspotConnections.join(
-                        context, invitation.ssid, invitation.passphrase, invitation.pairing.expiresAt.toLong()
-                    )) {
-                    completeJoin()
-                } else {
-                    manual = true
+        if (!joining && joinJob?.isActive != true) {
+            joining = true
+            joinJob = scope.launch {
+                try {
+                    if (AndroidHotspotConnections.join(
+                            context = context,
+                            ssid = invitation.ssid,
+                            password = invitation.passphrase,
+                            expiresAtSeconds = invitation.pairing.expiresAt.toLong(),
+                            security = invitation.security,
+                            targetEndpoints = invitation.pairing.endpoints
+                        )) {
+                        completeJoin()
+                    } else {
+                        manual = true
+                    }
+                } finally {
+                    joining = false
+                    joinJob = null
                 }
-            } finally {
-                joining = false
-                joinJob = null
             }
         }
     }
     suspend fun isOnHotspotSubnet(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
         LanNetworkScope(context.applicationContext).use { network ->
-            if (network.networkState.value !is LanNetworkState.Available) {
-                network.evaluateLocalInterfacesFallback()
-            }
+            network.refreshExtraLocalInterfaces()
             withTimeoutOrNull(timeoutMs) {
                 network.networkState.filterIsInstance<LanNetworkState.Available>().first { state ->
                     invitation.pairing.endpoints.any { endpoint ->
@@ -158,36 +170,90 @@ internal fun HotspotJoinDialog(
             }
             if (alreadyConnected) {
                 completeJoin()
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setup.start(ConnectionKind.Hotspot, onBlocked = { manual = true }, onReady = tryJoin)
             } else {
-                manual = true
+                setup.start(
+                    kind = ConnectionKind.HotspotJoin,
+                    onBlocked = { reason ->
+                        if (reason is BlockedReason.WifiDisabled) {
+                            notice = "Turn on Wi-Fi to connect automatically to \"${invitation.ssid}\"."
+                        } else {
+                            manual = true
+                        }
+                    },
+                    onReady = tryJoin
+                )
             }
-        } else if (setup.pending == null && !joining) {
-            // An Activity recreation can interrupt the OS network chooser.
-            manual = true
         }
     }
+
+    // Grab the radio with WifiNetworkSpecifier as soon as Wi-Fi is ON once any OS settings panel is closed.
+    androidx.compose.runtime.LaunchedEffect(invitation, setup.blocker, setup.pending, manual) {
+        if (setup.blocker is BlockedReason.WifiDisabled && setup.pending == null && !joining && !manual) {
+            while (!AndroidHotspotConnections.isWifiEnabled(context)) {
+                delay(200L)
+            }
+            delay(250L)
+            if (!joining) {
+                notice = null
+                manual = false
+                setup.cancel()
+                tryJoin()
+            }
+        }
+    }
+
+    ConnectionSetupRecovery(
+        setup = setup,
+        kind = ConnectionKind.HotspotJoin,
+        onCancel = {
+            cancelInFlightAutoJoin()
+            onDismiss()
+        }
+    )
     AlertDialog(
         onDismissRequest = {
             cancelInFlightAutoJoin()
             onDismiss()
         },
-        title = { Text("Join hotspot") },
+        title = {
+            Text(
+                if (manual) "Join hotspot"
+                else "Connecting to ${invitation.pairing.name.ifBlank { "hotspot" }}"
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                HotspotCredentials(invitation.ssid, invitation.passphrase) { copyNotice = it }
-                copyNotice?.let { message ->
-                    Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
-                notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 if (manual) {
+                    HotspotCredentials(invitation.ssid, invitation.passphrase) { copyNotice = it }
+                    copyNotice?.let { message ->
+                        Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                    notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                     Text("1. Copy the password above.\n2. Join \"${invitation.ssid}\" in Wi-Fi settings.\n3. Return to Glide to connect.")
                     GlideIconAction(Icons.Default.Settings, "Open Wi-Fi settings", openManualWifiSettings)
                 } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                notice ?: if (joining) {
+                                    "Joining hotspot \"${invitation.ssid}\"…"
+                                } else {
+                                    "Preparing Wi-Fi connection…"
+                                }
+                            )
+                        }
+                    }
                     TextButton(onClick = openManualWifiSettings) {
                         Text("Join manually in Wi-Fi settings")
                     }
@@ -197,8 +263,6 @@ internal fun HotspotJoinDialog(
         confirmButton = {
             if (manual) {
                 Button(enabled = !joining, onClick = checkManualConnection) { Text("Continue") }
-            } else {
-                Text(if (joining) "Connecting…" else "Preparing connection…")
             }
         },
         dismissButton = {

@@ -283,4 +283,19 @@ class NearbyConnectionManagerTest {
 
         job.cancel()
     }
+
+    @Test
+    fun `initiateConnection clears lingering endpoints and retries once on transient failure`() = runTest {
+        manager = createManager(backgroundScope)
+        fakeClient.queuedRequestConnectionFailures.addLast(
+            IllegalStateException("outgoing connections are disallowed")
+        )
+
+        manager.initiateConnection(PeerId("ep-next"), "Peer Next", "Local Sender")
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(fakeClient.disconnectActiveEndpointsCallCount >= 2)
+        assertEquals(listOf("Local Sender" to "ep-next"), fakeClient.requestedConnections)
+        assertTrue(manager.linkState.value is LinkState.Connecting)
+    }
 }

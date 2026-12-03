@@ -247,7 +247,7 @@ class LanSubnetPresenceBeacon(
             allowLoopbackForTesting = allowLoopbackForTesting
         )
         if (validation !is LanAddressValidationResult.Valid) {
-            networkScope.evaluateLocalInterfacesFallback()
+            networkScope.refreshExtraLocalInterfaces()
             state = networkScope.networkState.value as? LanNetworkState.Available
             validation = LanAddressValidator.validateAddress(
                 address = sender,

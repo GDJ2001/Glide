@@ -19,6 +19,7 @@ import dev.glide.app.connectivity.connectionBlocker
 import dev.glide.app.connectivity.hasPermission
 import dev.glide.app.connectivity.requiredPermissions
 import dev.glide.app.ui.failure.ActionableErrorMapper
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal data class ConnectionRequest(
@@ -109,7 +110,19 @@ internal fun rememberConnectionSetup(): ConnectionSetup {
                 return@launch
             }
 
-            val reason = manualReason ?: connectionBlocker(context, request.kind)
+            val returningFromPanel = manualReason == null && request.launchedPanels.any { it != "permission" }
+            var reason = manualReason ?: connectionBlocker(context, request.kind)
+            if (returningFromPanel &&
+                (reason is BlockedReason.WifiDisabled || reason is BlockedReason.NoLocalNetwork)
+            ) {
+                var attempts = 0
+                while (attempts < 15 && reason != null) {
+                    delay(200L)
+                    if (setup.pending !== request) return@launch
+                    reason = connectionBlocker(context, request.kind)
+                    attempts++
+                }
+            }
             if (setup.pending !== request) return@launch
             val panel = manualReason?.let { connectivitySettingsIntent(context, it) }
                 ?: automaticActionFor(reason)?.let(::Intent)

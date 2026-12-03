@@ -4,13 +4,16 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import dev.glide.app.lan.HotspotInterfaceWatcher
 import dev.glide.app.permission.PermissionPolicy
 import dev.glide.app.ui.settings.NearbyDiagnosticsState
+import dev.glide.transport.lan.network.AndroidHotspotConnections
 import dev.glide.transport.lan.network.LanNetworkScope
 import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.nearby.AndroidNearbyAvailabilityChecker
@@ -21,20 +24,22 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import dev.glide.app.ui.discovery.BlockedReason
 
-internal enum class ConnectionKind { Nearby, Lan, Hotspot }
+internal enum class ConnectionKind { Nearby, Lan, Hotspot, HotspotJoin }
 
 internal fun automaticActionFor(reason: BlockedReason?): String? = when (reason) {
     BlockedReason.BluetoothDisabled -> BluetoothAdapter.ACTION_REQUEST_ENABLE
     BlockedReason.WifiDisabled, BlockedReason.NoLocalNetwork ->
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS
+    BlockedReason.LocationDisabled -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+    BlockedReason.HotspotActiveOnReceiver -> Settings.ACTION_WIRELESS_SETTINGS
     else -> null
 }
 
 internal fun requiredPermissions(kind: ConnectionKind): List<String> = when (kind) {
     ConnectionKind.Nearby -> PermissionPolicy.nearbyTransferPermissions()
     ConnectionKind.Lan -> PermissionPolicy.lanTransferPermissions()
-    ConnectionKind.Hotspot -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        listOf(PermissionPolicy.PERMISSION_NEARBY_WIFI_DEVICES)
+    ConnectionKind.Hotspot, ConnectionKind.HotspotJoin -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        PermissionPolicy.nearbyTransferPermissions()
     } else {
         listOf(PermissionPolicy.PERMISSION_ACCESS_FINE_LOCATION, PermissionPolicy.PERMISSION_ACCESS_COARSE_LOCATION)
     }
@@ -42,6 +47,17 @@ internal fun requiredPermissions(kind: ConnectionKind): List<String> = when (kin
 
 internal fun Context.hasPermission(permission: String): Boolean =
     ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+internal fun isLocationRequiredAndDisabled(
+    context: Context,
+    apiLevel: Int = Build.VERSION.SDK_INT
+): Boolean {
+    if (apiLevel > Build.VERSION_CODES.S_V2) return false
+    val locationManager = runCatching {
+        context.applicationContext.getSystemService(LocationManager::class.java)
+    }.getOrNull() ?: return false
+    return !runCatching { LocationManagerCompat.isLocationEnabled(locationManager) }.getOrDefault(true)
+}
 
 internal suspend fun connectionBlocker(context: Context, kind: ConnectionKind): BlockedReason? {
     if (!requiredPermissions(kind).all { context.hasPermission(it) }) {
@@ -55,7 +71,25 @@ internal suspend fun connectionBlocker(context: Context, kind: ConnectionKind): 
             NearbyHardwareStatus.WifiDisabled -> BlockedReason.WifiDisabled
             else -> null // The discovery controller owns transport and Play Services failures.
         }
-        ConnectionKind.Hotspot -> null // The platform network request manages its own chooser.
+        ConnectionKind.Hotspot -> {
+            if (isLocationRequiredAndDisabled(context)) BlockedReason.LocationDisabled
+            else null // Sender Hotspot mode opens SoftAP/P2P without requiring Wi-Fi STA on.
+        }
+        ConnectionKind.HotspotJoin -> {
+            if (isLocationRequiredAndDisabled(context)) {
+                BlockedReason.LocationDisabled
+            } else if (!AndroidHotspotConnections.isStaApConcurrencySupported(context) &&
+                AndroidHotspotConnections.hasExternalSystemSoftAp(context)
+            ) {
+                BlockedReason.HotspotActiveOnReceiver
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                !AndroidHotspotConnections.isWifiEnabled(context)
+            ) {
+                BlockedReason.WifiDisabled
+            } else {
+                null
+            }
+        }
         ConnectionKind.Lan -> withContext(Dispatchers.IO) {
             LanNetworkScope(context.applicationContext).use { network ->
                 val observed = withTimeoutOrNull(2_000) {

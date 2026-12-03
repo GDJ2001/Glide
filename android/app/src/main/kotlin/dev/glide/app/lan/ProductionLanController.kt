@@ -12,10 +12,19 @@ import dev.glide.core.domain.PeerDevice
 import dev.glide.core.domain.PeerId
 import dev.glide.core.domain.TrustedPeerRecord
 import dev.glide.core.identity.PersistentTrustManager
+import dev.glide.core.pairing.HotspotInvitation
+import dev.glide.core.pairing.HotspotInvitationCodec
+import dev.glide.core.pairing.InvitationCodec
 import dev.glide.core.pairing.LanEndpoint
 import dev.glide.core.pairing.LanInvitation
 import dev.glide.core.ports.ConnectionEvent
+import dev.glide.core.transport.lan.LanBootstrapMessage
 import dev.glide.transport.lan.LanTransferTransport
+import dev.glide.transport.lan.discovery.DiscoveredHotspotHost
+import dev.glide.transport.lan.discovery.HotspotBleSignaler
+import dev.glide.transport.lan.network.AndroidHotspotConnections
+import dev.glide.transport.lan.network.LanAddressValidationResult
+import dev.glide.transport.lan.network.LanAddressValidator
 import dev.glide.transport.lan.network.LanNetworkScope
 import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.lan.pairing.InvitationAuthority
@@ -61,18 +70,43 @@ sealed interface LanReceiverRuntimeState {
     ) : LanReceiverRuntimeState
 }
 
+sealed interface LanSenderHostState {
+    data object Idle : LanSenderHostState
+    data object Starting : LanSenderHostState
+
+    data class Ready(
+        val invitation: LanInvitation,
+        val hotspotQr: String?,
+        val hotspotSsid: String,
+        val hotspotPassphrase: String,
+        val isExternalHotspot: Boolean,
+        val endpointsSummary: String
+    ) : LanSenderHostState
+
+    data class Connected(
+        val peer: PeerDevice
+    ) : LanSenderHostState
+
+    data class Error(
+        val message: String,
+        val canRetry: Boolean = true
+    ) : LanSenderHostState
+}
+
 /**
- * Service-scoped production owner for Android LAN QR pairing.
+ * Service-scoped production owner for Android LAN QR & Hotspot pairing.
  *
  * Socket/key/invitation creation deliberately lives outside Compose/ViewModels:
  * - a live [LanNetworkScope] must be available before minting;
  * - the SPKI pin comes from a fresh Android Keystore lease identity;
- * - the QR endpoint comes from the bound [LanListener] port + active network addresses;
- * - the exact [InvitationAuthority] used to mint the QR is attached to the receiver transport,
+ * - the QR / BLE endpoint comes from the bound [LanListener] port + active network addresses;
+ * - the exact [InvitationAuthority] used to mint the invitation is attached to the host transport,
  *   so BOOTSTRAP consumes that invitation atomically.
  */
 @Singleton
 class ProductionLanController private constructor(
+    private val appContext: Context?,
+    private val bleSignaler: HotspotBleSignaler?,
     private val networkScopeFactory: () -> LanNetworkScope,
     private val identityFactory: () -> LanLeaseIdentity,
     private val permissionChecker: (String) -> Boolean,
@@ -95,6 +129,8 @@ class ProductionLanController private constructor(
     constructor(
         @ApplicationContext context: Context
     ) : this(
+        appContext = context.applicationContext,
+        bleSignaler = HotspotBleSignaler(context.applicationContext),
         networkScopeFactory = { LanNetworkScope(context.applicationContext) },
         identityFactory = { LanLeaseIdentity.create(ttlMillis = RECEIVER_LEASE_TTL_MS, preferAndroidKeyStore = true) },
         permissionChecker = { permission ->
@@ -133,6 +169,19 @@ class ProductionLanController private constructor(
         val networkJob: Job
     )
 
+    private data class SenderHostResources(
+        val networkScope: LanNetworkScope,
+        val identity: LanLeaseIdentity,
+        val listener: LanListener,
+        val authority: InvitationAuthority,
+        val transport: LanTransferTransport,
+        val listenerScope: CoroutineScope,
+        val transportScope: CoroutineScope,
+        val connectionJob: Job,
+        val networkJob: Job,
+        val host: AndroidHotspotConnections.Host?
+    )
+
     private data class SenderResources(
         val networkScope: LanNetworkScope,
         val transport: LanTransferTransport,
@@ -142,6 +191,7 @@ class ProductionLanController private constructor(
 
     private val lock = Any()
     private var receiverResources: ReceiverResources? = null
+    private var senderHostResources: SenderHostResources? = null
     private var senderResources: SenderResources? = null
     private var setupJob: Job? = null
     private var lifecycleGeneration: Long = 0
@@ -149,6 +199,23 @@ class ProductionLanController private constructor(
     private val _receiverState =
         MutableStateFlow<LanReceiverRuntimeState>(LanReceiverRuntimeState.Idle)
     val receiverState: StateFlow<LanReceiverRuntimeState> = _receiverState.asStateFlow()
+
+    private val _senderHostState =
+        MutableStateFlow<LanSenderHostState>(LanSenderHostState.Idle)
+    val senderHostState: StateFlow<LanSenderHostState> = _senderHostState.asStateFlow()
+
+    private val emptyHotspotHosts = MutableStateFlow<List<DiscoveredHotspotHost>>(emptyList())
+    val discoveredHotspotHosts: StateFlow<List<DiscoveredHotspotHost>>
+        get() = bleSignaler?.discoveredHosts ?: emptyHotspotHosts.asStateFlow()
+
+    fun startHotspotBleScan(): Boolean = bleSignaler?.startScanning() ?: false
+
+    fun stopHotspotBleScan() {
+        bleSignaler?.stopScanning()
+    }
+
+    suspend fun fetchHotspotInvitationViaBle(deviceAddress: String): String? =
+        bleSignaler?.fetchInvitationUri(deviceAddress)
 
     @SuppressLint("NewApi")
     fun startReceiver(
@@ -318,8 +385,12 @@ class ProductionLanController private constructor(
                         if (!isCurrentGeneration(generation)) return@collect
                         when (state) {
                             is LanNetworkState.Available -> {
-                                if (state.generation != available.generation ||
-                                    state.localAddresses != available.localAddresses) {
+                                val endpointsStillPresent = endpoints.any { ep ->
+                                    state.localAddresses.any { addr ->
+                                        addr.hostAddress?.substringBefore('%') == ep.address
+                                    }
+                                }
+                                if (state.generation != available.generation || !endpointsStillPresent) {
                                     ownerScope.launch {
                                         stopAll()
                                         startReceiver(ownerScope, deviceName, onConnected)
@@ -468,10 +539,34 @@ class ProductionLanController private constructor(
 
             try {
                 networkScope = networkScopeFactory()
-                if (awaitAvailableNetwork(networkScope) == null) {
+                var availableState = awaitAvailableNetwork(networkScope)
+                if (availableState == null) {
                     throw dev.glide.transport.lan.LanConnectionException(
                         dev.glide.transport.lan.LanConnectionFailure.NetworkUnavailable()
                     )
+                }
+                if (!allowLoopbackEndpointsForTesting) {
+                    val refreshed = networkScope.refreshExtraLocalInterfaces() as? LanNetworkState.Available
+                    if (refreshed != null) availableState = refreshed
+                    if (invitation.endpoints.isNotEmpty() && invitation.endpoints.none { ep ->
+                            LanAddressValidator.validateAddress(ep.address, availableState!!.subnets) ==
+                                LanAddressValidationResult.Valid
+                        }) {
+                        val deadline = System.currentTimeMillis() + 2_500L
+                        while (System.currentTimeMillis() < deadline) {
+                            val next = networkScope.refreshExtraLocalInterfaces() as? LanNetworkState.Available
+                            if (next != null) {
+                                availableState = next
+                                if (invitation.endpoints.any { ep ->
+                                        LanAddressValidator.validateAddress(ep.address, next.subnets) ==
+                                            LanAddressValidationResult.Valid
+                                    }) {
+                                    break
+                                }
+                            }
+                            delay(200L)
+                        }
+                    }
                 }
 
                 val activeTransportScope = childScope(ownerScope)
@@ -735,17 +830,278 @@ class ProductionLanController private constructor(
         }
     }
 
+    /**
+     * SHAREit-style Sender Hotspot Host: opens a local 2.4 GHz WPA2 Hotspot (or reuses active SoftAP),
+     * binds a wildcard TLS 1.3 listener, broadcasts availability over BLE + Hotspot QR, and accepts
+     * the incoming Receiver connection (`ROLE_RECEIVER`) to begin sending.
+     */
+    @SuppressLint("NewApi")
+    fun startSenderHotspotHost(
+        ownerScope: CoroutineScope,
+        localDeviceName: String,
+        hostCreator: (suspend () -> AndroidHotspotConnections.Host?)? = null,
+        onConnected: (LanTransferTransport, PeerDevice) -> Unit,
+        onFailure: (String) -> Unit = {}
+    ): Boolean {
+        val readinessError = readinessError()
+        if (readinessError != null) {
+            _senderHostState.value = LanSenderHostState.Error(readinessError)
+            onFailure(readinessError)
+            return false
+        }
+
+        stopAll()
+        val generation = synchronized(lock) { ++lifecycleGeneration }
+        _senderHostState.value = LanSenderHostState.Starting
+
+        setupJob = ownerScope.launch {
+            var createdHost: AndroidHotspotConnections.Host? = null
+            var networkScope: LanNetworkScope? = null
+            var identity: LanLeaseIdentity? = null
+            var listener: LanListener? = null
+            var transport: LanTransferTransport? = null
+            var listenerScope: CoroutineScope? = null
+            var transportScope: CoroutineScope? = null
+
+            try {
+                createdHost = hostCreator?.invoke()
+                    ?: appContext?.let { AndroidHotspotConnections.createHost(it) }
+                if (createdHost == null && !allowLoopbackEndpointsForTesting) {
+                    throw IllegalStateException(
+                        "Could not start a Hotspot. Ensure Location is enabled or turn on Mobile Hotspot in Settings."
+                    )
+                }
+
+                networkScope = networkScopeFactory()
+                if (!allowLoopbackEndpointsForTesting) {
+                    networkScope.refreshExtraLocalInterfaces()
+                }
+                val available = awaitHotspotAvailableNetwork(networkScope, allowLoopback = allowLoopbackEndpointsForTesting)
+                    ?: throw IllegalStateException(
+                        "Hotspot network interface did not become ready. Try again or toggle Hotspot in Settings."
+                    )
+
+                val activeIdentity = identityFactory()
+                identity = activeIdentity
+                val activeListenerScope = childScope(ownerScope)
+                listenerScope = activeListenerScope
+                val activeTransportScope = childScope(ownerScope)
+                transportScope = activeTransportScope
+
+                val activeListener = listenerFactory(
+                    activeIdentity,
+                    networkScope,
+                    activeListenerScope
+                )
+                listener = activeListener
+                val activeTransport = transportFactory(
+                    networkScope,
+                    activeTransportScope
+                )
+                transport = activeTransport
+
+                val authority = InvitationAuthority()
+                activeTransport.attachServerListener(activeListener, authority)
+
+                val endpoints = endpointsFor(
+                    addresses = available.localAddresses,
+                    port = activeListener.localPort,
+                    hotspotOnly = !allowLoopbackEndpointsForTesting
+                )
+                if (endpoints.isEmpty()) {
+                    throw IllegalStateException(
+                        "The active Hotspot has no usable local IP address."
+                    )
+                }
+
+                val cleanName = localDeviceName.trim().ifEmpty { "Glide Device" }
+                val invitation = authority.mintInvitation(
+                    endpoints = endpoints,
+                    spkiSha256 = activeIdentity.spkiSha256,
+                    deviceName = cleanName,
+                    platform = "android",
+                    ttlSeconds = SENDER_HOST_TTL_SECONDS,
+                    networkGeneration = available.generation,
+                    expectedRole = LanBootstrapMessage.ROLE_RECEIVER
+                )
+
+                val hotspotQr = if (createdHost != null && !createdHost.isExternalSystemHotspot && createdHost.ssid.isNotBlank()) {
+                    runCatching {
+                        HotspotInvitationCodec.encode(
+                            HotspotInvitation(
+                                ssid = createdHost.ssid,
+                                passphrase = createdHost.passphrase,
+                                pairing = invitation,
+                                hostRole = HotspotInvitationCodec.ROLE_SENDER,
+                                security = createdHost.security
+                            )
+                        )
+                    }.getOrNull()
+                } else null
+
+                val advertiseUri = hotspotQr ?: InvitationCodec.encode(invitation)
+                bleSignaler?.startHosting(senderName = cleanName, invitationUri = advertiseUri)
+
+                val connectionJob = activeTransportScope.launch {
+                    activeTransport.observeConnectionEvents().collect { event ->
+                        if (!isCurrentGeneration(generation)) return@collect
+                        when (event) {
+                            is ConnectionEvent.Connected -> {
+                                bleSignaler?.stopHosting()
+                                authority.revokeActiveInvitation()
+                                _senderHostState.value = LanSenderHostState.Connected(event.peer)
+                                onConnected(activeTransport, event.peer)
+                            }
+                            is ConnectionEvent.Failed -> {
+                                _senderHostState.value = LanSenderHostState.Error(event.reason)
+                                onFailure(event.reason)
+                            }
+                            is ConnectionEvent.Rejected -> {
+                                _senderHostState.value = LanSenderHostState.Error("Receiver declined connection.")
+                                onFailure("Receiver declined connection.")
+                            }
+                            is ConnectionEvent.Disconnected,
+                            is ConnectionEvent.Initiated -> Unit
+                        }
+                    }
+                }
+
+                val networkJob = activeListenerScope.launch {
+                    networkScope.networkState.collect { state ->
+                        if (!isCurrentGeneration(generation)) return@collect
+                        when (state) {
+                            is LanNetworkState.Available -> {
+                                val hotspotEpPresent = endpoints.any { ep ->
+                                    state.localAddresses.any { addr ->
+                                        addr.hostAddress?.substringBefore('%') == ep.address
+                                    }
+                                }
+                                if (state.generation != available.generation || !hotspotEpPresent) {
+                                    bleSignaler?.stopHosting()
+                                    if (_senderHostState.value !is LanSenderHostState.Connected) {
+                                        _senderHostState.value = LanSenderHostState.Error(
+                                            "Hotspot interface disconnected before the receiver connected."
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                var recovered = false
+                                repeat(7) {
+                                    delay(300L)
+                                    if (!isCurrentGeneration(generation)) return@collect
+                                    networkScope.refreshExtraLocalInterfaces()
+                                    if (networkScope.networkState.value is LanNetworkState.Available) {
+                                        recovered = true
+                                        return@repeat
+                                    }
+                                }
+                                if (!recovered && isCurrentGeneration(generation)) {
+                                    bleSignaler?.stopHosting()
+                                    _senderHostState.value = LanSenderHostState.Error(
+                                        "Hotspot network became unavailable."
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                synchronized(lock) {
+                    senderHostResources = SenderHostResources(
+                        networkScope = networkScope,
+                        identity = activeIdentity,
+                        listener = activeListener,
+                        authority = authority,
+                        transport = activeTransport,
+                        listenerScope = activeListenerScope,
+                        transportScope = activeTransportScope,
+                        connectionJob = connectionJob,
+                        networkJob = networkJob,
+                        host = createdHost
+                    )
+                }
+
+                _senderHostState.value = LanSenderHostState.Ready(
+                    invitation = invitation,
+                    hotspotQr = hotspotQr,
+                    hotspotSsid = createdHost?.ssid.orEmpty(),
+                    hotspotPassphrase = createdHost?.passphrase.orEmpty(),
+                    isExternalHotspot = createdHost?.isExternalSystemHotspot == true,
+                    endpointsSummary = endpoints.joinToString(", ") { "${it.address}:${it.port}" }
+                )
+            } catch (cancelled: CancellationException) {
+                bleSignaler?.stopHosting()
+                runCatching { transport?.close() }
+                runCatching { listener?.close() }
+                runCatching { identity?.close() }
+                runCatching { networkScope?.close() }
+                runCatching { createdHost?.close() }
+                listenerScope?.cancel()
+                transportScope?.cancel()
+                return@launch
+            } catch (error: Throwable) {
+                bleSignaler?.stopHosting()
+                runCatching { transport?.close() }
+                runCatching { listener?.close() }
+                runCatching { identity?.close() }
+                runCatching { networkScope?.close() }
+                runCatching { createdHost?.close() }
+                listenerScope?.cancel()
+                transportScope?.cancel()
+                if (!isCurrentGeneration(generation)) return@launch
+                val msg = error.message ?: "Unable to start Hotspot sender."
+                _senderHostState.value = LanSenderHostState.Error(msg)
+                onFailure(msg)
+            }
+        }
+        return true
+    }
+
+    @SuppressLint("NewApi")
+    fun stopSenderHotspotHost() {
+        bleSignaler?.stopHosting()
+        val hostRes: SenderHostResources?
+        synchronized(lock) {
+            if (senderHostResources != null) {
+                lifecycleGeneration++
+                setupJob?.cancel()
+                setupJob = null
+            }
+            hostRes = senderHostResources
+            senderHostResources = null
+        }
+        hostRes?.let {
+            it.authority.revokeAll()
+            it.connectionJob.cancel()
+            it.networkJob.cancel()
+            runCatching { it.transport.close() }
+            runCatching { it.listener.close() }
+            runCatching { it.identity.close() }
+            runCatching { it.networkScope.close() }
+            runCatching { it.host?.close() }
+            it.listenerScope.cancel()
+            it.transportScope.cancel()
+        }
+        AndroidHotspotConnections.closeActiveHost()
+        _senderHostState.value = LanSenderHostState.Idle
+    }
+
     @SuppressLint("NewApi")
     fun stopAll() {
+        bleSignaler?.stopHosting()
         val receiver: ReceiverResources?
+        val senderHost: SenderHostResources?
         val sender: SenderResources?
         synchronized(lock) {
             lifecycleGeneration++
             setupJob?.cancel()
             setupJob = null
             receiver = receiverResources
+            senderHost = senderHostResources
             sender = senderResources
             receiverResources = null
+            senderHostResources = null
             senderResources = null
         }
 
@@ -761,6 +1117,19 @@ class ProductionLanController private constructor(
             it.transportScope.cancel()
         }
 
+        senderHost?.let {
+            it.authority.revokeAll()
+            it.connectionJob.cancel()
+            it.networkJob.cancel()
+            runCatching { it.transport.close() }
+            runCatching { it.listener.close() }
+            runCatching { it.identity.close() }
+            runCatching { it.networkScope.close() }
+            runCatching { it.host?.close() }
+            it.listenerScope.cancel()
+            it.transportScope.cancel()
+        }
+
         sender?.let {
             it.connectionJob.cancel()
             runCatching { it.transport.close() }
@@ -769,6 +1138,7 @@ class ProductionLanController private constructor(
         }
 
         _receiverState.value = LanReceiverRuntimeState.Idle
+        _senderHostState.value = LanSenderHostState.Idle
     }
 
     private fun isCurrentGeneration(generation: Long): Boolean =
@@ -828,16 +1198,48 @@ class ProductionLanController private constructor(
         }
     }
 
+    private suspend fun awaitHotspotAvailableNetwork(
+        networkScope: LanNetworkScope,
+        allowLoopback: Boolean
+    ): LanNetworkState.Available? {
+        if (allowLoopback) {
+            (networkScope.networkState.value as? LanNetworkState.Available)?.let { return it }
+        }
+        val deadline = System.currentTimeMillis() + NETWORK_READY_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val state = networkScope.refreshExtraLocalInterfaces()
+            if (state is LanNetworkState.Available) {
+                val eps = endpointsFor(state.localAddresses, port = 1, hotspotOnly = !allowLoopback)
+                if (eps.isNotEmpty()) return state
+            }
+            delay(200L)
+        }
+        return networkScope.networkState.value as? LanNetworkState.Available
+    }
+
     private fun endpointsFor(
         addresses: List<InetAddress>,
-        port: Int
+        port: Int,
+        hotspotOnly: Boolean = AndroidHotspotConnections.hasActiveHost()
     ): List<LanEndpoint> {
+        val allowedHotspotIps = if (hotspotOnly) {
+            val activeAddrs = AndroidHotspotConnections.host?.addresses.orEmpty()
+            val discoveredAddrs = appContext?.let {
+                AndroidHotspotConnections.listHotspotAddresses(it).mapNotNull { ip -> ip.hostAddress }
+            }.orEmpty()
+            (activeAddrs + discoveredAddrs).toSet()
+        } else emptySet()
+
         return addresses
             .asSequence()
             .filter { address ->
-                dev.glide.transport.lan.network.AndroidHotspotConnections.host?.let {
-                    address.hostAddress?.let(it.addresses::contains) == true
-                } ?: true
+                if (allowedHotspotIps.isNotEmpty()) {
+                    address.hostAddress?.substringBefore('%')?.let(allowedHotspotIps::contains) == true
+                } else {
+                    AndroidHotspotConnections.host?.let {
+                        address.hostAddress?.let(it.addresses::contains) == true
+                    } ?: true
+                }
             }
             .filterNot {
                 it.isAnyLocalAddress ||
@@ -845,7 +1247,8 @@ class ProductionLanController private constructor(
                     (!allowLoopbackEndpointsForTesting && it.isLoopbackAddress)
             }
             .sortedWith(
-                compareByDescending<InetAddress> { it is java.net.Inet4Address }
+                compareByDescending<InetAddress> { allowLoopbackEndpointsForTesting && it.isLoopbackAddress }
+                    .thenByDescending { it is java.net.Inet4Address }
                     .thenBy { endpointInterfacePriority(it) }
             )
             .mapNotNull { address ->
@@ -902,6 +1305,7 @@ class ProductionLanController private constructor(
         private const val MAX_TRUSTED_CANDIDATES = 8
         private const val LEASE_RENEWAL_MARGIN_MS = 30_000L
         internal const val RECEIVER_LEASE_TTL_MS = 10 * 60_000L
+        internal const val SENDER_HOST_TTL_SECONDS = 300
         internal const val REUSE_LEASE_MARGIN_MS = 150_000L
 
         internal fun shouldDeferLeaseRotation(
@@ -946,6 +1350,8 @@ class ProductionLanController private constructor(
                 )
             }
         ): ProductionLanController = ProductionLanController(
+            appContext = null,
+            bleSignaler = null,
             networkScopeFactory = networkScopeFactory,
             identityFactory = identityFactory,
             permissionChecker = permissionChecker,

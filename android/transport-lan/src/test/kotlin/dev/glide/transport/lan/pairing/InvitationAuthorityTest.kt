@@ -367,4 +367,39 @@ class InvitationAuthorityTest {
         val normalResult = authority.consume(message, currentNetworkGeneration = 1L, isBusy = false)
         assertTrue(normalResult.isAccepted)
     }
+
+    @Test
+    fun testSenderHostedInvitationAcceptsReceiverRoleAndRejectsSenderRole() {
+        val authority = InvitationAuthority(clock = TestAuthorityClock())
+        val invitation = authority.mintInvitation(
+            endpoints = testEndpoints,
+            spkiSha256 = fakeSpkiSha256,
+            deviceName = "Sender Hotspot Host",
+            networkGeneration = 3L,
+            expectedRole = LanBootstrapMessage.ROLE_RECEIVER
+        )
+
+        val mismatchedRole = LanBootstrapMessage(
+            invitationId = invitation.invitationId,
+            role = LanBootstrapMessage.ROLE_SENDER,
+            token = invitation.token,
+            invitationHash = invitation.invitationHash,
+            sessionId = UUID.randomUUID().toString()
+        )
+        val rejected = authority.consume(mismatchedRole, currentNetworkGeneration = 3L, isBusy = false)
+        assertFalse(rejected.isAccepted)
+        assertEquals(LanBootstrapFailureCode.UNSUPPORTED_PROFILE.name, rejected.code)
+
+        val sessionId = UUID.randomUUID().toString()
+        val receiverMsg = LanBootstrapMessage(
+            invitationId = invitation.invitationId,
+            role = LanBootstrapMessage.ROLE_RECEIVER,
+            token = invitation.token,
+            invitationHash = invitation.invitationHash,
+            sessionId = sessionId
+        )
+        val accepted = authority.consume(receiverMsg, currentNetworkGeneration = 3L, isBusy = false)
+        assertTrue(accepted.isAccepted)
+        assertEquals(sessionId, accepted.sessionId)
+    }
 }

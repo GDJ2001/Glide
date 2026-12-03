@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -76,6 +75,7 @@ fun TransferScreen(
     onExportAll: () -> Unit = { onExportFile() },
     onShareAll: () -> Unit = { onShareFile() },
     onOpenFolder: ((String?) -> Unit)? = null,
+    onSendMoreFiles: (() -> Unit)? = null,
     trustState: TrustRuntimeState = TrustRuntimeState(),
     onApproveTrust: () -> Unit = {},
     onRejectTrust: () -> Unit = {}
@@ -138,6 +138,7 @@ fun TransferScreen(
             // Main Transfer Phase State Presentation
             when (uiState) {
             is TransferUiState.Idle -> {
+                val peerName = (pairingState as? PairingUiState.Connected)?.peer?.displayName
                 Card(
                     shape = MaterialTheme.shapes.medium,
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -154,7 +155,11 @@ fun TransferScreen(
                     ) {
                         CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                         Text(
-                            text = "Initializing transfer...",
+                            text = if (peerName != null) {
+                                "Connected to $peerName — preparing transfer…"
+                            } else {
+                                "Initializing transfer..."
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -246,16 +251,15 @@ fun TransferScreen(
                     onExportItem = onExportItem,
                     onExportAll = onExportAll,
                     onShareAll = onShareAll,
-                    onOpenFolder = onOpenFolder
+                    onOpenFolder = onOpenFolder,
+                    onSendMoreFiles = onSendMoreFiles
                 )
             }
         }
     }
-}
-}
 
     val pendingTrust = trustState.pendingEnrollment
-    if (pendingTrust != null) {
+    if (!isActivelyVerifying && uiState is TransferUiState.Completed && pendingTrust != null) {
         val fingerprint = pendingTrust.fingerprintHex
         val shortFingerprint = if (fingerprint.length > 16) {
             "${fingerprint.take(8)}...${fingerprint.takeLast(8)}"
@@ -263,44 +267,54 @@ fun TransferScreen(
             fingerprint
         }
 
-        AlertDialog(
-            onDismissRequest = onRejectTrust,
-            title = { Text("Trust this device?") },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+        Card(
+            shape = MaterialTheme.shapes.medium,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Trust this device?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = "${pendingTrust.displayName} has proven possession of its persistent identity key on this secure connection.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = "Identity: SHA-256 $shortFingerprint",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = "Trusting remembers this cryptographic identity for future authenticated sessions. It does not automatically accept future file offers.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
                 ) {
-                    Text(
-                        text =
-                            "${pendingTrust.displayName} has proven possession of its persistent identity key on this secure connection."
-                    )
-                    Text(
-                        text = "Identity: SHA-256 $shortFingerprint",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        text =
-                            "Trusting remembers this cryptographic identity for future authenticated sessions. It does not automatically accept future file offers.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = onApproveTrust
-                ) {
-                    Text("Trust device")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(
-                    onClick = onRejectTrust
-                ) {
-                    Text("Not now")
+                    OutlinedButton(onClick = onRejectTrust) {
+                        Text("Not now")
+                    }
+                    Button(onClick = onApproveTrust) {
+                        Text("Trust device")
+                    }
                 }
             }
-        )
+        }
     }
+}
+}
 }

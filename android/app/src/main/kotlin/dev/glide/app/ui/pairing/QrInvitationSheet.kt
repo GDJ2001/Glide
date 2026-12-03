@@ -76,7 +76,9 @@ fun QrInvitationSheet(
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    sheetTitle: String = "Receive via QR code",
+    subtitleBanner: String? = null
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -112,7 +114,7 @@ fun QrInvitationSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Receive via QR code",
+                    text = sheetTitle,
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f).semantics { heading() }
@@ -231,7 +233,14 @@ fun QrInvitationSheet(
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-
+                        subtitleBanner?.let { banner ->
+                            Text(
+                                text = banner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
 
                     if (!uiState.hotspotSsid.isNullOrBlank()) {
