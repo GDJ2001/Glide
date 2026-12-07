@@ -161,4 +161,11 @@ class StaleCancelActionTest {
         assertTrue(currentState is TransferUiState.Transferring)
         assertEquals(activeSessionId, currentState.sessionId)
     }
+
+    @Test
+    fun retainedResumeAttemptKeys_allowRepeatedResumeAttempts() {
+        assertTrue(service.claimStartRequestForTesting("resume:batch-1:attempt-1"))
+        assertFalse(service.claimStartRequestForTesting("resume:batch-1:attempt-1"))
+        assertTrue(service.claimStartRequestForTesting("resume:batch-1:attempt-2"))
+    }
 }

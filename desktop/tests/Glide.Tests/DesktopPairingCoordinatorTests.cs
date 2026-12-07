@@ -534,4 +534,165 @@ public sealed class DesktopPairingCoordinatorTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task ReceiverInitiatedStopForResume_PausesBothPeers_AndCompletesAndPurgesBothJournals()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"glide-rx-stop-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var senderIdentity = new InMemoryIdentityStore();
+            using var receiverIdentity = new InMemoryIdentityStore();
+            var senderTrust = new DesktopPersistentTrustManager(senderIdentity, new DesktopTrustStore(Path.Combine(root, "s.json")));
+            var receiverTrust = new DesktopPersistentTrustManager(receiverIdentity, new DesktopTrustStore(Path.Combine(root, "r.json")));
+            senderTrust.Initialize();
+            receiverTrust.Initialize();
+            void Enroll(DesktopPersistentTrustManager local, DesktopPersistentTrustManager peer, string name) =>
+                local.EnrollVerifiedPeer(new VerifiedDesktopPeerIdentity(peer.LocalFingerprintHex(),
+                    Convert.ToHexStringLower(peer.LocalPublicKeyDer()), name, "windows"), userApproved: true);
+            Enroll(senderTrust, receiverTrust, "Receiver");
+            Enroll(receiverTrust, senderTrust, "Sender");
+            var senderJournal = new DesktopResumeStore(Path.Combine(root, "sr"));
+            var receiverJournal = new DesktopResumeStore(Path.Combine(root, "rr"));
+            string received = Path.Combine(root, "dst-r");
+            var senderLocal = new DesktopReceiveRequest(
+                new QuarantineStagingStore(Path.Combine(root, "stg-s"), Path.Combine(root, "dst-s")),
+                TrustManager: senderTrust, ResumeStore: senderJournal);
+            var receiverLocal = new DesktopReceiveRequest(
+                new QuarantineStagingStore(Path.Combine(root, "stg-r"), received),
+                TrustManager: receiverTrust, ResumeStore: receiverJournal);
+            string a = Path.Combine(root, "a.txt");
+            string b = Path.Combine(root, "b.bin");
+            File.WriteAllText(a, "First");
+            byte[] bytes = RandomNumberGenerator.GetBytes(3 * 1024 * 1024 + 123);
+            File.WriteAllBytes(b, bytes);
+            var senderEngine = new DesktopTransferEngine(ioOptions: new DesktopTransferIoOptions { EnableBoundedPipeline = false });
+            var receiverEngine = new DesktopTransferEngine(ioOptions: new DesktopTransferIoOptions { EnableBoundedPipeline = false });
+            await using var senderRuntime = new DesktopTransferRuntime(senderEngine);
+            await using var receiverRuntime = new DesktopTransferRuntime(receiverEngine);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var initial = new TlsSocketListener(0);
+
+            int receiverStopped = 0;
+            var incoming = Task.Run(async () =>
+            {
+                await using var conn = await initial.AcceptConnectionAsync(timeout.Token);
+                await LanSessionPreambleInspector.InspectAndPrepareAsync(conn, timeout.Token);
+                var open = Assert.IsType<Profile2Message.SessionOpen>(
+                    await Profile2WireCodec.ReadMessageAsync(conn.TransportStream, timeout.Token));
+                return await receiverRuntime.ReceiveTrustedAsync(conn, open, receiverLocal,
+                    new ResumeInteraction(progress =>
+                    {
+                        if (progress.ItemName == "b.bin" && progress.TransferredBytes >= 1024 * 1024 &&
+                            Interlocked.Exchange(ref receiverStopped, 1) == 0)
+                        {
+                            receiverRuntime.StopActiveTransferForResume();
+                        }
+                    }),
+                    cancellationToken: timeout.Token);
+            }, timeout.Token);
+
+            var senderResult = await senderRuntime.SendAsync(new DesktopSendRequest("127.0.0.1", initial.BoundPort,
+                [new(a), new(b)], TrustManager: senderTrust,
+                ExpectedPeerFingerprintHex: receiverTrust.LocalFingerprintHex(), ResumeStore: senderJournal,
+                CandidateEndpoints: [new("127.0.0.1", initial.BoundPort)]),
+                new ResumeInteraction(),
+                timeout.Token);
+
+            var receiverResult = await incoming;
+            Assert.True(receiverResult.Paused, receiverResult.Message);
+            Assert.Equal(DesktopTransferPhase.Paused, receiverRuntime.Snapshot.Phase);
+            Assert.True(senderResult.Paused, senderResult.Message);
+            Assert.Equal(DesktopTransferPhase.Paused, senderRuntime.Snapshot.Phase);
+
+            var senderBatch = Assert.Single(await senderJournal.ListAcceptedBatchesAsync(timeout.Token));
+            Assert.Single(await receiverJournal.ListAcceptedBatchesAsync(timeout.Token));
+
+            using var reconnect = new TlsSocketListener(0);
+            var resumeIncoming = Task.Run(async () =>
+            {
+                await using var conn = await reconnect.AcceptConnectionAsync(timeout.Token);
+                await LanSessionPreambleInspector.InspectAndPrepareAsync(conn, timeout.Token);
+                var open = Assert.IsType<Profile2Message.SessionOpen>(
+                    await Profile2WireCodec.ReadMessageAsync(conn.TransportStream, timeout.Token));
+                return await receiverRuntime.ReceiveTrustedResumeAsync(conn, open, receiverLocal,
+                    new ResumeInteraction(), cancellationToken: timeout.Token);
+            }, timeout.Token);
+
+            var resumed = await senderRuntime.ResumeTrustedAsync(
+                new DesktopResumeRequest(senderBatch, senderLocal, [new(new("127.0.0.1", reconnect.BoundPort), false, true)]),
+                new ResumeInteraction(), timeout.Token);
+            var inbound = await resumeIncoming;
+            Assert.True(resumed.Success, resumed.Message);
+            Assert.True(inbound.Success, inbound.Message);
+            Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(received, "b.bin")));
+            Assert.Empty(await senderJournal.ListAcceptedBatchesAsync(timeout.Token));
+            Assert.Empty(await receiverJournal.ListAcceptedBatchesAsync(timeout.Token));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ResumeTrustedAsync_WhenPeerUnreachable_RemainsPausedWithoutFailing()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"glide-resume-unreachable-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var senderIdentity = new InMemoryIdentityStore();
+            using var receiverIdentity = new InMemoryIdentityStore();
+            var senderTrust = new DesktopPersistentTrustManager(senderIdentity, new DesktopTrustStore(Path.Combine(root, "s.json")));
+            var receiverTrust = new DesktopPersistentTrustManager(receiverIdentity, new DesktopTrustStore(Path.Combine(root, "r.json")));
+            senderTrust.Initialize();
+            receiverTrust.Initialize();
+            senderTrust.EnrollVerifiedPeer(new VerifiedDesktopPeerIdentity(receiverTrust.LocalFingerprintHex(),
+                Convert.ToHexStringLower(receiverTrust.LocalPublicKeyDer()), "Receiver", "windows"), userApproved: true);
+            var senderJournal = new DesktopResumeStore(Path.Combine(root, "sr"));
+            var senderLocal = new DesktopReceiveRequest(
+                new QuarantineStagingStore(Path.Combine(root, "stg-s"), Path.Combine(root, "dst-s")),
+                TrustManager: senderTrust, ResumeStore: senderJournal);
+
+            byte[] payload = RandomNumberGenerator.GetBytes(2048);
+            string digest = Convert.ToHexStringLower(SHA256.HashData(payload));
+            var originalSession = new SessionId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+            var batchId = new BatchId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+            var itemId = new ItemId("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+            var manifest = new ResumeBatchManifest(
+                originalSession,
+                batchId,
+                senderTrust.LocalFingerprintHex(),
+                receiverTrust.LocalFingerprintHex(),
+                [new ResumeBatchManifest.Item(itemId, "big.bin", null, payload.Length, 1024, new string('d', 64), digest)]);
+            await senderJournal.SaveAcceptedBatchAsync(
+                manifest,
+                DesktopResumeJournalRoles.Sender);
+
+            using var unusedPortListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            unusedPortListener.Start();
+            int deadPort = ((IPEndPoint)unusedPortListener.LocalEndpoint).Port;
+            unusedPortListener.Stop();
+
+            var batch = Assert.Single(await senderJournal.ListAcceptedBatchesAsync());
+            var engine = new DesktopTransferEngine(timeoutPolicy: new DesktopTimeoutPolicy
+            {
+                TotalCandidateBudget = TimeSpan.FromSeconds(3),
+                TcpConnectTimeout = TimeSpan.FromMilliseconds(500)
+            });
+            var result = await engine.ResumeTrustedAsync(
+                new DesktopResumeRequest(batch, senderLocal, [new(new("127.0.0.1", deadPort), false, true)]),
+                new ResumeInteraction());
+
+            Assert.True(result.Paused, result.Message);
+            Assert.False(result.Success);
+            Assert.Equal(originalSession.Value, result.ResumableSessionId);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

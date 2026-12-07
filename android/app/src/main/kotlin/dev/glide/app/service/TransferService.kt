@@ -540,11 +540,27 @@ class TransferService : Service() {
         try {
             transferNotificationManager.reset()
         } catch (_: Throwable) {}
+        val keepPausedListener = runtime().transferState.value is TransferUiState.Paused &&
+            runtime().trustState.value.trustedPeers.isNotEmpty()
         try {
             foreground = false
-            idleReceiver = false
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+            if (keepPausedListener) {
+                idleReceiver = true
+                resolveDeviceNameAsync(null) { localDeviceName ->
+                    if (!isBusyWithForegroundTransferOrPairing()) {
+                        runtime().dispatch(
+                            TransferRuntimeCommand.StartLanReceiver(
+                                localDeviceName = localDeviceName,
+                                idleAutoStart = true
+                            )
+                        )
+                    }
+                }
+                return
+            }
+            idleReceiver = false
             stopSelf()
         } catch (_: Throwable) {
             // Handled when running in unit test environment without attached Service context
@@ -604,7 +620,7 @@ class TransferService : Service() {
             ACTION_START_TRUSTED_SENDER ->
                 "trusted-sender:${intent?.getStringExtra(EXTRA_ATTEMPT_ID).orEmpty()}"
             ACTION_START_RETAINED_RESUME ->
-                "resume:${intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty()}"
+                "resume:${intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty()}:${intent?.getStringExtra(EXTRA_ATTEMPT_ID).orEmpty()}"
             ACTION_START_LAN_RECEIVER -> null
             ACTION_START_LAN_RECEIVER_PAIRING -> {
                 val encoded = intent?.getStringExtra(EXTRA_LAN_INVITATION)
@@ -641,6 +657,7 @@ class TransferService : Service() {
                 action = ACTION_START_RETAINED_RESUME
                 putExtra(EXTRA_SESSION_ID, sessionId)
                 putExtra(EXTRA_LOCAL_DEVICE_NAME, deviceName)
+                putExtra(EXTRA_ATTEMPT_ID, java.util.UUID.randomUUID().toString())
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
             else context.startService(intent)

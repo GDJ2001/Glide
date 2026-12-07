@@ -45,9 +45,17 @@ internal fun RetainedTransfersPanel(runtime: TransferRuntime, onResume: (String)
     val active by runtime.isSessionActive.collectAsStateWithLifecycle()
     val trust by runtime.trustState.collectAsStateWithLifecycle()
     val retainedVersion by runtime.retainedTransfersVersion.collectAsStateWithLifecycle()
+    val currentTransferState by runtime.transferState.collectAsStateWithLifecycle()
+    val pausedSessionId =
+        (currentTransferState as? dev.glide.app.ui.transfer.TransferUiState.Paused)?.resumableSessionId
     val scope = rememberCoroutineScope()
-    LaunchedEffect(active, trust.trustedPeers, retainedVersion) {
-        if (!active) entries = runtime.listRetainedTransfers()
+    LaunchedEffect(active, trust.trustedPeers, retainedVersion, pausedSessionId) {
+        entries = if (active) {
+            emptyList()
+        } else {
+            runtime.listRetainedTransfers()
+                .filter { pausedSessionId == null || it.sessionId != pausedSessionId }
+        }
     }
     if (entries.isEmpty()) return
 

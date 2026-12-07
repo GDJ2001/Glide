@@ -47,6 +47,7 @@ public sealed class TlsSocketClient
         {
             NoDelay = true
         };
+        TlsSocketConnection.ConfigureTcpBuffers(tcpClient);
 
         TimeSpan effectiveConnectTimeout = tcpConnectTimeout ?? TimeSpan.FromSeconds(5);
         TimeSpan effectiveHandshakeTimeout = tlsHandshakeTimeout ?? TimeSpan.FromSeconds(15);

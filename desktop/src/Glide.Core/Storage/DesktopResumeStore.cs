@@ -1,7 +1,11 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using Glide.Core.Models;
+using Microsoft.Win32.SafeHandles;
 
 namespace Glide.Core.Storage;
 
@@ -61,14 +65,17 @@ public sealed record DesktopResumeSourceSnapshot(
 ///
 /// A remembered path is never treated as source continuity proof. Every resume attempt reopens the
 /// source and performs a bounded complete read, recomputing the chunk Merkle root and whole-file
-/// SHA-256. Windows path identity is case-normalized; Linux remains case-sensitive.
+/// SHA-256. Uses multi-core parallel hashing with zero per-chunk LOH allocations for large files.
+/// Windows path identity is case-normalized; Linux remains case-sensitive.
 /// </summary>
 public sealed class DesktopResumeSourceVerifier
 {
     public const int DefaultChunkSize = 1024 * 1024;
     public const int MaxChunkSize = 16 * 1024 * 1024;
     private const long MaxItemBytes = 68_719_476_736L;
-    private const int ReadBufferBytes = 64 * 1024;
+    private const int SmallFileThresholdBytes = 2 * 1024 * 1024;
+    private const int ReadBufferBytes = 256 * 1024;
+    private const int ParallelBlockTargetBytes = 8 * 1024 * 1024;
     private const string SourceIdentityDomain =
         "GLIDE-DESKTOP-SOURCE-V1";
 
@@ -109,106 +116,10 @@ public sealed class DesktopResumeSourceVerifier
         DateTime initialWriteTime =
             before.LastWriteTimeUtc;
 
-        var chunkHashes =
-            new List<string>(
-                checked(
-                    (int)Math.Min(
-                        int.MaxValue,
-                        (initialLength +
-                         chunkSize - 1L) /
-                        chunkSize)));
-        using var wholeHash =
-            IncrementalHash.CreateHash(
-                HashAlgorithmName.SHA256);
-
-        byte[] readBuffer =
-            new byte[ReadBufferBytes];
-        byte[] chunkBuffer =
-            new byte[chunkSize];
-        int chunkUsed = 0;
-        long totalRead = 0;
-
-        await using var stream =
-            new FileStream(
-                fullPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                ReadBufferBytes,
-                FileOptions.Asynchronous |
-                FileOptions.SequentialScan);
-
-        while (true)
-        {
-            cancellationToken
-                .ThrowIfCancellationRequested();
-
-            int read =
-                await stream.ReadAsync(
-                    readBuffer.AsMemory(
-                        0,
-                        readBuffer.Length),
-                    cancellationToken);
-            if (read == 0)
-            {
-                break;
-            }
-
-            totalRead =
-                checked(totalRead + read);
-            if (totalRead > initialLength)
-            {
-                throw new IOException(
-                    "Resume source grew while it was being verified.");
-            }
-
-            wholeHash.AppendData(
-                readBuffer,
-                0,
-                read);
-
-            int offset = 0;
-            while (offset < read)
-            {
-                int copy =
-                    Math.Min(
-                        read - offset,
-                        chunkSize - chunkUsed);
-                Buffer.BlockCopy(
-                    readBuffer,
-                    offset,
-                    chunkBuffer,
-                    chunkUsed,
-                    copy);
-                offset += copy;
-                chunkUsed += copy;
-
-                if (chunkUsed == chunkSize)
-                {
-                    chunkHashes.Add(
-                        HashBytesHex(
-                            chunkBuffer));
-                    chunkBuffer =
-                        new byte[chunkSize];
-                    chunkUsed = 0;
-                }
-            }
-        }
-
-        if (totalRead != initialLength)
-        {
-            throw new EndOfStreamException(
-                $"Resume source ended early: expected {initialLength} bytes, read {totalRead}.");
-        }
-
-        if (chunkUsed > 0)
-        {
-            chunkHashes.Add(
-                HashBytesHex(
-                    chunkBuffer.AsSpan(
-                        0,
-                        chunkUsed)));
-        }
+        (string wholeFileHash, IReadOnlyList<string> chunkHashes) =
+            initialLength <= Math.Max((long)chunkSize * 2L, SmallFileThresholdBytes)
+                ? await ComputeHashesSmallFileAsync(fullPath, initialLength, chunkSize, cancellationToken).ConfigureAwait(false)
+                : await ComputeHashesMultiCoreAsync(fullPath, initialLength, chunkSize, cancellationToken).ConfigureAwait(false);
 
         before.Refresh();
         if (!before.Exists ||
@@ -220,9 +131,6 @@ public sealed class DesktopResumeSourceVerifier
                 "Resume source changed while it was being verified.");
         }
 
-        string wholeFileHash =
-            Convert.ToHexStringLower(
-                wholeHash.GetHashAndReset());
         string rootHash =
             DesktopResumeStore
                 .ComputeMerkleRootHex(
@@ -238,6 +146,398 @@ public sealed class DesktopResumeSourceVerifier
             chunkHashes,
             wholeFileHash,
             initialWriteTime);
+    }
+
+    internal static async Task<(string WholeFileHashHex, IReadOnlyList<string> ChunkHashes)> ComputeHashesSmallFileAsync(
+        string fullPath,
+        long initialLength,
+        int chunkSize,
+        CancellationToken cancellationToken)
+    {
+        var chunkHashes =
+            new List<string>(
+                checked((int)Math.Min(int.MaxValue, (initialLength + chunkSize - 1L) / chunkSize)));
+        using var wholeHash =
+            IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        byte[] readBuffer = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        byte[] chunkBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+        int chunkUsed = 0;
+        long totalRead = 0;
+
+        try
+        {
+            await using var stream =
+                new FileStream(
+                    fullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    ReadBufferBytes,
+                    FileOptions.Asynchronous |
+                    FileOptions.SequentialScan);
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                int read =
+                    await stream.ReadAsync(
+                        readBuffer.AsMemory(0, ReadBufferBytes),
+                        cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead = checked(totalRead + read);
+                if (totalRead > initialLength)
+                {
+                    throw new IOException("Resume source grew while it was being verified.");
+                }
+
+                wholeHash.AppendData(readBuffer, 0, read);
+
+                int offset = 0;
+                while (offset < read)
+                {
+                    int copy = Math.Min(read - offset, chunkSize - chunkUsed);
+                    Buffer.BlockCopy(readBuffer, offset, chunkBuffer, chunkUsed, copy);
+                    offset += copy;
+                    chunkUsed += copy;
+
+                    if (chunkUsed == chunkSize)
+                    {
+                        chunkHashes.Add(HashBytesHex(chunkBuffer.AsSpan(0, chunkSize)));
+                        chunkUsed = 0;
+                    }
+                }
+            }
+
+            if (totalRead != initialLength)
+            {
+                throw new EndOfStreamException(
+                    $"Resume source ended early: expected {initialLength} bytes, read {totalRead}.");
+            }
+
+            if (chunkUsed > 0)
+            {
+                chunkHashes.Add(HashBytesHex(chunkBuffer.AsSpan(0, chunkUsed)));
+            }
+
+            string wholeFileHash = Convert.ToHexStringLower(wholeHash.GetHashAndReset());
+            return (wholeFileHash, chunkHashes);
+        }
+        finally
+        {
+            Array.Clear(readBuffer, 0, readBuffer.Length);
+            Array.Clear(chunkBuffer, 0, chunkBuffer.Length);
+            ArrayPool<byte>.Shared.Return(readBuffer);
+            ArrayPool<byte>.Shared.Return(chunkBuffer);
+        }
+    }
+
+    internal static async Task<(string WholeFileHashHex, string[] ChunkHashes)> ComputeHashesMultiCoreAsync(
+        string fullPath,
+        long initialLength,
+        int chunkSize,
+        CancellationToken cancellationToken)
+    {
+        int chunksPerBlock = Math.Max(1, ParallelBlockTargetBytes / chunkSize);
+        int blockBytes = checked(chunksPerBlock * chunkSize);
+        int chunkCount = checked((int)((initialLength + chunkSize - 1L) / chunkSize));
+        int blockCount = checked((int)((initialLength + blockBytes - 1L) / blockBytes));
+        string[] chunkHashes = new string[chunkCount];
+
+        int poolCount = Math.Clamp(Math.Min(blockCount + 1, Environment.ProcessorCount), 2, 10);
+        int readerWorkers = Math.Min(blockCount, Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
+
+        var freeBuffers = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(poolCount)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleWriter = false,
+            SingleReader = false
+        });
+        var completedBlocks = Channel.CreateBounded<(int BlockIndex, byte[] Buffer, int Length)>(new BoundedChannelOptions(poolCount)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+        byte[][] allocatedBuffers = new byte[poolCount][];
+        for (int i = 0; i < poolCount; i++)
+        {
+            byte[] buf = GC.AllocateUninitializedArray<byte>(blockBytes);
+            allocatedBuffers[i] = buf;
+            freeBuffers.Writer.TryWrite(buf);
+        }
+
+        using var handle = File.OpenHandle(
+            fullPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        if (RandomAccess.GetLength(handle) != initialLength)
+        {
+            throw new IOException("Resume source changed while it was being verified.");
+        }
+
+        using var wholeHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        CancellationToken pipelineToken = pipelineCts.Token;
+        int nextBlockCursor = -1;
+
+        Task wholeHashTask = Task.Run(() =>
+        {
+            var pending = new Dictionary<int, (byte[] Buffer, int Length)>();
+            int expectedNextBlock = 0;
+            try
+            {
+                while (completedBlocks.Reader.WaitToReadAsync(pipelineToken).AsTask().GetAwaiter().GetResult())
+                {
+                    while (completedBlocks.Reader.TryRead(out var completed))
+                    {
+                        pending[completed.BlockIndex] = (completed.Buffer, completed.Length);
+                        while (pending.Remove(expectedNextBlock, out var ordered))
+                        {
+                            wholeHash.AppendData(ordered.Buffer.AsSpan(0, ordered.Length));
+                            freeBuffers.Writer.TryWrite(ordered.Buffer);
+                            expectedNextBlock++;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                pipelineCts.Cancel();
+                throw;
+            }
+        }, CancellationToken.None);
+
+        Exception? readerFailure = null;
+        Task[] workers = new Task[readerWorkers];
+        for (int w = 0; w < readerWorkers; w++)
+        {
+            workers[w] = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        int b = Interlocked.Increment(ref nextBlockCursor);
+                        if (b >= blockCount)
+                        {
+                            break;
+                        }
+
+                        byte[] buf = await freeBuffers.Reader.ReadAsync(pipelineToken).ConfigureAwait(false);
+                        bool handedOff = false;
+                        try
+                        {
+                            long blockOffset = checked((long)b * blockBytes);
+                            int expectedLen = checked((int)Math.Min(blockBytes, initialLength - blockOffset));
+                            int readTotal = 0;
+                            while (readTotal < expectedLen)
+                            {
+                                int read = await RandomAccess.ReadAsync(
+                                    handle,
+                                    buf.AsMemory(readTotal, expectedLen - readTotal),
+                                    blockOffset + readTotal,
+                                    pipelineToken).ConfigureAwait(false);
+                                if (read == 0)
+                                {
+                                    throw new EndOfStreamException(
+                                        $"Resume source ended early: expected {initialLength} bytes, read {blockOffset + readTotal}.");
+                                }
+                                readTotal += read;
+                            }
+
+                            int firstChunk = checked(b * chunksPerBlock);
+                            int chunksInBlock = (expectedLen + chunkSize - 1) / chunkSize;
+                            if (chunksInBlock <= 1)
+                            {
+                                chunkHashes[firstChunk] = HashBytesHex(buf.AsSpan(0, expectedLen));
+                            }
+                            else
+                            {
+                                Parallel.For(
+                                    0,
+                                    chunksInBlock,
+                                    new ParallelOptions { CancellationToken = pipelineToken },
+                                    c =>
+                                    {
+                                        int off = c * chunkSize;
+                                        int len = Math.Min(chunkSize, expectedLen - off);
+                                        chunkHashes[firstChunk + c] = HashBytesHex(buf.AsSpan(off, len));
+                                    });
+                            }
+
+                            await completedBlocks.Writer.WriteAsync((b, buf, expectedLen), pipelineToken).ConfigureAwait(false);
+                            handedOff = true;
+                        }
+                        finally
+                        {
+                            if (!handedOff)
+                            {
+                                freeBuffers.Writer.TryWrite(buf);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref readerFailure, ex, null);
+                    pipelineCts.Cancel();
+                    throw;
+                }
+            }, CancellationToken.None);
+        }
+
+        try
+        {
+            await Task.WhenAll(workers).ConfigureAwait(false);
+            completedBlocks.Writer.TryComplete();
+            await wholeHashTask.ConfigureAwait(false);
+
+            if (RandomAccess.GetLength(handle) > initialLength)
+            {
+                throw new IOException("Resume source grew while it was being verified.");
+            }
+
+            string wholeFileHash = Convert.ToHexStringLower(wholeHash.GetHashAndReset());
+            return (wholeFileHash, chunkHashes);
+        }
+        catch
+        {
+            pipelineCts.Cancel();
+            completedBlocks.Writer.TryComplete(readerFailure);
+            try { await Task.WhenAll(workers).ConfigureAwait(false); } catch { }
+            try { await wholeHashTask.ConfigureAwait(false); } catch { }
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
+        }
+        finally
+        {
+            foreach (byte[] buf in allocatedBuffers)
+            {
+                Array.Clear(buf);
+            }
+        }
+    }
+
+    internal static async Task<long> VerifyChunkPrefixMultiCoreAsync(
+        string payloadPath,
+        long candidateChunks,
+        int chunkSize,
+        IReadOnlyList<string> expectedChunkHashesHex,
+        CancellationToken cancellationToken)
+    {
+        if (candidateChunks <= 0)
+        {
+            return 0;
+        }
+
+        long bytesToVerify = Math.Min(
+            new FileInfo(payloadPath).Length,
+            checked(candidateChunks * chunkSize));
+        int totalChunks = checked((int)candidateChunks);
+        bool[] matches = new bool[totalChunks];
+
+        int chunksPerBlock = Math.Max(1, ParallelBlockTargetBytes / chunkSize);
+        int blockBytes = checked(chunksPerBlock * chunkSize);
+        int blockCount = checked((int)((bytesToVerify + blockBytes - 1L) / blockBytes));
+        int workersCount = Math.Min(blockCount, Math.Clamp(Environment.ProcessorCount, 2, 6));
+
+        using var handle = File.OpenHandle(
+            payloadPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        int nextBlock = -1;
+        Task[] workers = new Task[workersCount];
+        for (int w = 0; w < workersCount; w++)
+        {
+            workers[w] = Task.Run(async () =>
+            {
+                byte[] buf = GC.AllocateUninitializedArray<byte>(blockBytes);
+                try
+                {
+                    while (true)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int b = Interlocked.Increment(ref nextBlock);
+                        if (b >= blockCount)
+                        {
+                            break;
+                        }
+
+                        long blockOffset = checked((long)b * blockBytes);
+                        int expectedLen = checked((int)Math.Min(blockBytes, bytesToVerify - blockOffset));
+                        int readTotal = 0;
+                        while (readTotal < expectedLen)
+                        {
+                            int read = await RandomAccess.ReadAsync(
+                                handle,
+                                buf.AsMemory(readTotal, expectedLen - readTotal),
+                                blockOffset + readTotal,
+                                cancellationToken).ConfigureAwait(false);
+                            if (read == 0)
+                            {
+                                break;
+                            }
+                            readTotal += read;
+                        }
+
+                        int firstChunk = checked(b * chunksPerBlock);
+                        int chunksInBlock = (expectedLen + chunkSize - 1) / chunkSize;
+                        for (int c = 0; c < chunksInBlock; c++)
+                        {
+                            int chunkIndex = firstChunk + c;
+                            if (chunkIndex >= totalChunks)
+                            {
+                                break;
+                            }
+
+                            int off = c * chunkSize;
+                            int sliceLen = Math.Min(chunkSize, readTotal - off);
+                            if (sliceLen <= 0)
+                            {
+                                break;
+                            }
+
+                            string actual = HashBytesHex(buf.AsSpan(off, sliceLen));
+                            matches[chunkIndex] = string.Equals(
+                                actual,
+                                expectedChunkHashesHex[chunkIndex],
+                                StringComparison.Ordinal);
+                        }
+                    }
+                }
+                finally
+                {
+                    Array.Clear(buf);
+                }
+            }, CancellationToken.None);
+        }
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+
+        long validPrefix = 0;
+        for (int i = 0; i < totalChunks; i++)
+        {
+            if (!matches[i])
+            {
+                break;
+            }
+            validPrefix++;
+        }
+
+        return validPrefix;
     }
 
     public static string ComputeSourceIdentity(
@@ -284,11 +584,26 @@ public sealed class DesktopResumeSourceVerifier
             SHA256.HashData(bytes));
 }
 
+public interface IDesktopReceiverResumeWriter : IAsyncDisposable
+{
+    long VerifiedChunks { get; }
+    long ContiguousByteOffset { get; }
+
+    ValueTask WriteChunkAsync(
+        long chunkIndex,
+        ReadOnlyMemory<byte> chunkData,
+        string? precomputedSha256Hex = null,
+        CancellationToken cancellationToken = default);
+
+    Task FlushAndCheckpointAsync(CancellationToken cancellationToken = default);
+}
+
 /// <summary>
 /// Dependency-free durable true-resume store for Windows and Linux.
 ///
-/// Journals are written atomically as JSON. Receiver chunks are private per-item files. Progress
-/// advances only for the exact next chunk, and each retained chunk is re-hashed after restart.
+/// Journals are written atomically as JSON. Receiver chunks support contiguous sequential staging
+/// (<c>payload.part</c>) with batched hardware checkpoints as well as legacy per-chunk files. Progress
+/// advances only for completed chunks, and retained bytes are verified before reuse.
 /// Sender journals persist source authority but never trust path/offset alone.
 /// </summary>
 public sealed partial class DesktopResumeStore
@@ -297,9 +612,15 @@ public sealed partial class DesktopResumeStore
         24L * 60L * 60L * 1000L;
     public const int MaxChunkSize =
         16 * 1024 * 1024;
+    public const long DefaultCheckpointIntervalBytes =
+        32L * 1024L * 1024L;
 
     private const int CopyBufferBytes =
-        64 * 1024;
+        256 * 1024;
+    private const int ContiguousStreamBufferBytes =
+        1024 * 1024;
+    private const string ContiguousPayloadFileName =
+        "payload.part";
 
     private readonly string _root;
     private readonly string _journalsRoot;
@@ -312,6 +633,11 @@ public sealed partial class DesktopResumeStore
         new()
         {
             WriteIndented = true
+        };
+    private readonly JsonSerializerOptions _compactJson =
+        new()
+        {
+            WriteIndented = false
         };
 
     public DesktopResumeStore(
@@ -547,6 +873,348 @@ public sealed partial class DesktopResumeStore
         finally
         {
             _gate.Release();
+        }
+    }
+
+    public async Task<IDesktopReceiverResumeWriter> OpenReceiverStreamWriterAsync(
+        SessionId originalSessionId,
+        ItemId itemId,
+        long expectedStartOffset,
+        long checkpointIntervalBytes = DefaultCheckpointIntervalBytes,
+        CancellationToken cancellationToken = default)
+    {
+        if (expectedStartOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(expectedStartOffset));
+        }
+
+        if (checkpointIntervalBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(checkpointIntervalBytes));
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            DesktopResumeJournal? journal = ReadKnownJournalUnsafe(originalSessionId, itemId);
+            if (journal == null ||
+                journal.JournalRole != DesktopResumeJournalRoles.Receiver ||
+                _nowUnixMs() >= journal.ExpiresAtUnixMs ||
+                journal.StagingPath == null ||
+                !IsExactItemDirectory(originalSessionId, itemId, journal.StagingPath) ||
+                journal.VerifiedChunkHashesHex.Count != journal.VerifiedChunks ||
+                journal.ContiguousByteOffset != expectedStartOffset)
+            {
+                throw new InvalidDataException("Receiver resume writer authority is missing or out of sync.");
+            }
+
+            Directory.CreateDirectory(journal.StagingPath);
+            string payloadPath = GetContiguousPayloadPath(journal.StagingPath);
+
+            // Migrate legacy chunk_*.part files into contiguous payload.part if resuming an older session.
+            if (!File.Exists(payloadPath) && journal.VerifiedChunks > 0 && File.Exists(GetChunkPath(journal.StagingPath, 0)))
+            {
+                string tempMigrate = payloadPath + ".migrate-" + Guid.NewGuid().ToString("N");
+                byte[] copyBuf = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
+                try
+                {
+                    await using (var migrated = new FileStream(
+                        tempMigrate,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        ContiguousStreamBufferBytes,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan))
+                    {
+                        for (long i = 0; i < journal.VerifiedChunks; i++)
+                        {
+                            string chunkFile = GetChunkPath(journal.StagingPath, i);
+                            await using var part = new FileStream(
+                                chunkFile,
+                                FileMode.Open,
+                                FileAccess.Read,
+                                FileShare.Read,
+                                CopyBufferBytes,
+                                FileOptions.Asynchronous | FileOptions.SequentialScan);
+                            int r;
+                            while ((r = await part.ReadAsync(copyBuf.AsMemory(0, CopyBufferBytes), cancellationToken).ConfigureAwait(false)) > 0)
+                            {
+                                await migrated.WriteAsync(copyBuf.AsMemory(0, r), cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+
+                        await migrated.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        migrated.Flush(flushToDisk: true);
+                    }
+
+                    File.Move(tempMigrate, payloadPath, overwrite: true);
+                    DeleteChunkSuffixUnsafe(journal.StagingPath, 0);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(copyBuf);
+                    TryDeleteFile(tempMigrate);
+                }
+            }
+
+            var stream = new FileStream(
+                payloadPath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                ContiguousStreamBufferBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            try
+            {
+                if (stream.Length != expectedStartOffset)
+                {
+                    stream.SetLength(expectedStartOffset);
+                }
+                stream.Position = expectedStartOffset;
+
+                return new ContiguousReceiverWriter(
+                    this,
+                    originalSessionId,
+                    itemId,
+                    journal,
+                    stream,
+                    checkpointIntervalBytes);
+            }
+            catch
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<bool> PersistContiguousCheckpointAsync(
+        SessionId originalSessionId,
+        ItemId itemId,
+        long verifiedChunks,
+        long contiguousByteOffset,
+        List<string> verifiedChunkHashesHex,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            DesktopResumeJournal? journal = ReadKnownJournalUnsafe(originalSessionId, itemId);
+            if (journal == null ||
+                journal.JournalRole != DesktopResumeJournalRoles.Receiver ||
+                _nowUnixMs() >= journal.ExpiresAtUnixMs)
+            {
+                return false;
+            }
+
+            if (verifiedChunks <= journal.VerifiedChunks)
+            {
+                return true;
+            }
+
+            DesktopResumeJournal updated = journal with
+            {
+                VerifiedChunks = verifiedChunks,
+                ContiguousByteOffset = contiguousByteOffset,
+                VerifiedChunkHashesHex = verifiedChunkHashesHex,
+                UpdatedAtUnixMs = _nowUnixMs()
+            };
+
+            PersistUnsafe(updated, compact: true);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private sealed class ContiguousReceiverWriter : IDesktopReceiverResumeWriter
+    {
+        private readonly DesktopResumeStore _store;
+        private readonly SessionId _originalSessionId;
+        private readonly ItemId _itemId;
+        private readonly long _totalBytes;
+        private readonly int _chunkSize;
+        private readonly long _chunkCount;
+        private readonly long _checkpointIntervalBytes;
+        private readonly List<string> _chunkHashes;
+        private readonly FileStream _stream;
+        private readonly SemaphoreSlim _writeGate = new(1, 1);
+        private long _verifiedChunks;
+        private long _contiguousOffset;
+        private long _lastPersistedVerifiedChunks;
+        private long _bytesSinceCheckpoint;
+        private long _lastCheckpointTs;
+        private int _disposed;
+
+        public ContiguousReceiverWriter(
+            DesktopResumeStore store,
+            SessionId originalSessionId,
+            ItemId itemId,
+            DesktopResumeJournal initialJournal,
+            FileStream stream,
+            long checkpointIntervalBytes)
+        {
+            _store = store;
+            _originalSessionId = originalSessionId;
+            _itemId = itemId;
+            _totalBytes = initialJournal.TotalBytes;
+            _chunkSize = initialJournal.ChunkSize;
+            _chunkCount = TotalChunkCount(_totalBytes, _chunkSize);
+            _checkpointIntervalBytes = checkpointIntervalBytes;
+            _chunkHashes = new List<string>(initialJournal.VerifiedChunkHashesHex);
+            _verifiedChunks = initialJournal.VerifiedChunks;
+            _contiguousOffset = initialJournal.ContiguousByteOffset;
+            _lastPersistedVerifiedChunks = initialJournal.VerifiedChunks;
+            _stream = stream;
+            _lastCheckpointTs = Stopwatch.GetTimestamp();
+        }
+
+        public long VerifiedChunks => Volatile.Read(ref _verifiedChunks);
+        public long ContiguousByteOffset => Volatile.Read(ref _contiguousOffset);
+
+        public async ValueTask WriteChunkAsync(
+            long chunkIndex,
+            ReadOnlyMemory<byte> chunkData,
+            string? precomputedSha256Hex = null,
+            CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            if (!_writeGate.Wait(0))
+            {
+                await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                if (chunkIndex != _verifiedChunks || chunkIndex < 0 || chunkIndex >= _chunkCount)
+                {
+                    throw new InvalidDataException($"Unexpected resume chunk index {chunkIndex}; expected {_verifiedChunks}.");
+                }
+
+                int expectedLength = ExpectedChunkLength(_totalBytes, _chunkSize, chunkIndex);
+                if (chunkData.Length != expectedLength)
+                {
+                    throw new InvalidDataException($"Unexpected chunk length {chunkData.Length}; expected {expectedLength}.");
+                }
+
+                string digest;
+                if (!string.IsNullOrEmpty(precomputedSha256Hex))
+                {
+                    digest = precomputedSha256Hex;
+                    RequireCanonicalSha256(digest, nameof(precomputedSha256Hex));
+                }
+                else
+                {
+                    digest = Convert.ToHexStringLower(SHA256.HashData(chunkData.Span));
+                }
+
+                await _stream.WriteAsync(chunkData, cancellationToken).ConfigureAwait(false);
+
+                _chunkHashes.Add(digest);
+                _verifiedChunks++;
+                _contiguousOffset = Math.Min(_totalBytes, checked(_contiguousOffset + chunkData.Length));
+                _bytesSinceCheckpoint += chunkData.Length;
+
+                if (_bytesSinceCheckpoint >= _checkpointIntervalBytes ||
+                    Stopwatch.GetElapsedTime(_lastCheckpointTs).TotalSeconds >= 1.0)
+                {
+                    await CheckpointCoreAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }
+
+        public async Task FlushAndCheckpointAsync(CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await CheckpointCoreAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }
+
+        private async Task CheckpointCoreAsync(CancellationToken cancellationToken)
+        {
+            if (_verifiedChunks <= _lastPersistedVerifiedChunks && _bytesSinceCheckpoint == 0)
+            {
+                return;
+            }
+
+            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            _stream.Flush(flushToDisk: true);
+
+            bool ok = await _store.PersistContiguousCheckpointAsync(
+                _originalSessionId,
+                _itemId,
+                _verifiedChunks,
+                _contiguousOffset,
+                [.. _chunkHashes],
+                cancellationToken).ConfigureAwait(false);
+            if (!ok)
+            {
+                throw new IOException("Could not persist contiguous resume checkpoint.");
+            }
+
+            _lastPersistedVerifiedChunks = _verifiedChunks;
+            _bytesSinceCheckpoint = 0;
+            _lastCheckpointTs = Stopwatch.GetTimestamp();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            await _writeGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_verifiedChunks > _lastPersistedVerifiedChunks || _bytesSinceCheckpoint > 0)
+                {
+                    try
+                    {
+                        await _stream.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                        _stream.Flush(flushToDisk: true);
+                        await _store.PersistContiguousCheckpointAsync(
+                            _originalSessionId,
+                            _itemId,
+                            _verifiedChunks,
+                            _contiguousOffset,
+                            [.. _chunkHashes],
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort checkpoint on dispose; uncheckpointed tail is safely truncated on ReconcileReceiverAsync.
+                    }
+                }
+            }
+            finally
+            {
+                await _stream.DisposeAsync().ConfigureAwait(false);
+                _writeGate.Release();
+                _writeGate.Dispose();
+            }
         }
     }
 
@@ -793,6 +1461,76 @@ public sealed partial class DesktopResumeStore
 
             long validChunks = 0;
             long validOffset = 0;
+            string contiguousPath =
+                GetContiguousPayloadPath(
+                    journal.StagingPath);
+
+            if (File.Exists(contiguousPath))
+            {
+                long fileLength =
+                    new FileInfo(contiguousPath).Length;
+                long candidateChunks =
+                    Math.Min(
+                        journal.VerifiedChunks,
+                        ComputeMaxCompleteChunks(
+                            fileLength,
+                            journal.TotalBytes,
+                            journal.ChunkSize));
+
+                validChunks =
+                    await DesktopResumeSourceVerifier.VerifyChunkPrefixMultiCoreAsync(
+                        contiguousPath,
+                        candidateChunks,
+                        journal.ChunkSize,
+                        journal.VerifiedChunkHashesHex,
+                        cancellationToken).ConfigureAwait(false);
+
+                validOffset = validChunks == 0
+                    ? 0
+                    : Math.Min(
+                        journal.TotalBytes,
+                        checked(validChunks * (long)journal.ChunkSize));
+
+                if (requirePositiveRemainder && validChunks > 0 && validOffset == journal.TotalBytes)
+                {
+                    validChunks--;
+                    validOffset = validChunks * (long)journal.ChunkSize;
+                }
+
+                if (fileLength != validOffset)
+                {
+                    await using var truncateStream = new FileStream(
+                        contiguousPath,
+                        FileMode.Open,
+                        FileAccess.ReadWrite,
+                        FileShare.None);
+                    truncateStream.SetLength(validOffset);
+                    await truncateStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    truncateStream.Flush(flushToDisk: true);
+                }
+
+                if (validChunks < journal.VerifiedChunks)
+                {
+                    var validPrefix =
+                        journal.VerifiedChunkHashesHex
+                            .Take(checked((int)validChunks))
+                            .ToList();
+                    journal =
+                        journal with
+                        {
+                            VerifiedChunks = validChunks,
+                            ContiguousByteOffset = validOffset,
+                            VerifiedChunkHashesHex = validPrefix,
+                            UpdatedAtUnixMs = _nowUnixMs()
+                        };
+                    PersistUnsafe(journal, compact: true);
+                }
+
+                return new(
+                    DesktopResumeValidationCode.Ready,
+                    journal);
+            }
+
             while (validChunks <
                 journal.VerifiedChunks)
             {
@@ -1074,6 +1812,58 @@ public sealed partial class DesktopResumeStore
                 return false;
             }
 
+            string contiguousPath =
+                GetContiguousPayloadPath(
+                    journal.StagingPath);
+            if (File.Exists(contiguousPath))
+            {
+                var contiguousInfo = new FileInfo(contiguousPath);
+                if (contiguousInfo.Length != journal.TotalBytes)
+                {
+                    return false;
+                }
+
+                (string wholeDigestContig, IReadOnlyList<string> chunkHashesContig) =
+                    journal.TotalBytes <= Math.Max((long)journal.ChunkSize * 2L, 2L * 1024 * 1024)
+                        ? await DesktopResumeSourceVerifier.ComputeHashesSmallFileAsync(
+                            contiguousPath, journal.TotalBytes, journal.ChunkSize, cancellationToken).ConfigureAwait(false)
+                        : await DesktopResumeSourceVerifier.ComputeHashesMultiCoreAsync(
+                            contiguousPath, journal.TotalBytes, journal.ChunkSize, cancellationToken).ConfigureAwait(false);
+
+                if (!string.Equals(wholeDigestContig, expectedWholeFileDigest.Value, StringComparison.Ordinal) ||
+                    chunkHashesContig.Count != journal.VerifiedChunkHashesHex.Count)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < chunkHashesContig.Count; i++)
+                {
+                    if (!string.Equals(chunkHashesContig[i], journal.VerifiedChunkHashesHex[i], StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+
+                bool promotedContig =
+                    await PromoteVerifiedAsync(
+                        contiguousPath,
+                        destinationPath,
+                        journal.TotalBytes,
+                        expectedWholeFileDigest.Value,
+                        cancellationToken).ConfigureAwait(false);
+                if (!promotedContig)
+                {
+                    return false;
+                }
+
+                if (purgeOnSuccess)
+                {
+                    PurgeKnownUnsafe(originalSessionId, itemId, journal);
+                }
+
+                return true;
+            }
+
             string assembledPath =
                 Path.Combine(
                     journal.StagingPath,
@@ -1232,6 +2022,60 @@ public sealed partial class DesktopResumeStore
                 TryDeleteFile(
                     assembledPath);
             }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> PromotePreVerifiedContiguousReceiverAsync(
+        SessionId originalSessionId,
+        ItemId itemId,
+        Sha256Digest expectedWholeFileDigest,
+        string destinationPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            DesktopResumeJournal? journal = ReadKnownJournalUnsafe(originalSessionId, itemId);
+            if (journal == null ||
+                journal.JournalRole != DesktopResumeJournalRoles.Receiver ||
+                journal.StagingPath == null ||
+                !IsExactItemDirectory(originalSessionId, itemId, journal.StagingPath))
+            {
+                return false;
+            }
+
+            long chunkCount = TotalChunkCount(journal.TotalBytes, journal.ChunkSize);
+            if (journal.VerifiedChunks != chunkCount ||
+                journal.ContiguousByteOffset != journal.TotalBytes ||
+                journal.VerifiedChunkHashesHex.Count != chunkCount)
+            {
+                return false;
+            }
+
+            string computedRoot = ComputeMerkleRootHex(journal.VerifiedChunkHashesHex);
+            if (!string.Equals(computedRoot, journal.ChunkRootHashHex, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string contiguousPath = GetContiguousPayloadPath(journal.StagingPath);
+            if (!File.Exists(contiguousPath) || new FileInfo(contiguousPath).Length != journal.TotalBytes)
+            {
+                return false;
+            }
+
+            return await PromoteVerifiedAsync(
+                contiguousPath,
+                destinationPath,
+                journal.TotalBytes,
+                expectedWholeFileDigest.Value,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1628,7 +2472,8 @@ public sealed partial class DesktopResumeStore
     }
 
     private void PersistUnsafe(
-        DesktopResumeJournal journal)
+        DesktopResumeJournal journal,
+        bool compact = false)
     {
         ValidateLoadedJournal(
             journal);
@@ -1642,10 +2487,10 @@ public sealed partial class DesktopResumeStore
         Directory.CreateDirectory(
             _journalsRoot);
 
-        PersistJsonUnsafe(path, journal);
+        PersistJsonUnsafe(path, journal, compact);
     }
 
-    private void PersistJsonUnsafe<T>(string path, T record)
+    private void PersistJsonUnsafe<T>(string path, T record, bool compact = false)
     {
         string tempPath =
             path +
@@ -1658,7 +2503,7 @@ public sealed partial class DesktopResumeStore
             string json =
                 JsonSerializer.Serialize(
                     record,
-                    _json);
+                    compact ? _compactJson : _json);
             using (
                 var stream =
                     new FileStream(
@@ -1759,6 +2604,31 @@ public sealed partial class DesktopResumeStore
         Path.Combine(
             itemDirectory,
             $"chunk_{chunkIndex:D12}.part");
+
+    private static string GetContiguousPayloadPath(
+        string itemDirectory) =>
+        Path.Combine(
+            itemDirectory,
+            ContiguousPayloadFileName);
+
+    private static long ComputeMaxCompleteChunks(
+        long fileLength,
+        long totalBytes,
+        int chunkSize)
+    {
+        if (fileLength <= 0 || totalBytes <= 0 || chunkSize <= 0)
+        {
+            return 0;
+        }
+
+        long bounded = Math.Min(fileLength, totalBytes);
+        if (bounded >= totalBytes)
+        {
+            return TotalChunkCount(totalBytes, chunkSize);
+        }
+
+        return bounded / chunkSize;
+    }
 
     private bool IsExactItemDirectory(
         SessionId originalSessionId,
@@ -2133,17 +3003,33 @@ public sealed partial class DesktopResumeStore
 
         try
         {
+            bool sameVolume = string.Equals(
+                Path.GetPathRoot(Path.GetFullPath(source)),
+                Path.GetPathRoot(fullDestination),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
             File.Move(
                 source,
                 fullDestination,
                 overwrite: false);
+            var info =
+                new FileInfo(
+                    fullDestination);
+            if (sameVolume)
+            {
+                if (info.Exists && info.Length == expectedSize)
+                {
+                    return true;
+                }
+
+                TryDeleteFile(
+                    fullDestination);
+                return false;
+            }
+
             string digest =
                 await HashFileHexAsync(
                     fullDestination,
                     cancellationToken);
-            var info =
-                new FileInfo(
-                    fullDestination);
             if (info.Length ==
                     expectedSize &&
                 digest ==

@@ -547,12 +547,24 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             var adapters = NetworkInterface.GetAllNetworkInterfaces();
             var primaryLan = new List<IPAddress>();
             var secondaryLan = new List<IPAddress>();
+            var virtualLan = new List<IPAddress>();
             var vboxNat = new List<IPAddress>();
 
             foreach (NetworkInterface adapter in adapters)
             {
                 if (adapter.OperationalStatus != OperationalStatus.Up) continue;
                 if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+
+                bool isVirtualAdapter =
+                    adapter.Name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Name.Contains("WSL", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Name.Contains("Docker", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("TAP-", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase);
 
                 IPInterfaceProperties ipProps;
                 try
@@ -605,6 +617,10 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                         {
                             vboxNat.Add(addr);
                         }
+                        else if (isVirtualAdapter)
+                        {
+                            virtualLan.Add(addr);
+                        }
                         else if (gateways.Count > 0)
                         {
                             primaryLan.Add(addr);
@@ -622,7 +638,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             }
 
             var result = new List<IPAddress>();
-            foreach (IPAddress ip in primaryLan.Concat(secondaryLan))
+            foreach (IPAddress ip in primaryLan.Concat(secondaryLan).Concat(virtualLan))
             {
                 if (!result.Contains(ip))
                 {

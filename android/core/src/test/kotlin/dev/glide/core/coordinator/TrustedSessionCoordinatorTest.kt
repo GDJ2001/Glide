@@ -104,6 +104,7 @@ class TrustedSessionCoordinatorTest {
                     "application/octet-stream", payload.size.toLong()), payload)
             }
             var senderPurged = false
+            var receiverPurged = false
             val sender = TransferCoordinator(
                 session, DeviceRole.Sender, receiverPeer, transport = senderWire,
                 sourceAccess = source, receiveStore = FakeReceiveStore(), scope = this,
@@ -146,6 +147,7 @@ class TrustedSessionCoordinatorTest {
                     committed.add(id)
                 },
                 resumeBatch = ResumeBatchReconnect(manifest, 1, false),
+                purgeAcceptedResumeBatch = { receiverPurged = it == original },
                 enableTrueResumeCapability = true)
             try {
                 receiver.start()
@@ -156,9 +158,111 @@ class TrustedSessionCoordinatorTest {
                 assertEquals(items.drop(1).map { it.id }, committed)
                 org.junit.Assert.assertArrayEquals("tail".encodeToByteArray(), receivedChunks.single())
                 assertTrue(senderPurged)
+                assertTrue(receiverPurged)
             } finally {
                 sender.stop()
                 receiver.stop()
+            }
+        }
+    }
+
+    @Test
+    fun abruptDisconnectDuringResumableTransfer_transitionsToInterruptedNotFailed() = runBlocking {
+        withTimeout(10_000L) {
+            val session = SessionId(UUID.randomUUID().toString())
+            val original = SessionId(UUID.randomUUID().toString())
+            val senderPeer = PeerId("abrupt-sender")
+            val receiverPeer = PeerId("abrupt-receiver")
+            val senderIdentity = TestPersistentIdentityStore()
+            val receiverIdentity = TestPersistentIdentityStore()
+            fun enrolled(identity: TestPersistentIdentityStore) = TrustedPeerRecord(
+                identity.getFingerprint(), with(PeerIdentityVerifier) { identity.getOrCreatePublicKeyDer().toHex() },
+                "Test peer", 1, 1)
+            val senderTrust = newTrustManager(listOf(enrolled(receiverIdentity)), senderIdentity)
+            val receiverTrust = newTrustManager(listOf(enrolled(senderIdentity)), receiverIdentity)
+            val payload = "parttail".encodeToByteArray()
+            fun sha(bytes: ByteArray) = dev.glide.core.domain.Sha256Digest.fromByteArray(
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+            val payloadDigest = sha(payload)
+            val chunkDigests = payload.asIterable().chunked(4).map { sha(it.toByteArray()).value }
+            val root = sha("abrupt root".encodeToByteArray())
+            val item = ResumeBatchManifest.Item(
+                ItemId(UUID.randomUUID().toString()), "item.bin", null, payload.size.toLong(), 4, root, payloadDigest
+            )
+            val manifest = ResumeBatchManifest(
+                original,
+                BatchId(UUID.randomUUID().toString()),
+                dev.glide.core.domain.Sha256Digest(senderIdentity.getFingerprint()),
+                dev.glide.core.domain.Sha256Digest(receiverIdentity.getFingerprint()),
+                listOf(item)
+            )
+            val receiverWire = TrustedControlTransport(receiverPeer, session, "ab".repeat(32))
+            val senderWire = TrustedControlTransport(senderPeer, session, "ab".repeat(32)).apply {
+                remote = receiverWire
+            }
+            receiverWire.remote = senderWire
+
+            val failingReceiver = TransferCoordinator(
+                session, DeviceRole.Receiver, senderPeer, transport = receiverWire,
+                sourceAccess = FakeSourceAccess(), receiveStore = FakeReceiveStore(), scope = this,
+                persistentTrustManager = receiverTrust, expectedPeerFingerprintHex = senderIdentity.getFingerprint(),
+                resumeReconnectPlan = ResumeReconnectPlan.Receiver(original, item.id, senderIdentity.getFingerprint()),
+                loadReceiverResumeAuthority = { _, id, _ ->
+                    ResumeAuthorityLookup.Ready(ResumeRequestAuthority.ReceiverJournal(
+                        original, id, 0, 0, 4, payload.size.toLong(), root.value))
+                },
+                recordReceiverResumeChunk = { _, _, _, _ -> true },
+                finalizeReceiverResumeItem = { _, _, _, _ -> error("Should not finalize on EOF") },
+                resumeBatch = ResumeBatchReconnect(manifest, 0, false),
+                enableTrueResumeCapability = true
+            )
+            val sourceHandle = SourceHandle("abrupt-source")
+            val source = FakeSourceAccess().apply {
+                registerSource(sourceHandle, dev.glide.core.ports.SourceMetadata("item.bin", "application/octet-stream", payload.size.toLong()), payload)
+            }
+            val sender = TransferCoordinator(
+                session, DeviceRole.Sender, receiverPeer, transport = senderWire,
+                sourceAccess = source, receiveStore = FakeReceiveStore(), scope = this,
+                persistentTrustManager = senderTrust, expectedPeerFingerprintHex = receiverIdentity.getFingerprint(),
+                resumeReconnectPlan = ResumeReconnectPlan.Sender(original, item.id, receiverIdentity.getFingerprint()),
+                loadSenderResumeAuthority = { _, id, _ ->
+                    ResumeAuthorityLookup.Ready(ResumeSenderReadySource(
+                        ResumeRequestAuthority.SenderSourceAuthority(original, id, 4, payload.size.toLong(), root.value),
+                        sourceHandle, payloadDigest.value, chunkDigests))
+                },
+                resumeBatch = ResumeBatchReconnect(manifest, 0, true),
+                enableTrueResumeCapability = true
+            )
+            try {
+                failingReceiver.start()
+                sender.start()
+                val deadlineStartMs = System.currentTimeMillis()
+                // Inject an early EOF stream to simulate peer stop mid-transfer
+                val eofStream = object : java.io.InputStream() {
+                    private var pos = 0
+                    override fun read(): Int = if (pos < 2) { pos++; 'a'.code } else throw java.io.EOFException("Early EOF")
+                }
+                while (failingReceiver.state.value.phase != SessionPhase.TransferringItem &&
+                    System.currentTimeMillis() - deadlineStartMs < 5_000L) {
+                    delay(10)
+                }
+                // Wait for RESUME_STREAM_READY by sending EOF stream right after handshake starts
+                while (receiverWire.sentControls.none { it.type == dev.glide.core.protocol.MessageTypes.RESUME_STREAM_READY } &&
+                    System.currentTimeMillis() - deadlineStartMs < 5_000L) {
+                    delay(10)
+                }
+                receiverWire.incomingStreams.send(
+                    dev.glide.core.ports.IncomingStream(senderPeer, BulkRef("test-resume-bulk-ref"), eofStream)
+                )
+                while (!failingReceiver.state.value.isTerminal) delay(10)
+                assertEquals(SessionPhase.Interrupted, failingReceiver.state.value.phase)
+                assertEquals(
+                    dev.glide.core.protocol.WireErrorCodes.TRANSFER_INTERRUPTED,
+                    failingReceiver.state.value.failure?.code
+                )
+            } finally {
+                sender.stop()
+                failingReceiver.stop()
             }
         }
     }
@@ -1474,7 +1578,7 @@ class TrustedSessionCoordinatorTest {
             Channel<ControlMessage>(
                 Channel.UNLIMITED
             )
-        private val incomingStreams = Channel<IncomingStream>(Channel.BUFFERED)
+        val incomingStreams = Channel<IncomingStream>(Channel.BUFFERED)
         var deliverStreams = false
         val sentControls =
             mutableListOf<Envelope>()

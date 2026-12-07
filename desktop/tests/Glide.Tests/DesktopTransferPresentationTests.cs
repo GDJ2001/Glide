@@ -102,10 +102,16 @@ public sealed class DesktopTransferPresentationTests
 
         Assert.True(state.IsActive);
         Assert.True(state.IsActiveOrPaused);
+        Assert.Equal("sess-1", state.ActiveOrPausedSessionId);
         Assert.True(state.CanStop);
         Assert.True(state.ShowStopResumeButton);
         Assert.Equal("Stop transfer", state.StopResumeTooltip);
         Assert.Equal("File 2 of 3 · clip2.bin", state.CurrentFile);
+
+        state.ApplySnapshot(new(DesktopTransferPhase.WaitingForConfirmation,
+            DesktopTransferDirection.Send, "Ubuntu VM", "Confirming", RunId: run, IsResumable: true, ResumableSessionId: "sess-1"));
+        Assert.Equal("sess-1", state.ActiveOrPausedSessionId);
+        Assert.False(state.CanStop);
 
         state.ApplySnapshot(new(DesktopTransferPhase.Paused,
             DesktopTransferDirection.Send, "Ubuntu VM", "Transfer paused.",
@@ -115,6 +121,7 @@ public sealed class DesktopTransferPresentationTests
         Assert.False(state.IsActive);
         Assert.True(state.IsPaused);
         Assert.True(state.IsActiveOrPaused);
+        Assert.Equal("sess-1", state.ActiveOrPausedSessionId);
         Assert.True(state.HasTransfer);
         Assert.False(state.HasResult);
         Assert.True(state.CanResume);
@@ -122,5 +129,11 @@ public sealed class DesktopTransferPresentationTests
         Assert.Equal("Resume transfer", state.StopResumeTooltip);
         Assert.Equal("Paused · 1 of 3 files verified", state.PhaseText);
         Assert.Equal("", state.RateText);
+
+        state.ApplySnapshot(new(DesktopTransferPhase.Completed,
+            DesktopTransferDirection.Send, "Ubuntu VM", "Complete.",
+            DesktopTransferResult.Completed("Complete.", 3, 1024),
+            RunId: run, ResumableSessionId: "sess-1"));
+        Assert.Null(state.ActiveOrPausedSessionId);
     }
 }

@@ -1148,6 +1148,177 @@ class ResumableStagingStore(
             }
         }
 
+    /**
+     * Verifies all retained receiver chunks against [expectedWholeFileSha256Hex] and writes them
+     * directly into a private [destinationStagingFile]. When [consumeChunksInPlace] is true (e.g.
+     * tight device storage where all item bytes are already held in resumable_staging), every chunk
+     * and the whole-file digest are verified read-only first, and chunks are then consolidated into
+     * [destinationStagingFile] incrementally with <= chunkSize extra disk headroom.
+     */
+    suspend fun assembleVerifiedReceiverToStaging(
+        originalSessionId: String,
+        itemId: String,
+        expectedWholeFileSha256Hex: String,
+        destinationStagingFile: File,
+        consumeChunksInPlace: Boolean
+    ): Boolean =
+        withContext(ioDispatcher) {
+            if (!LOWER_HEX_64.matches(expectedWholeFileSha256Hex)) {
+                return@withContext false
+            }
+
+            val journal =
+                resumableSessionDao.get(originalSessionId, itemId)
+                    ?: return@withContext false
+            if (journal.journalRole != ResumableSessionEntity.ROLE_RECEIVER) {
+                return@withContext false
+            }
+
+            val prefix =
+                try {
+                    decodeVerifiedPrefix(journal.verifiedChunkHashesHex)
+                } catch (_: IllegalArgumentException) {
+                    return@withContext false
+                }
+            val chunkCount = totalChunkCount(journal.totalBytes, journal.chunkSize)
+            if (journal.verifiedChunks != chunkCount ||
+                journal.contiguousByteOffset != journal.totalBytes ||
+                prefix.size.toLong() != chunkCount
+            ) {
+                return@withContext false
+            }
+
+            val prefixRoot = ContentDigestTree(prefix.map(::hexToBytes)).rootHashHex
+            if (prefixRoot != journal.chunkRootHashHex) {
+                return@withContext false
+            }
+
+            val itemDir = journal.stagingPath?.let(::File) ?: return@withContext false
+            if (!itemDir.isDirectory || !isInsideStagingRoot(itemDir)) {
+                return@withContext false
+            }
+
+            destinationStagingFile.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs()) {
+                    return@withContext false
+                }
+            }
+
+            if (!consumeChunksInPlace) {
+                val wholeDigest = MessageDigest.getInstance("SHA-256")
+                var success = false
+                try {
+                    FileOutputStream(destinationStagingFile).use { out ->
+                        val buffer = ByteArray(COPY_BUFFER_BYTES)
+                        for (index in prefix.indices) {
+                            val chunk = chunkFile(itemDir, index.toLong())
+                            val expectedLen = expectedChunkLength(
+                                journal.totalBytes,
+                                journal.chunkSize,
+                                index.toLong()
+                            ).toLong()
+                            if (!chunk.isFile || chunk.length() != expectedLen) {
+                                return@withContext false
+                            }
+                            val chunkDigest = MessageDigest.getInstance("SHA-256")
+                            FileInputStream(chunk).use { input ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    if (read == 0) continue
+                                    chunkDigest.update(buffer, 0, read)
+                                    wholeDigest.update(buffer, 0, read)
+                                    out.write(buffer, 0, read)
+                                }
+                            }
+                            if (toHex(chunkDigest.digest()) != prefix[index]) {
+                                return@withContext false
+                            }
+                        }
+                        out.fd.sync()
+                    }
+                    success = destinationStagingFile.length() == journal.totalBytes &&
+                        toHex(wholeDigest.digest()) == expectedWholeFileSha256Hex
+                    success
+                } finally {
+                    if (!success && destinationStagingFile.exists()) {
+                        destinationStagingFile.delete()
+                    }
+                }
+            } else {
+                // Phase 1: Pure read-only verification before touching any chunk files.
+                val wholeDigest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                for (index in prefix.indices) {
+                    val chunk = chunkFile(itemDir, index.toLong())
+                    val expectedLen = expectedChunkLength(
+                        journal.totalBytes,
+                        journal.chunkSize,
+                        index.toLong()
+                    ).toLong()
+                    if (!chunk.isFile || chunk.length() != expectedLen) {
+                        return@withContext false
+                    }
+                    val chunkDigest = MessageDigest.getInstance("SHA-256")
+                    FileInputStream(chunk).use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            chunkDigest.update(buffer, 0, read)
+                            wholeDigest.update(buffer, 0, read)
+                        }
+                    }
+                    if (toHex(chunkDigest.digest()) != prefix[index]) {
+                        return@withContext false
+                    }
+                }
+                if (toHex(wholeDigest.digest()) != expectedWholeFileSha256Hex) {
+                    return@withContext false
+                }
+
+                // Phase 2: All chunks and whole-file SHA-256 are verified; consolidate chunks in place.
+                if (prefix.isEmpty()) {
+                    return@withContext destinationStagingFile.length() == 0L
+                }
+                val firstChunk = chunkFile(itemDir, 0L)
+                if (destinationStagingFile.exists()) {
+                    destinationStagingFile.delete()
+                }
+                if (!firstChunk.renameTo(destinationStagingFile)) {
+                    FileOutputStream(destinationStagingFile).use { out ->
+                        FileInputStream(firstChunk).use { input ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read > 0) out.write(buffer, 0, read)
+                            }
+                        }
+                        out.fd.sync()
+                    }
+                    firstChunk.delete()
+                }
+                if (prefix.size > 1) {
+                    FileOutputStream(destinationStagingFile, true).use { out ->
+                        for (index in 1 until prefix.size) {
+                            val chunk = chunkFile(itemDir, index.toLong())
+                            FileInputStream(chunk).use { input ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    if (read > 0) out.write(buffer, 0, read)
+                                }
+                            }
+                            out.flush()
+                            chunk.delete()
+                        }
+                        out.fd.sync()
+                    }
+                }
+                destinationStagingFile.length() == journal.totalBytes
+            }
+        }
+
     suspend fun purgeSession(
         originalSessionId: String,
         itemId: String

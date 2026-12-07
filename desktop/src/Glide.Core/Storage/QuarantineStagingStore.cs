@@ -376,7 +376,7 @@ public sealed class QuarantineStagingStore
         }
     }
 
-    internal static bool AreOnSameVolume(string pathA, string pathB)
+    public static bool AreOnSameVolume(string pathA, string pathB)
     {
         try
         {
@@ -462,9 +462,9 @@ public sealed class QuarantineStagingStore
         try
         {
             innerStream = _fileSystem != null
-                ? _fileSystem.OpenCreateNewWriteStream(path, 65_536)
+                ? _fileSystem.OpenCreateNewWriteStream(path, 1_048_576)
                 : new FileStream(path, FileMode.CreateNew, FileAccess.Write,
-                    FileShare.None, 65_536, useAsync: true);
+                    FileShare.None, 1_048_576, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (!OperatingSystem.IsWindows() && File.Exists(path))
             {
                 File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);

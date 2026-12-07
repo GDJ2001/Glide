@@ -34,16 +34,19 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
     private readonly DesktopTransferIoOptions _ioOptions;
     private readonly TransferBufferPool _bufferPool;
     private readonly DesktopTimeoutPolicy _timeoutPolicy;
+    private readonly DesktopResumeSnapshotCache _snapshotCache;
 
     public DesktopTransferEngine(
         IDesktopTransferDiagnostics? diagnostics = null,
         DesktopTransferIoOptions? ioOptions = null,
         TransferBufferPool? bufferPool = null,
-        DesktopTimeoutPolicy? timeoutPolicy = null)
+        DesktopTimeoutPolicy? timeoutPolicy = null,
+        DesktopResumeSnapshotCache? snapshotCache = null)
     {
         _diagnostics = diagnostics ?? BoundedTransferDiagnosticSink.CreateDefault();
         _ioOptions = ioOptions ?? DesktopTransferIoOptions.Default;
         _timeoutPolicy = timeoutPolicy ?? DesktopTimeoutPolicy.Default;
+        _snapshotCache = snapshotCache ?? DesktopResumeSnapshotCache.Shared;
         _bufferPool = bufferPool ?? (
             _ioOptions.MaxProcessTransferBufferBytes == TransferBufferPool.DefaultMaxProcessBytes &&
             _ioOptions.ChunkBufferBytes <= TransferBufferPool.DefaultBufferBytes
@@ -516,6 +519,24 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             }
         }
 
+        if (request.ResumeStore != null)
+        {
+            foreach (DesktopTransferFile file in request.Files)
+            {
+                if (file.SizeBytes > 0)
+                {
+                    Task<DesktopResumeSourceSnapshot> precomputeTask = _snapshotCache.GetOrComputeAsync(
+                        file.FilePath,
+                        cancellationToken: cancellationToken);
+                    _ = precomputeTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+            }
+        }
+
         IReadOnlyList<TrustedEndpointCandidate> candidates =
             TrustedEndpointResolver.BuildSendCandidates(request, enrolledPeer);
         if (candidates.Count == 0)
@@ -562,6 +583,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
             TlsSocketConnection? connectedSocket = null;
             long connectStart = Stopwatch.GetTimestamp();
+            TimeSpan connectTimeout = resolutionPass == 0 && candidates.Count > 1 &&
+                _timeoutPolicy.TcpConnectTimeout > TimeSpan.FromMilliseconds(1500)
+                    ? TimeSpan.FromMilliseconds(1500)
+                    : _timeoutPolicy.TcpConnectTimeout;
             try
             {
                 connectedSocket = await client.ConnectAsync(
@@ -569,7 +594,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     endpoint.Port,
                     expectedSpkiSha256: null,
                     resolutionBudgetCts.Token,
-                    tcpConnectTimeout: _timeoutPolicy.TcpConnectTimeout,
+                    tcpConnectTimeout: connectTimeout,
                     tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1422,10 +1447,25 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     info.LastWriteTimeUtc);
             if (resumeStore != null && prepared.DeclaredSize != 0)
             {
-                var snapshot = await new DesktopResumeSourceVerifier().SnapshotAsync(
-                    file.FilePath, cancellationToken: cancellationToken).ConfigureAwait(false);
+                Task<DesktopResumeSourceSnapshot> snapshotTask = _snapshotCache.GetOrComputeAsync(
+                    file.FilePath,
+                    cancellationToken: cancellationToken);
+                if (!snapshotTask.IsCompleted)
+                {
+                    interaction.OnStatus(
+                        DesktopTransferDirection.Send,
+                        "Preparing resumable file verification…");
+                }
+                DesktopResumeSourceSnapshot snapshot = await snapshotTask.ConfigureAwait(false);
                 if (snapshot.TotalBytes != prepared.DeclaredSize || snapshot.LastWriteTimeUtc != prepared.LastWriteTimeUtc)
-                    throw new IOException("Source changed while preparing a resumable transfer.");
+                {
+                    _snapshotCache.Invalidate(file.FilePath);
+                    snapshot = await _snapshotCache.GetOrComputeAsync(
+                        file.FilePath,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    if (snapshot.TotalBytes != prepared.DeclaredSize || snapshot.LastWriteTimeUtc != prepared.LastWriteTimeUtc)
+                        throw new IOException("Source changed while preparing a resumable transfer.");
+                }
                 prepared = prepared with { ResumeSnapshot = snapshot, ResumeDigest = snapshot.WholeFileSha256Hex };
             }
             else if (resumeStore != null)
@@ -1628,8 +1668,8 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     FileMode.Open,
                     FileAccess.Read,
                     FileShare.Read,
-                    StreamBufferBytes,
-                    useAsync: true);
+                    1_048_576,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
 
             if (_ioOptions.EnableBoundedPipeline)
             {
@@ -2648,13 +2688,21 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 byte[] hash;
                 long receivedBytes = 0;
                 var retained = resumeItemsById?.GetValueOrDefault(item.ItemId);
+                bool singleWriteResume = !discardStorage
+                    && retained is { SizeBytes: > 0 }
+                    && resumeStore != null
+                    && QuarantineStagingStore.AreOnSameVolume(resumeStore.Root, request.StagingStore.StagingRoot);
                 try
                 {
-                    await using Stream output = discardStorage
+                    await using Stream output = (discardStorage || singleWriteResume)
                         ? Stream.Null
                         : request.StagingStore.OpenQuarantineWrite(sessionId, itemId);
-                    using var recorder = retained is { SizeBytes: > 0 }
-                        ? new ResumeRecordingStream(output, resumeStore!, sessionId, retained, 0) : null;
+                    await using IDesktopReceiverResumeWriter? resumeWriter = (!discardStorage && retained is { SizeBytes: > 0 } && resumeStore != null)
+                        ? await resumeStore.OpenReceiverStreamWriterAsync(sessionId, itemId, 0, cancellationToken: cancellationToken).ConfigureAwait(false)
+                        : null;
+                    using var recorder = resumeWriter != null
+                        ? new ResumeRecordingStream(output, resumeWriter, retained!, 0)
+                        : null;
                     Stream fileStream = recorder ?? output;
                     using var sha256 =
                         IncrementalHash.CreateHash(
@@ -2680,7 +2728,9 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                             diag,
                             cancellationToken,
                             itemIndex,
-                            totalItemCount).ConfigureAwait(false);
+                            totalItemCount,
+                            recorder,
+                            retained?.ChunkSize ?? 0).ConfigureAwait(false);
                     }
                     else
                     {
@@ -2842,6 +2892,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         long flushStart = Stopwatch.GetTimestamp();
                         await fileStream.FlushAsync(
                             cancellationToken).ConfigureAwait(false);
+                        if (resumeWriter != null)
+                        {
+                            await resumeWriter.FlushAndCheckpointAsync(cancellationToken).ConfigureAwait(false);
+                        }
                         diag.AddStagingWrite(0, Stopwatch.GetTimestamp() - flushStart);
                     }
 
@@ -2937,6 +2991,27 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 }
                 else
                 {
+                    if (singleWriteResume)
+                    {
+                        string quarantinePath = request.StagingStore.PrepareResumeQuarantinePath(sessionId, itemId);
+                        if (!await resumeStore!.PromotePreVerifiedContiguousReceiverAsync(
+                                sessionId,
+                                itemId,
+                                new Sha256Digest(actualSha),
+                                quarantinePath,
+                                cancellationToken).ConfigureAwait(false))
+                        {
+                            throw new ProtocolViolationException(
+                                WireErrorCodes.IntegrityMismatch,
+                                "Staged resumable payload failed verification.");
+                        }
+                        request.StagingStore.RecordVerifiedQuarantineDigest(
+                            sessionId,
+                            itemId,
+                            new Sha256Digest(actualSha),
+                            receivedBytes);
+                    }
+
                     QuarantineCommitResult commitResult;
                     try
                     {
@@ -3140,6 +3215,16 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             if (!discardStorage)
             {
                 request.StagingStore.PurgeSession(sessionId);
+            }
+            if (resumeStore != null)
+            {
+                try
+                {
+                    await resumeStore.PurgeOriginalSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                }
             }
             return CompleteAttempt(
                 diag,
@@ -3448,10 +3533,19 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         int itemIndex = 1,
         int itemCount = 1)
     {
-        int queueCapacity = Math.Clamp(_ioOptions.QueueBufferCount, 1, 64);
+        int queueCapacity = Math.Clamp(_ioOptions.QueueBufferCount, 1, 256);
         int chunkBytes = Math.Clamp(_ioOptions.ChunkBufferBytes, 4096, Math.Min(StreamBufferBytes, _bufferPool.BufferBytes));
 
-        var boundedQueue = Channel.CreateBounded<OwnedTransferBuffer>(
+        var readToHashQueue = Channel.CreateBounded<OwnedTransferBuffer>(
+            new BoundedChannelOptions(queueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleWriter = true,
+                SingleReader = true,
+                AllowSynchronousContinuations = false
+            });
+
+        var hashToWriteQueue = Channel.CreateBounded<OwnedTransferBuffer>(
             new BoundedChannelOptions(queueCapacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
@@ -3461,14 +3555,16 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             });
 
         using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using CancellationTokenRegistration abortRegistration =
+            pipelineCts.Token.Register(channel.CancelAndAbortTransport);
         long actualBytes = 0;
         long cumulative = cumulativeTransferred;
         int currentDepth = 0;
         int maxDepth = 0;
 
-        Task producerTask = Task.Run(async () =>
+        Task readerTask = Task.Run(async () =>
         {
-            Exception? producerError = null;
+            Exception? readerError = null;
             try
             {
                 while (true)
@@ -3498,15 +3594,11 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
                         leased.Length = read;
 
-                        long hashStart = Stopwatch.GetTimestamp();
-                        hash.AppendData(leased.Span);
-                        diag.AddHashCompute(Stopwatch.GetTimestamp() - hashStart);
-
                         int depth = Interlocked.Increment(ref currentDepth);
                         UpdateMax(ref maxDepth, depth);
                         diag.UpdateQueueOccupancy(depth, Volatile.Read(ref maxDepth), 0, 0, _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
 
-                        await boundedQueue.Writer.WriteAsync(leased, pipelineCts.Token).ConfigureAwait(false);
+                        await readToHashQueue.Writer.WriteAsync(leased, pipelineCts.Token).ConfigureAwait(false);
                         handedOff = true;
                     }
                     finally
@@ -3520,18 +3612,58 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             }
             catch (Exception ex)
             {
-                producerError = ex;
+                readerError = ex;
+                pipelineCts.Cancel();
                 throw;
             }
             finally
             {
-                boundedQueue.Writer.TryComplete(producerError);
+                readToHashQueue.Writer.TryComplete(readerError);
+            }
+        }, CancellationToken.None);
+
+        Task hasherTask = Task.Run(async () =>
+        {
+            Exception? hasherError = null;
+            try
+            {
+                await foreach (OwnedTransferBuffer leased in readToHashQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
+                {
+                    bool handedOff = false;
+                    try
+                    {
+                        long hashStart = Stopwatch.GetTimestamp();
+                        hash.AppendData(leased.Span);
+                        diag.AddHashCompute(Stopwatch.GetTimestamp() - hashStart);
+
+                        await hashToWriteQueue.Writer.WriteAsync(leased, pipelineCts.Token).ConfigureAwait(false);
+                        handedOff = true;
+                    }
+                    finally
+                    {
+                        if (!handedOff)
+                        {
+                            Interlocked.Decrement(ref currentDepth);
+                            leased.Dispose();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                hasherError = ex;
+                pipelineCts.Cancel();
+                throw;
+            }
+            finally
+            {
+                hashToWriteQueue.Writer.TryComplete(hasherError);
             }
         }, CancellationToken.None);
 
         try
         {
-            await foreach (OwnedTransferBuffer ownedChunk in boundedQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
+            await foreach (OwnedTransferBuffer ownedChunk in hashToWriteQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
             {
                 using (ownedChunk)
                 {
@@ -3559,21 +3691,16 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 }
             }
 
-            await producerTask.ConfigureAwait(false);
+            await Task.WhenAll(readerTask, hasherTask).ConfigureAwait(false);
             return (actualBytes, cumulative);
         }
         catch
         {
             pipelineCts.Cancel();
-            DrainAndDisposeChannel(boundedQueue.Reader, ref currentDepth);
-            try
-            {
-                await producerTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Primary exception or producer exception handled by caller
-            }
+            DrainAndDisposeChannel(readToHashQueue.Reader, ref currentDepth);
+            DrainAndDisposeChannel(hashToWriteQueue.Reader, ref currentDepth);
+            try { await readerTask.ConfigureAwait(false); } catch { }
+            try { await hasherTask.ConfigureAwait(false); } catch { }
 
             if (cancellationToken.IsCancellationRequested)
             {
@@ -3584,7 +3711,8 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         }
         finally
         {
-            DrainAndDisposeChannel(boundedQueue.Reader, ref currentDepth);
+            DrainAndDisposeChannel(readToHashQueue.Reader, ref currentDepth);
+            DrainAndDisposeChannel(hashToWriteQueue.Reader, ref currentDepth);
             diag.UpdateQueueOccupancy(0, Volatile.Read(ref maxDepth), 0, 0, _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
         }
     }
@@ -3604,11 +3732,22 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         IDesktopTransferAttemptDiagnostics diag,
         CancellationToken cancellationToken,
         int itemIndex = 1,
-        int itemCount = 1)
+        int itemCount = 1,
+        ResumeRecordingStream? recorder = null,
+        int resumeChunkSize = 0)
     {
-        int queueCapacity = Math.Clamp(_ioOptions.QueueBufferCount, 1, 64);
+        int queueCapacity = Math.Clamp(_ioOptions.QueueBufferCount, 1, 256);
 
-        var boundedQueue = Channel.CreateBounded<OwnedTransferBuffer>(
+        var readToHashQueue = Channel.CreateBounded<OwnedTransferBuffer>(
+            new BoundedChannelOptions(queueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleWriter = true,
+                SingleReader = true,
+                AllowSynchronousContinuations = false
+            });
+
+        var hashToWriteQueue = Channel.CreateBounded<(OwnedTransferBuffer Buffer, string? CompletedChunkDigest)>(
             new BoundedChannelOptions(queueCapacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
@@ -3625,11 +3764,86 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         int currentDepth = 0;
         int maxDepth = 0;
 
-        Task consumerTask = Task.Run(async () =>
+        bool precomputeResumeChunks = recorder != null && resumeChunkSize >= LanRecordCodec.MaxDataChunkSize;
+        Task hasherTask = Task.Run(async () =>
+        {
+            Exception? hasherError = null;
+            using IncrementalHash? chunkSha256 = precomputeResumeChunks
+                ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+                : null;
+            long hashedOffset = 0;
+            int chunkFilled = 0;
+
+            try
+            {
+                await foreach (OwnedTransferBuffer ownedChunk in readToHashQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
+                {
+                    bool handedOff = false;
+                    try
+                    {
+                        int chunkLength = ownedChunk.Length;
+                        long hashStart = Stopwatch.GetTimestamp();
+                        ReadOnlySpan<byte> span = ownedChunk.Span;
+                        sha256.AppendData(span);
+
+                        string? completedChunkDigest = null;
+                        if (chunkSha256 != null)
+                        {
+                            int remainingInChunk = resumeChunkSize - chunkFilled;
+                            bool finishesItem = hashedOffset + chunkLength >= item.SizeBytes;
+                            if (chunkLength < remainingInChunk && !finishesItem)
+                            {
+                                chunkSha256.AppendData(span);
+                                chunkFilled += chunkLength;
+                            }
+                            else
+                            {
+                                int finishLen = Math.Min(chunkLength, remainingInChunk);
+                                chunkSha256.AppendData(span[..finishLen]);
+                                completedChunkDigest = Convert.ToHexStringLower(chunkSha256.GetHashAndReset());
+                                int tailLen = chunkLength - finishLen;
+                                chunkFilled = tailLen;
+                                if (tailLen > 0)
+                                {
+                                    chunkSha256.AppendData(span[finishLen..]);
+                                }
+                            }
+                            hashedOffset += chunkLength;
+                        }
+                        diag.AddHashCompute(Stopwatch.GetTimestamp() - hashStart);
+
+                        await hashToWriteQueue.Writer.WriteAsync((ownedChunk, completedChunkDigest), pipelineCts.Token).ConfigureAwait(false);
+                        handedOff = true;
+                    }
+                    finally
+                    {
+                        if (!handedOff)
+                        {
+                            Interlocked.Decrement(ref currentDepth);
+                            ownedChunk.Dispose();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                hasherError = ex;
+                pipelineCts.Cancel();
+                channel.CancelAndAbortTransport();
+                throw;
+            }
+            finally
+            {
+                hashToWriteQueue.Writer.TryComplete(hasherError);
+            }
+        }, CancellationToken.None);
+
+        Task writerTask = Task.Run(async () =>
         {
             try
             {
-                await foreach (OwnedTransferBuffer ownedChunk in boundedQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
+                await foreach ((OwnedTransferBuffer ownedChunk, string? completedChunkDigest) in
+                               hashToWriteQueue.Reader.ReadAllAsync(pipelineCts.Token).ConfigureAwait(false))
                 {
                     using (ownedChunk)
                     {
@@ -3637,17 +3851,22 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         diag.UpdateQueueOccupancy(0, 0, Math.Max(0, depth), Volatile.Read(ref maxDepth), _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
 
                         int chunkLength = ownedChunk.Length;
-
-                        long hashStart = Stopwatch.GetTimestamp();
-                        sha256.AppendData(ownedChunk.Span);
-                        diag.AddHashCompute(Stopwatch.GetTimestamp() - hashStart);
-
                         if (!discardStorage)
                         {
                             long writeStart = Stopwatch.GetTimestamp();
-                            await fileStream.WriteAsync(
-                                ownedChunk.ReadOnlyMemory,
-                                pipelineCts.Token).ConfigureAwait(false);
+                            if (recorder != null)
+                            {
+                                await recorder.WriteAsync(
+                                    ownedChunk.ReadOnlyMemory,
+                                    completedChunkDigest,
+                                    pipelineCts.Token).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await fileStream.WriteAsync(
+                                    ownedChunk.ReadOnlyMemory,
+                                    pipelineCts.Token).ConfigureAwait(false);
+                            }
                             diag.AddStagingWrite(chunkLength, Stopwatch.GetTimestamp() - writeStart);
                         }
 
@@ -3675,16 +3894,16 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         Exception? producerError = null;
         try
         {
+            using var watchdog = new DesktopControlSequence.SlidingReadWatchdog(
+                channel,
+                itemTimeoutCts,
+                pipelineCts.Token,
+                _timeoutPolicy.NoPayloadProgressTimeout);
+
             while (true)
             {
                 long readStart = Stopwatch.GetTimestamp();
-                LanRecord? record = await DesktopControlSequence
-                    .ReadOwnedRecordWithDeadlineAsync(
-                        channel,
-                        bulkRef,
-                        itemTimeoutCts,
-                        pipelineCts.Token,
-                        timeout: _timeoutPolicy.NoPayloadProgressTimeout).ConfigureAwait(false);
+                LanRecord? record = await watchdog.ReadOwnedRecordAsync(bulkRef).ConfigureAwait(false);
                 long readTicks = Stopwatch.GetTimestamp() - readStart;
 
                 if (record == null)
@@ -3723,7 +3942,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         UpdateMax(ref maxDepth, depth);
                         diag.UpdateQueueOccupancy(0, 0, depth, Volatile.Read(ref maxDepth), _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
 
-                        await boundedQueue.Writer.WriteAsync(ownedData.Buffer, pipelineCts.Token).ConfigureAwait(false);
+                        await readToHashQueue.Writer.WriteAsync(ownedData.Buffer, pipelineCts.Token).ConfigureAwait(false);
                         handedOff = true;
                     }
                     finally
@@ -3765,7 +3984,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         int depth = Interlocked.Increment(ref currentDepth);
                         UpdateMax(ref maxDepth, depth);
                         diag.UpdateQueueOccupancy(0, 0, depth, Volatile.Read(ref maxDepth), _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
-                        await boundedQueue.Writer.WriteAsync(copyBuffer, pipelineCts.Token).ConfigureAwait(false);
+                        await readToHashQueue.Writer.WriteAsync(copyBuffer, pipelineCts.Token).ConfigureAwait(false);
                         handedOff = true;
                     }
                     finally
@@ -3806,22 +4025,24 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 }
             }
 
-            boundedQueue.Writer.TryComplete();
-            await consumerTask.ConfigureAwait(false);
+            readToHashQueue.Writer.TryComplete();
+            await Task.WhenAll(hasherTask, writerTask).ConfigureAwait(false);
             return (receivedBytes, cumulative);
         }
         catch (Exception ex)
         {
             producerError = ex;
-            boundedQueue.Writer.TryComplete(ex);
+            readToHashQueue.Writer.TryComplete(ex);
             pipelineCts.Cancel();
-            DrainAndDisposeChannel(boundedQueue.Reader, ref currentDepth);
+            DrainAndDisposeChannel(readToHashQueue.Reader, ref currentDepth);
+            DrainAndDisposePairChannel(hashToWriteQueue.Reader, ref currentDepth);
 
+            try { await hasherTask.ConfigureAwait(false); } catch { }
             try
             {
-                await consumerTask.ConfigureAwait(false);
+                await writerTask.ConfigureAwait(false);
             }
-            catch (Exception consumerEx) when (producerError is OperationCanceledException && consumerEx is not OperationCanceledException)
+            catch (Exception writerEx) when (producerError is OperationCanceledException && writerEx is not OperationCanceledException)
             {
                 throw;
             }
@@ -3839,9 +4060,21 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         }
         finally
         {
-            boundedQueue.Writer.TryComplete(producerError);
-            DrainAndDisposeChannel(boundedQueue.Reader, ref currentDepth);
+            readToHashQueue.Writer.TryComplete(producerError);
+            DrainAndDisposeChannel(readToHashQueue.Reader, ref currentDepth);
+            DrainAndDisposePairChannel(hashToWriteQueue.Reader, ref currentDepth);
             diag.UpdateQueueOccupancy(0, 0, 0, Volatile.Read(ref maxDepth), _bufferPool.RentedBufferCount, _bufferPool.RentedBytes);
+        }
+    }
+
+    private static void DrainAndDisposePairChannel(
+        ChannelReader<(OwnedTransferBuffer Buffer, string? CompletedChunkDigest)> reader,
+        ref int currentDepth)
+    {
+        while (reader.TryRead(out var leftover))
+        {
+            Interlocked.Decrement(ref currentDepth);
+            leftover.Buffer.Dispose();
         }
     }
 

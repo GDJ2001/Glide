@@ -229,6 +229,102 @@ class Hard019PersistentTrustRuntimeTest {
             runtime.detachServiceScope()
         }
 
+    @Test
+    fun listRetainedTransfers_excludesCurrentlyPausedSession() =
+        runTest {
+            val identity = JvmDeviceIdentityKeyStore()
+            val localFp = identity.getFingerprint()
+            val peer = samplePeer()
+            val peers = RuntimeTrustedPeerStore(listOf(peer))
+            val trustManager = PersistentTrustManager(identity, peers)
+            val rows = mutableMapOf<String, dev.glide.data.db.ResumableBatchEntity>()
+            val batchDao = object : dev.glide.data.db.ResumableBatchDao {
+                override suspend fun insert(batch: dev.glide.data.db.ResumableBatchEntity): Long =
+                    if (rows.putIfAbsent(batch.originalSessionId, batch) == null) 1 else -1
+                override suspend fun findActive(sessionId: String, nowMs: Long) =
+                    rows[sessionId]?.takeIf { it.expiresAtMs > nowMs }
+                override suspend fun listActive(nowMs: Long) =
+                    rows.values.filter { it.expiresAtMs > nowMs }
+                override suspend fun updateProgress(sessionId: String, revision: Long, nowMs: Long, progressJson: String): Int = 0
+                override suspend fun purgeSession(sessionId: String): Int =
+                    if (rows.remove(sessionId) == null) 0 else 1
+                override suspend fun purgePeer(peerFingerprint: String): Int = 0
+                override suspend fun purgeExpired(nowMs: Long): Int = 0
+                override suspend fun purgeAll(): Int = 0
+            }
+            val batchStore = dev.glide.data.store.ResumableBatchStore(batchDao) { 1_000L }
+            val sessionA = dev.glide.core.domain.SessionId("11111111-1111-4111-8111-111111111111")
+            val sessionB = dev.glide.core.domain.SessionId("22222222-2222-4222-8222-222222222222")
+            val digest = dev.glide.core.domain.Sha256Digest("c".repeat(64))
+            val manifestA = dev.glide.core.resume.ResumeBatchManifest(
+                sessionA,
+                dev.glide.core.domain.BatchId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+                dev.glide.core.domain.Sha256Digest(localFp),
+                dev.glide.core.domain.Sha256Digest(peer.peerFingerprintHex),
+                listOf(dev.glide.core.resume.ResumeBatchManifest.Item(
+                    dev.glide.core.domain.ItemId("33333333-3333-4333-8333-333333333333"),
+                    "a.bin", null, 1024L, 512, digest, digest
+                ))
+            )
+            val manifestB = manifestA.copy(sessionId = sessionB)
+            batchStore.saveAccepted(manifestA, dev.glide.core.domain.DeviceRole.Sender)
+            batchStore.saveAccepted(manifestB, dev.glide.core.domain.DeviceRole.Sender)
+
+            val factory = TransferSessionFactory(
+                sourceAccess = object : dev.glide.core.ports.SourceAccess {
+                    override suspend fun validateSource(handle: dev.glide.core.domain.SourceHandle) =
+                        dev.glide.core.ports.SourceMetadata("a.bin", "application/octet-stream", 1024L)
+                    override suspend fun openSource(handle: dev.glide.core.domain.SourceHandle) =
+                        java.io.ByteArrayInputStream(ByteArray(0))
+                },
+                receiveStore = object : dev.glide.core.ports.ReceiveStore {
+                    override suspend fun hasAvailableSpace(requiredBytes: Long) = true
+                    override suspend fun prepareStaging(
+                        sessionId: dev.glide.core.domain.SessionId,
+                        itemId: dev.glide.core.domain.ItemId,
+                        expectedBytes: Long,
+                        displayName: String,
+                        mimeType: String,
+                        relativePath: String?
+                    ) = dev.glide.core.domain.StagingHandle("s")
+                    override suspend fun openStagingOutput(handle: dev.glide.core.domain.StagingHandle) =
+                        java.io.ByteArrayOutputStream()
+                    override suspend fun commitVerified(
+                        handle: dev.glide.core.domain.StagingHandle,
+                        digest: dev.glide.core.domain.Sha256Digest
+                    ) = dev.glide.core.domain.CommittedFileHandle("c")
+                    override suspend fun discardStaging(handle: dev.glide.core.domain.StagingHandle) {}
+                },
+                historyStore = object : dev.glide.core.ports.HistoryStore {
+                    override suspend fun recordSession(record: dev.glide.core.ports.SessionRecord) {}
+                    override suspend fun recordItem(record: dev.glide.core.ports.ItemRecord) {}
+                    override suspend fun updateSessionOutcome(sessionId: dev.glide.core.domain.SessionId, outcome: String, endedAtMs: Long) {}
+                    override suspend fun getSession(sessionId: dev.glide.core.domain.SessionId): dev.glide.core.ports.SessionRecord? = null
+                },
+                resumableBatchStore = batchStore
+            )
+            val runtime = TransferRuntime.forTesting(
+                sessionFactory = factory,
+                persistentTrustManager = trustManager
+            )
+            assertEquals(2, runtime.listRetainedTransfers().size)
+
+            runtime.setTransferStateForTesting(
+                dev.glide.app.ui.transfer.TransferUiState.Paused(
+                    sessionId = "active-wrapper",
+                    role = dev.glide.core.domain.DeviceRole.Sender,
+                    peerName = peer.displayName,
+                    itemName = "a.bin",
+                    transferredBytes = 512L,
+                    totalBytes = 1024L,
+                    progressFraction = 0.5f,
+                    resumableSessionId = sessionA.value
+                )
+            )
+            val remaining = runtime.listRetainedTransfers()
+            assertEquals(listOf(sessionB.value), remaining.map { it.sessionId })
+        }
+
     private fun createVerifiedPeer(
         verifierFingerprint: String
     ): VerifiedPeerIdentity {

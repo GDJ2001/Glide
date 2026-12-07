@@ -47,6 +47,25 @@ public sealed class TlsSocketConnection : IAsyncDisposable
         try { SslStream.Close(); } catch { }
     }
 
+    internal static void ConfigureTcpBuffers(TcpClient tcpClient, int bufferBytes = 2 * 1024 * 1024)
+    {
+        try
+        {
+            if (tcpClient.SendBufferSize < bufferBytes)
+            {
+                tcpClient.SendBufferSize = bufferBytes;
+            }
+            if (tcpClient.ReceiveBufferSize < bufferBytes)
+            {
+                tcpClient.ReceiveBufferSize = bufferBytes;
+            }
+        }
+        catch (SocketException)
+        {
+            // Keep OS-negotiated socket buffer limits when capped by platform policy.
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         try { await SslStream.DisposeAsync(); } catch { }
@@ -88,6 +107,7 @@ public sealed class TlsSocketListener : IDisposable
     {
         ArgumentNullException.ThrowIfNull(tcpClient);
         tcpClient.NoDelay = true;
+        TlsSocketConnection.ConfigureTcpBuffers(tcpClient);
 
         byte[]? remotePublicKey = null;
         string? remoteSpkiSha256 = null;

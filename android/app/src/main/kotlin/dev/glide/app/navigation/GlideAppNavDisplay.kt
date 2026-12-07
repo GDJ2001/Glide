@@ -220,11 +220,16 @@ fun GlideAppNavDisplay(
                 if (transferRuntime != null) {
                     val homeTrust by transferRuntime.trustState.collectAsStateWithLifecycle()
                     val retainedVersion by transferRuntime.retainedTransfersVersion.collectAsStateWithLifecycle()
-                    androidx.compose.runtime.LaunchedEffect(isSessionActive, homeTrust.trustedPeers, retainedVersion) {
-                        if (!isSessionActive) {
-                            retainedEntries = transferRuntime.listRetainedTransfers().map {
-                                dev.glide.app.ui.history.RetainedResumeEntryUi(it.sessionId, it.label)
-                            }
+                    val currentTransferState by transferRuntime.transferState.collectAsStateWithLifecycle()
+                    val pausedSessionId =
+                        (currentTransferState as? dev.glide.app.ui.transfer.TransferUiState.Paused)?.resumableSessionId
+                    androidx.compose.runtime.LaunchedEffect(isSessionActive, homeTrust.trustedPeers, retainedVersion, pausedSessionId) {
+                        retainedEntries = if (isSessionActive) {
+                            emptyList()
+                        } else {
+                            transferRuntime.listRetainedTransfers()
+                                .filter { pausedSessionId == null || it.sessionId != pausedSessionId }
+                                .map { dev.glide.app.ui.history.RetainedResumeEntryUi(it.sessionId, it.label) }
                         }
                     }
                 }

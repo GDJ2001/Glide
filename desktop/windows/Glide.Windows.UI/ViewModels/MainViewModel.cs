@@ -108,6 +108,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     private bool _isSavedDeviceConnectVisible;
     private string _pairingStatusText = "Paste a current invitation, or choose a nearby device below.";
     private readonly LanInvitationAuthority _invitationAuthority = new();
+    private CancellationTokenSource? _prewarmCts;
     private ImageSource? _pairingQrImage;
     private bool _isQrZoomModalVisible;
 
@@ -195,9 +196,14 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             {
                 bool trustedSend = _pendingTrustedSend && snapshot.Direction == DesktopTransferDirection.Send;
                 if (Transfer.ApplySnapshot(snapshot, navigateOnPreparation: trustedSend)) CurrentTab = "Activity";
+                RemoveResumeEntryImmediate(Transfer.ActiveOrPausedSessionId);
                 OnPropertyChanged(nameof(IsTransferBannerVisible));
+                if (snapshot.Phase == DesktopTransferPhase.Paused) EnsureTrustedResumeListener();
             });
-            if (snapshot.Phase is DesktopTransferPhase.Paused or DesktopTransferPhase.Completed or DesktopTransferPhase.Cancelled or DesktopTransferPhase.Failed)
+            if (snapshot.ResumableSessionId != null ||
+                snapshot.Phase is DesktopTransferPhase.Preparing or DesktopTransferPhase.Transferring
+                    or DesktopTransferPhase.Paused or DesktopTransferPhase.Completed
+                    or DesktopTransferPhase.Cancelled or DesktopTransferPhase.Failed)
             {
                 _ = RefreshResumeEntriesAsync();
             }
@@ -594,6 +600,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
         {
             OnPropertyChanged(nameof(SelectedFilesSummary));
             NotifySendState();
+            ScheduleSelectionSnapshotPrewarm();
         };
         DiscoveredPeers.CollectionChanged += (_, _) =>
             OnPropertyChanged(nameof(HasDiscoveredPeers));
@@ -630,6 +637,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
 
         RefreshNetworkInfo();
         _ = ToggleListenerAsync();
+        _ = RefreshResumeEntriesAsync();
     }
 
     private long _appliedDiscoveryRevision = -1;
@@ -1277,14 +1285,23 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             _invitationRotationCts?.Cancel();
             _invitationRotationCts?.Dispose();
             _invitationRotationCts = null;
-            if (!_pairing.IsReadyWindowActive) _mdnsService.StopAdvertising();
+            if (!_pairing.IsReadyWindowActive && !HasRetainedResumeWork) _mdnsService.StopAdvertising();
             _invitationAuthority.RevokeActive();
             ActiveInvitationUri = "";
             _activeInvitation = null;
-            if (!_pairing.IsReadyWindowActive)
+            if (!_pairing.IsReadyWindowActive && !HasRetainedResumeWork)
             {
                 _listener?.Dispose();
                 _listener = null;
+            }
+            else if (HasRetainedResumeWork && ListeningPort > 0)
+            {
+                _mdnsService.StartAdvertising(
+                    deviceName: Environment.MachineName,
+                    port: ListeningPort,
+                    presenceId: _pairing.ActiveWindowPresenceId ?? _backgroundResumePresenceId,
+                    pairReady: _pairing.IsReadyWindowActive,
+                    trustedReconnectSupported: true);
             }
             IsListening = false;
             StatusMessage = "Receiving is off. Turn it on in Receive when you are ready.";
@@ -1414,6 +1431,16 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
         if (IsListening)
         {
             RunOnUi(RefreshReceiverInvitation);
+            return;
+        }
+        if (HasRetainedResumeWork && ListeningPort > 0)
+        {
+            _mdnsService.StartAdvertising(
+                deviceName: Environment.MachineName,
+                port: ListeningPort,
+                presenceId: _backgroundResumePresenceId,
+                pairReady: false,
+                trustedReconnectSupported: true);
             return;
         }
         _mdnsService.StopAdvertising();
@@ -1629,11 +1656,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
                     Platform: peer.Platform,
                     LastKnownHost: peer.LastKnownHost,
                     LastKnownPort: peer.LastKnownPort);
-            _mdnsService.QueryPeers();
-            await Task.Delay(450, _activeTransferCts.Token);
-            var candidates = TrustedEndpointResolver.ResolveCandidates(
-                trustedPeerModel,
-                _mdnsService.Snapshot.Peers);
+            IReadOnlyList<TrustedEndpointCandidate> candidates =
+                await TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                    _mdnsService,
+                    trustedPeerModel,
+                    maxWaitMs: 350,
+                    cancellationToken: _activeTransferCts.Token);
             var files = SelectedFiles
                 .Select(item => new DesktopTransferFile(item.FilePath, item.Name))
                 .ToList();
@@ -1645,13 +1673,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
                 TrustManager: _trustManager,
                 ExpectedPeerFingerprintHex: peer.FingerprintHex,
                 CandidateDetails: candidates.Count > 0 ? candidates : null,
-                RefreshCandidatesAsync: async ct =>
-                {
-                    _mdnsService.QueryPeers();
-                    await Task.Delay(450, ct);
-                    return TrustedEndpointResolver.ResolveCandidates(
-                        trustedPeerModel, _mdnsService.Snapshot.Peers);
-                }, ResumeStore: _resumeStore);
+                RefreshCandidatesAsync: ct =>
+                    TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                        _mdnsService,
+                        trustedPeerModel,
+                        maxWaitMs: 450,
+                        cancellationToken: ct),
+                ResumeStore: _resumeStore);
             _pendingTrustedSend = true;
             DesktopTransferResult result = await _transferRuntime.SendTrustedAsync(
                 request, this, _activeTransferCts.Token);
@@ -2403,6 +2431,27 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
                 _pairing.ActiveWindowPresenceId ?? canonicalInvitation.Presence,
             pairReady: _pairing.IsReadyWindowActive,
             trustedReconnectSupported: true);
+    }
+
+    private void ScheduleSelectionSnapshotPrewarm()
+    {
+        _prewarmCts?.Cancel();
+        _prewarmCts?.Dispose();
+        _prewarmCts = null;
+
+        if (SelectedFiles.Count == 0 || _trustManager == null || TrustedDeviceCount <= 0)
+        {
+            return;
+        }
+
+        string[] paths = SelectedFiles
+            .Select(static item => item.FilePath)
+            .ToArray();
+        var cts = new CancellationTokenSource();
+        _prewarmCts = cts;
+        _ = Task.Run(
+            () => DesktopResumeSnapshotCache.Shared.PrewarmAsync(paths, cancellationToken: cts.Token),
+            CancellationToken.None);
     }
 
     private void ExecuteOpenDownloads()

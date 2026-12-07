@@ -44,37 +44,47 @@ public sealed partial class DesktopTransferEngine
     private sealed class ResumeRecordingStream : Stream
     {
         private readonly Stream _destination;
-        private readonly DesktopResumeStore _store;
-        private readonly SessionId _session;
-        private readonly ItemId _item;
+        private readonly IDesktopReceiverResumeWriter _writer;
         private readonly int _chunkSize;
         private readonly long _total;
         private byte[]? _chunk;
         private long _position;
+        private long _nextChunkIndex;
         private int _buffered;
 
-        public ResumeRecordingStream(Stream destination, DesktopResumeStore store, SessionId session,
+        public ResumeRecordingStream(Stream destination, IDesktopReceiverResumeWriter writer,
             ResumeBatchManifest.Item item, long offset)
         {
             if (item.ChunkSize <= 0 || offset < 0 || offset > item.SizeBytes || offset % item.ChunkSize != 0)
                 throw new ArgumentException("Invalid resume chunk boundary.");
             _destination = destination;
-            _store = store;
-            _session = session;
-            _item = new ItemId(item.Id);
+            _writer = writer ?? throw new ArgumentNullException(nameof(writer));
             _chunkSize = item.ChunkSize;
             _total = item.SizeBytes;
             _position = offset;
+            _nextChunkIndex = offset / _chunkSize;
             _chunk = ArrayPool<byte>.Shared.Rent(_chunkSize);
         }
 
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken = default)
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, string? completedChunkSha256Hex,
+            CancellationToken cancellationToken = default) =>
+            WriteCoreAsync(buffer, completedChunkSha256Hex, cancellationToken);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default) =>
+            WriteCoreAsync(buffer, completedChunkSha256Hex: null, cancellationToken);
+
+        private async ValueTask WriteCoreAsync(ReadOnlyMemory<byte> buffer, string? completedChunkSha256Hex,
+            CancellationToken cancellationToken)
         {
             byte[] chunk = _chunk ?? throw new ObjectDisposedException(nameof(ResumeRecordingStream));
             if (buffer.Length > _total - _position)
                 throw new InvalidDataException("Resume data exceeds the approved length.");
-            await _destination.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (!ReferenceEquals(_destination, Stream.Null))
+            {
+                await _destination.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            string? pendingDigest = completedChunkSha256Hex;
             while (!buffer.IsEmpty)
             {
                 int length = Math.Min(buffer.Length, _chunkSize - _buffered);
@@ -84,10 +94,13 @@ public sealed partial class DesktopTransferEngine
                 _buffered += length;
                 if (_buffered == _chunkSize || _position == _total)
                 {
-                    long index = (_position - _buffered) / _chunkSize;
-                    if (!await _store.RecordReceiverChunkAsync(_session, _item, index,
-                            chunk.AsMemory(0, _buffered), cancellationToken).ConfigureAwait(false))
-                        throw new IOException("Could not retain the received chunk.");
+                    await _writer.WriteChunkAsync(
+                        _nextChunkIndex,
+                        chunk.AsMemory(0, _buffered),
+                        pendingDigest,
+                        cancellationToken).ConfigureAwait(false);
+                    pendingDigest = null;
+                    _nextChunkIndex++;
                     _buffered = 0;
                 }
             }

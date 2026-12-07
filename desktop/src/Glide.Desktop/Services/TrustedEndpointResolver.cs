@@ -115,6 +115,62 @@ public static class TrustedEndpointResolver
     }
 
     /// <summary>
+    /// Queries mDNS and returns immediately (0 ms wait) when a live discovery candidate is already cached,
+    /// or waits event-driven up to <paramref name="maxWaitMs"/> for a discovery snapshot update.
+    /// </summary>
+    public static async Task<IReadOnlyList<TrustedEndpointCandidate>> ResolveCandidatesFastAsync(
+        MdnsDiscoveryService mdnsService,
+        DesktopTrustedPeer peer,
+        int maxWaitMs = 350,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mdnsService);
+        ArgumentNullException.ThrowIfNull(peer);
+
+        IReadOnlyList<TrustedEndpointCandidate> immediate =
+            ResolveCandidates(peer, mdnsService.Snapshot.Peers);
+        mdnsService.QueryPeers();
+        if (immediate.Any(static c => !c.IsSavedEndpoint))
+        {
+            return immediate;
+        }
+
+        var discoverySignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnSnapshotChanged(DiscoverySnapshot snapshot)
+        {
+            if (ResolveCandidates(peer, snapshot.Peers).Any(static c => !c.IsSavedEndpoint))
+            {
+                discoverySignal.TrySetResult();
+            }
+        }
+
+        mdnsService.SnapshotChanged += OnSnapshotChanged;
+        try
+        {
+            IReadOnlyList<TrustedEndpointCandidate> recheck =
+                ResolveCandidates(peer, mdnsService.Snapshot.Peers);
+            if (recheck.Any(static c => !c.IsSavedEndpoint))
+            {
+                return recheck;
+            }
+
+            if (maxWaitMs > 0)
+            {
+                await Task.WhenAny(
+                    discoverySignal.Task,
+                    Task.Delay(maxWaitMs, cancellationToken)).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        finally
+        {
+            mdnsService.SnapshotChanged -= OnSnapshotChanged;
+        }
+
+        return ResolveCandidates(peer, mdnsService.Snapshot.Peers);
+    }
+
+    /// <summary>
     /// Resolves candidate <see cref="LanEndpoint"/> instances for <see cref="DesktopSendRequest"/>.
     /// </summary>
     public static IReadOnlyList<LanEndpoint> ResolveEndpoints(

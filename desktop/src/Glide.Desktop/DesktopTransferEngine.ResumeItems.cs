@@ -15,7 +15,7 @@ public sealed partial class DesktopTransferEngine
     private async Task SendResumedItemAsync(LanRecordChannel channel, DesktopControlSequence sequence,
         SessionId session, SessionId original, ResumeBatchManifest.Item item, DesktopResumeStore store,
         DesktopPersistentTrustManager trust, DesktopTrustedPeer peer, string binding, HashSet<string> caps,
-        Action<long> progress, CancellationToken token)
+        IDesktopTransferInteraction interaction, Action<long> progress, CancellationToken token)
     {
         var request = await sequence.ReadExpectedAsync(channel, MessageTypes.ResumeRequest, session, token,
             timeout: _timeoutPolicy.CalculateFinalizationDeadline(item.SizeBytes)).ConfigureAwait(false);
@@ -58,11 +58,14 @@ public sealed partial class DesktopTransferEngine
                 if (journal?.SourcePath == null || journal.JournalRole != DesktopResumeJournalRoles.Sender
                     || journal.PeerFingerprintHex != peer.FingerprintHex || journal.WholeFileSha256Hex != item.Digest)
                     throw new InvalidDataException("Missing approved source.");
-                snapshot = await new DesktopResumeSourceVerifier().SnapshotAsync(journal.SourcePath, chunkSize, token)
+                snapshot = await _snapshotCache.GetOrComputeAsync(journal.SourcePath, chunkSize, token)
                     .ConfigureAwait(false);
                 if (snapshot.SourceIdentity != journal.SourceIdentity || snapshot.TotalBytes != item.SizeBytes ||
                     snapshot.WholeFileSha256Hex != item.Digest || snapshot.ChunkRootHashHex != root)
+                {
+                    _snapshotCache.Invalidate(journal.SourcePath);
                     throw new InvalidDataException("Source contents changed.");
+                }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -94,7 +97,7 @@ public sealed partial class DesktopTransferEngine
             RequireResumeReply(ready, requestId, original, item);
             RequireExactString(ready, "bulkRef", bulk.Value);
             await using var source = new FileStream(snapshot.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                StreamBufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                1_048_576, FileOptions.Asynchronous | FileOptions.SequentialScan);
             source.Position = offset;
             byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkSize);
             try
@@ -120,6 +123,8 @@ public sealed partial class DesktopTransferEngine
                     progress(position);
                 }
                 await channel.WriteStreamEndAsync(bulk, item.SizeBytes - offset, token).ConfigureAwait(false);
+                interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.WaitingForConfirmation);
+                interaction.OnItemStatus(DesktopTransferDirection.Send, item.Name, "Waiting for receiver confirmation…");
             }
             finally
             {
@@ -129,6 +134,13 @@ public sealed partial class DesktopTransferEngine
         var result = await sequence.ReadExpectedAsync(channel, MessageTypes.ResumeResult, session, token,
             timeout: _timeoutPolicy.CalculateFinalizationDeadline(item.SizeBytes)).ConfigureAwait(false);
         RequireResumeReply(result, requestId, original, item);
+        string? resultStatus = result.Body["status"]?.GetValue<string>();
+        if (string.Equals(resultStatus, "failed", StringComparison.Ordinal))
+        {
+            string failureCode = result.Body["code"]?.GetValue<string>() ?? WireErrorCodes.IntegrityMismatch;
+            throw new ProtocolViolationException(failureCode,
+                $"The receiving device could not finalize '{item.Name}' ({failureCode}).");
+        }
         RequireExactString(result, "status", "verified");
         RequireExactString(result, "sha256", item.Digest);
         RequireExactLong(result, "sizeBytes", item.SizeBytes);
@@ -184,7 +196,8 @@ public sealed partial class DesktopTransferEngine
 
         if (item.SizeBytes > 0)
         {
-            var start = await sequence.ReadExpectedAsync(channel, MessageTypes.ResumeStreamStart, session, token).ConfigureAwait(false);
+            var start = await sequence.ReadExpectedAsync(channel, MessageTypes.ResumeStreamStart, session, token,
+                timeout: _timeoutPolicy.CalculateFinalizationDeadline(item.SizeBytes)).ConfigureAwait(false);
             RequireResumeReply(start, request.MessageId.Value, original, item);
             RequireExactLong(start, "startChunkIndex", chunks);
             RequireExactLong(start, "startByteOffset", offset);
@@ -197,15 +210,18 @@ public sealed partial class DesktopTransferEngine
             var ready = ResumeReply(request.MessageId.Value, original, item);
             ready["bulkRef"] = bulk.Value;
             await channel.WriteEnvelopeAsync(sequence.Create(MessageTypes.ResumeStreamReady, session, ready), token).ConfigureAwait(false);
-            using (var recorder = new ResumeRecordingStream(Stream.Null, store, original, item, offset))
+            await using (var resumeWriter = await store.OpenReceiverStreamWriterAsync(original, itemId, offset,
+                             cancellationToken: token).ConfigureAwait(false))
+            using (var recorder = new ResumeRecordingStream(Stream.Null, resumeWriter, item, offset))
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            using (var watchdog = new DesktopControlSequence.SlidingReadWatchdog(
+                channel, deadline, token, _timeoutPolicy.NoPayloadProgressTimeout))
             {
                 long position = offset;
                 progress(position);
                 while (true)
                 {
-                    var record = await DesktopControlSequence.ReadOwnedRecordWithDeadlineAsync(channel, bulk, deadline,
-                        token, _timeoutPolicy.NoPayloadProgressTimeout).ConfigureAwait(false);
+                    var record = await watchdog.ReadOwnedRecordAsync(bulk).ConfigureAwait(false);
                     if (record is LanRecord.OwnedData data)
                     {
                         using (data)
@@ -218,7 +234,10 @@ public sealed partial class DesktopTransferEngine
                     }
                     else if (record is LanRecord.StreamEnd end && end.BulkRef == bulk
                         && end.ActualBytes == item.SizeBytes - offset && position == item.SizeBytes)
+                    {
+                        await resumeWriter.FlushAndCheckpointAsync(token).ConfigureAwait(false);
                         break;
+                    }
                     else
                         throw new IOException("Resume payload was truncated or out of order.");
                 }
@@ -228,6 +247,7 @@ public sealed partial class DesktopTransferEngine
             if (!await store.AssembleVerifiedReceiverAsync(original, itemId, digest, quarantine, token,
                     purgeOnSuccess: false).ConfigureAwait(false))
                 throw new ProtocolViolationException(WireErrorCodes.IntegrityMismatch, "Resumed content did not pass verification.");
+            local.StagingStore.RecordVerifiedQuarantineDigest(session, itemId, digest, item.SizeBytes);
         }
         else
         {

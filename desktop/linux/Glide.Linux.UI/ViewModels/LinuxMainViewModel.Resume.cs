@@ -12,6 +12,8 @@ public sealed partial class LinuxMainViewModel
 {
     private readonly DesktopResumeStore _resumeStore = new();
     private bool _isStartingResume;
+    private string? _startingResumeSessionId;
+    private readonly string _backgroundResumePresenceId = Glide.Transport.Discovery.LanDiscoveryConstants.GeneratePresenceId();
     public ObservableCollection<DesktopResumeEntry> ResumeEntries { get; } = new();
     public AsyncRelayCommand ResumeInterruptedTransferCommand { get; }
     public AsyncRelayCommand DiscardInterruptedTransferCommand { get; }
@@ -21,6 +23,21 @@ public sealed partial class LinuxMainViewModel
         new QuarantineStagingStore(destinationRoot: DownloadDirectory), LocalDeviceName: DeviceName,
         TrustManager: _trustManager, ResumeStore: _resumeStore);
 
+    private void RemoveResumeEntryImmediate(string? sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId)) return;
+        for (int i = ResumeEntries.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(ResumeEntries[i].Batch.Manifest.SessionId, sessionId, StringComparison.Ordinal))
+            {
+                ResumeEntries.RemoveAt(i);
+            }
+        }
+        OnPropertyChanged(nameof(HasResumeEntries));
+    }
+
+    private bool HasRetainedResumeWork => Transfer.IsPaused || ResumeEntries.Count > 0;
+
     private async Task RefreshResumeEntriesAsync()
     {
         try
@@ -28,21 +45,59 @@ public sealed partial class LinuxMainViewModel
             var entries = await Task.Run(() => DesktopResumeEntry.LoadAsync(_resumeStore, _trustManager));
             OnUi(() =>
             {
-                string? activePausedSession = Transfer.IsPaused ? Transfer.PausedSessionId : null;
+                string? activeOrPausedSession = Transfer.ActiveOrPausedSessionId;
+                string? startingSession = _startingResumeSessionId;
                 ResumeEntries.Clear();
                 foreach (var entry in entries)
                 {
-                    if (activePausedSession != null &&
-                        string.Equals(entry.Batch.Manifest.SessionId, activePausedSession, StringComparison.Ordinal))
+                    string entrySessionId = entry.Batch.Manifest.SessionId;
+                    if ((activeOrPausedSession != null &&
+                         string.Equals(entrySessionId, activeOrPausedSession, StringComparison.Ordinal)) ||
+                        (startingSession != null &&
+                         string.Equals(entrySessionId, startingSession, StringComparison.Ordinal)))
                     {
                         continue;
                     }
                     ResumeEntries.Add(entry);
                 }
                 OnPropertyChanged(nameof(HasResumeEntries));
+                EnsureTrustedResumeListener();
             });
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void EnsureTrustedResumeListener()
+    {
+        if (!HasRetainedResumeWork || _trustManager == null || TrustedPeers.Count <= 0)
+        {
+            return;
+        }
+        try
+        {
+            if (_listenerSupervisor.Listener == null)
+            {
+                if (OperatingSystem.IsLinux()) _listenerOwner = DesktopListenerOwnership.AcquireLinux();
+                _listenerSupervisor.Start(ListeningPort);
+                OnPropertyChanged(nameof(BoundListeningPort));
+                OnPropertyChanged(nameof(ReceivingStatusDetail));
+                _listenerSupervisor.StartListenerLoop(
+                    HandleIncomingConnectionAsync, _lifetimeCts.Token,
+                    HandleProfile2ConnectionAsync);
+            }
+            if (!IsListening && BoundListeningPort > 0 && IsNetworkReady)
+            {
+                _mdnsDiscovery.StartAdvertising(
+                    DeviceName,
+                    BoundListeningPort,
+                    _pairing.ActiveWindowPresenceId ?? _backgroundResumePresenceId,
+                    pairReady: _pairing.IsReadyWindowActive,
+                    trustedReconnectSupported: true);
+            }
+        }
+        catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or ObjectDisposedException)
+        {
+        }
     }
 
     private async Task UseResumeEntryAsync(object? parameter, bool discard)
@@ -96,25 +151,26 @@ public sealed partial class LinuxMainViewModel
             return;
         }
         _isStartingResume = true;
+        _startingResumeSessionId = batch.Manifest.SessionId;
         try
         {
+            OnUi(() => RemoveResumeEntryImmediate(batch.Manifest.SessionId));
             ActivePage = LinuxPage.Activity;
             StatusMessage = $"Reconnecting to {peer.DisplayName}…";
             _mdnsDiscovery.Start(enableBrowsing: true);
-            IReadOnlyList<TrustedEndpointCandidate> candidates = Array.Empty<TrustedEndpointCandidate>();
-            for (int attempt = 0; attempt < 6; attempt++)
-            {
-                _mdnsDiscovery.QueryPeers();
-                await Task.Delay(450, _lifetimeCts.Token);
-                candidates = TrustedEndpointResolver.ResolveCandidates(peer, _mdnsDiscovery.Snapshot.Peers);
-                if (candidates.Any(c => !c.IsSavedEndpoint)) break;
-            }
+            IReadOnlyList<TrustedEndpointCandidate> candidates =
+                await TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                    _mdnsDiscovery,
+                    peer,
+                    maxWaitMs: 750,
+                    cancellationToken: _lifetimeCts.Token);
             var result = await _runtime.ResumeTrustedAsync(new DesktopResumeRequest(batch,
                 ResumeLocalRequest(), candidates), this, _lifetimeCts.Token);
             StatusMessage = result.Message;
         }
         finally
         {
+            _startingResumeSessionId = null;
             _isStartingResume = false;
         }
     }
@@ -139,12 +195,21 @@ public sealed partial class LinuxMainViewModel
     private async Task HandleResumeConnectionAsync(TlsSocketConnection connection, Profile2Message.SessionOpen open,
         CancellationToken cancellationToken)
     {
-        await using (connection.ConfigureAwait(false))
+        _startingResumeSessionId = open.OriginalSessionId;
+        OnUi(() => RemoveResumeEntryImmediate(open.OriginalSessionId));
+        try
         {
-            var result = await _runtime.ReceiveTrustedResumeAsync(connection, open, ResumeLocalRequest(), this, cancellationToken);
-            OnUi(() => StatusMessage = result.Message);
+            await using (connection.ConfigureAwait(false))
+            {
+                var result = await _runtime.ReceiveTrustedResumeAsync(connection, open, ResumeLocalRequest(), this, cancellationToken);
+                OnUi(() => StatusMessage = result.Message);
+            }
         }
-        await RefreshResumeEntriesAsync();
+        finally
+        {
+            _startingResumeSessionId = null;
+            await RefreshResumeEntriesAsync();
+        }
     }
 
     private async Task RemoveResumeAuthorityAsync(string fingerprint)

@@ -376,12 +376,18 @@ class TransferRuntime private constructor(
     suspend fun listRetainedTransfers(): List<RetainedTransfer> {
         val manager = persistentTrustManager ?: return emptyList()
         refreshPersistentTrustState()
+        val excludedIds = buildSet {
+            synchronized(lock) { activeCoordinator?.originalResumableSessionId }?.let(::add)
+            (_transferState.value as? TransferUiState.Paused)?.resumableSessionId?.let(::add)
+        }
         return sessionFactory?.listRetainedBatches().orEmpty().mapNotNull { batch ->
+            val sid = batch.manifest.sessionId.value
+            if (sid in excludedIds) return@mapNotNull null
             val sender = batch.role == DeviceRole.Sender
             val fingerprint = if (sender) batch.manifest.receiverFingerprint else batch.manifest.senderFingerprint
             val peer = manager.trustedPeerByFingerprint(fingerprint.value) ?: return@mapNotNull null
             val direction = if (sender) "Send to" else "Receive from"
-            RetainedTransfer(batch.manifest.sessionId.value, "$direction ${peer.displayName} · ${batch.manifest.items.size} files")
+            RetainedTransfer(sid, "$direction ${peer.displayName} · ${batch.manifest.items.size} files")
         }
     }
 
@@ -402,6 +408,8 @@ class TransferRuntime private constructor(
             batch.manifest.receiverFingerprint else batch.manifest.senderFingerprint
         val peer = manager.trustedPeerByFingerprint(fingerprint.value)
             ?: return failPairing("Device no longer paired", "The original device is no longer trusted.")
+        val previousPaused = (_transferState.value as? TransferUiState.Paused)
+            ?.takeIf { it.resumableSessionId == sessionId }
         _transferState.value = TransferUiState.Idle
         _pairingState.value = PairingUiState.Connecting(
             peerId = PeerId("resume-${fingerprint.value.take(16)}"), peerName = peer.displayName,
@@ -416,6 +424,12 @@ class TransferRuntime private constructor(
                     if (!openResumeCoordinator(transport, remote.id, remote.displayName, localInitiated = true, localDisplayName = localDeviceName)) {
                         transport.disconnect(remote.id)
                         failPairing("Resume failed", "The approved transfer could not be reopened.")
+                        if (previousPaused != null) {
+                            _transferState.value = previousPaused.copy(
+                                statusMessage = "Could not reopen transfer — ready to retry"
+                            )
+                            bumpRetainedTransfersVersion()
+                        }
                         terminalCallback?.invoke()
                     } else {
                         _pairingState.value = PairingUiState.Connected(remote)
@@ -424,10 +438,13 @@ class TransferRuntime private constructor(
             },
             onFailure = { failure ->
                 failPairing("Could not resume transfer", failure.message)
-                _transferState.value = TransferUiState.Failed(
+                _transferState.value = previousPaused?.copy(
+                    statusMessage = "Could not connect — ready to resume when device is reachable"
+                ) ?: TransferUiState.Failed(
                     sessionId, batch.role, "Could not resume. Keep Glide open on the paired device and try again.",
                     "RESUME_CONNECTION_FAILED", isRecoverable = true
                 )
+                bumpRetainedTransfersVersion()
                 terminalCallback?.invoke()
             },
             resume = opening
@@ -1118,6 +1135,7 @@ class TransferRuntime private constructor(
         }
 
         observeCoordinator(coordinator, peerDisplayName, scope)
+        bumpRetainedTransfersVersion()
         coordinator.start()
         return true
     }
@@ -1134,9 +1152,15 @@ class TransferRuntime private constructor(
                 sessionId = coordinator.sessionId.value,
                 role = coordinator.role
             )
+            var observedOrigSessionId = coordinator.originalResumableSessionId
             activeCoordinatorJob = scope.launch {
                 coordinator.state.collect { sessionState ->
                     if (activeCoordinator !== coordinator) return@collect
+                    val currentOrigSessionId = coordinator.originalResumableSessionId
+                    if (currentOrigSessionId != null && currentOrigSessionId != observedOrigSessionId) {
+                        observedOrigSessionId = currentOrigSessionId
+                        bumpRetainedTransfersVersion()
+                    }
                     diagnosticsObserver?.onSessionState(sessionState)
 
                     val committedKeys = coordinator.committedItemFiles

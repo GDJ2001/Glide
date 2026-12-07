@@ -644,4 +644,270 @@ public sealed class GbpsTransferPipelineAndStorageTests : IDisposable
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    [Fact]
+    public async Task TrustedPairedTransfer_SingleWriteResumePromotion_And3StagePipeline_CompletesWithZeroLeakedBuffers()
+    {
+        string sourceDir = Path.Combine(_testRoot, "paired_src");
+        string resumeSenderDir = Path.Combine(_testRoot, "paired_res_snd");
+        string resumeReceiverDir = Path.Combine(_testRoot, "paired_res_rcv");
+        string stagingDir = Path.Combine(_testRoot, "paired_stg");
+        string destDir = Path.Combine(_testRoot, "paired_dst");
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(destDir);
+
+        string sourcePath = Path.Combine(sourceDir, "large-paired.bin");
+        byte[] payload = RandomNumberGenerator.GetBytes((12 * 1024 * 1024) + 4_321);
+        await File.WriteAllBytesAsync(sourcePath, payload);
+
+        using var senderId = new TestPersistentIdentityStore();
+        using var receiverId = new TestPersistentIdentityStore();
+        var senderTrust = new DesktopPersistentTrustManager(
+            senderId, new DesktopTrustStore(Path.Combine(_testRoot, "snd-trust.json")));
+        var receiverTrust = new DesktopPersistentTrustManager(
+            receiverId, new DesktopTrustStore(Path.Combine(_testRoot, "rcv-trust.json")));
+        senderTrust.Initialize();
+        receiverTrust.Initialize();
+
+        senderTrust.EnrollVerifiedPeer(
+            new VerifiedDesktopPeerIdentity(
+                receiverTrust.LocalFingerprintHex(),
+                Convert.ToHexStringLower(receiverTrust.LocalPublicKeyDer()),
+                "Receiver-PC",
+                "windows"),
+            userApproved: true);
+        receiverTrust.EnrollVerifiedPeer(
+            new VerifiedDesktopPeerIdentity(
+                senderTrust.LocalFingerprintHex(),
+                Convert.ToHexStringLower(senderTrust.LocalPublicKeyDer()),
+                "Sender-PC",
+                "windows"),
+            userApproved: true);
+
+        var senderResumeStore = new DesktopResumeStore(resumeSenderDir);
+        var receiverResumeStore = new DesktopResumeStore(resumeReceiverDir);
+        var stagingStore = new QuarantineStagingStore(stagingDir, destDir, enableSameVolumeStaging: true);
+        using var senderPool = new TransferBufferPool();
+        using var receiverPool = new TransferBufferPool();
+        var snapshotCache = new DesktopResumeSnapshotCache();
+
+        var senderEngine = new DesktopTransferEngine(bufferPool: senderPool, snapshotCache: snapshotCache);
+        var receiverEngine = new DesktopTransferEngine(bufferPool: receiverPool);
+
+        using var listener = new TlsSocketListener(port: 0);
+        Task<DesktopTransferResult> receiveTask = Task.Run(async () =>
+        {
+            await using var conn = await listener.AcceptConnectionAsync();
+            LanSessionDispatchKind kind = await LanSessionPreambleInspector.InspectAndPrepareAsync(conn);
+            Assert.Equal(LanSessionDispatchKind.Profile2Gld2, kind);
+            var open = Assert.IsType<Profile2Message.SessionOpen>(
+                await Profile2WireCodec.ReadMessageAsync(conn.TransportStream));
+
+            return await receiverEngine.ReceiveTrustedAsync(
+                conn,
+                open,
+                new DesktopReceiveRequest(
+                    stagingStore,
+                    LocalDeviceName: "Receiver-PC",
+                    TrustManager: receiverTrust,
+                    ResumeStore: receiverResumeStore),
+                new AutoAcceptInteraction());
+        });
+
+        var sendRequest = new DesktopSendRequest(
+            Host: "127.0.0.1",
+            Port: listener.BoundPort,
+            Files: [new DesktopTransferFile(sourcePath)],
+            LocalDeviceName: "Sender-PC",
+            TrustManager: senderTrust,
+            ExpectedPeerFingerprintHex: receiverTrust.LocalFingerprintHex(),
+            CandidateEndpoints: [new LanEndpoint("127.0.0.1", listener.BoundPort)],
+            ResumeStore: senderResumeStore);
+
+        DesktopTransferResult sendResult = await senderEngine.SendTrustedAsync(sendRequest, new AutoAcceptInteraction());
+        DesktopTransferResult receiveResult = await receiveTask.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(sendResult.Success, sendResult.Message);
+        Assert.True(receiveResult.Success, receiveResult.Message);
+        string destFile = Path.Combine(destDir, "large-paired.bin");
+        Assert.True(File.Exists(destFile));
+        Assert.Equal(SHA256.HashData(payload), SHA256.HashData(await File.ReadAllBytesAsync(destFile)));
+        Assert.Equal(0, senderPool.RentedBufferCount);
+        Assert.Equal(0, receiverPool.RentedBufferCount);
+        Assert.Empty(await receiverResumeStore.ListAcceptedBatchesAsync());
+        Assert.Empty(await senderResumeStore.ListAcceptedBatchesAsync());
+    }
+
+    [Fact]
+    public async Task TrustedPairedTransfer_PauseAndResume_WithContiguousPayloadStore_CompletesVerified()
+    {
+        string sourceDir = Path.Combine(_testRoot, "resume_src");
+        string resumeSenderDir = Path.Combine(_testRoot, "resume_snd");
+        string resumeReceiverDir = Path.Combine(_testRoot, "resume_rcv");
+        string stagingDir = Path.Combine(_testRoot, "resume_stg");
+        string destDir = Path.Combine(_testRoot, "resume_dst");
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(destDir);
+
+        string sourcePath = Path.Combine(sourceDir, "paused-paired.bin");
+        byte[] payload = RandomNumberGenerator.GetBytes((10 * 1024 * 1024) + 12_345);
+        await File.WriteAllBytesAsync(sourcePath, payload);
+
+        using var senderId = new TestPersistentIdentityStore();
+        using var receiverId = new TestPersistentIdentityStore();
+        var senderTrust = new DesktopPersistentTrustManager(
+            senderId, new DesktopTrustStore(Path.Combine(_testRoot, "r-snd-trust.json")));
+        var receiverTrust = new DesktopPersistentTrustManager(
+            receiverId, new DesktopTrustStore(Path.Combine(_testRoot, "r-rcv-trust.json")));
+        senderTrust.Initialize();
+        receiverTrust.Initialize();
+
+        senderTrust.EnrollVerifiedPeer(
+            new VerifiedDesktopPeerIdentity(
+                receiverTrust.LocalFingerprintHex(),
+                Convert.ToHexStringLower(receiverTrust.LocalPublicKeyDer()),
+                "Receiver-PC",
+                "windows"),
+            userApproved: true);
+        receiverTrust.EnrollVerifiedPeer(
+            new VerifiedDesktopPeerIdentity(
+                senderTrust.LocalFingerprintHex(),
+                Convert.ToHexStringLower(senderTrust.LocalPublicKeyDer()),
+                "Sender-PC",
+                "windows"),
+            userApproved: true);
+
+        var senderResumeStore = new DesktopResumeStore(resumeSenderDir);
+        var receiverResumeStore = new DesktopResumeStore(resumeReceiverDir);
+        var stagingStore = new QuarantineStagingStore(stagingDir, destDir, enableSameVolumeStaging: true);
+        var senderRuntime = new DesktopTransferRuntime(new DesktopTransferEngine(snapshotCache: new DesktopResumeSnapshotCache()));
+        var receiverRuntime = new DesktopTransferRuntime(new DesktopTransferEngine());
+
+        var pauseStopInteraction = new StopAtBytesRuntimeInteraction(stopAtBytes: 3 * 1024 * 1024, senderRuntime);
+
+        using (var listener1 = new TlsSocketListener(port: 0))
+        {
+            Task<DesktopTransferResult> receive1 = Task.Run(async () =>
+            {
+                await using var conn = await listener1.AcceptConnectionAsync();
+                LanSessionDispatchKind kind = await LanSessionPreambleInspector.InspectAndPrepareAsync(conn);
+                Assert.Equal(LanSessionDispatchKind.Profile2Gld2, kind);
+                var open = Assert.IsType<Profile2Message.SessionOpen>(
+                    await Profile2WireCodec.ReadMessageAsync(conn.TransportStream));
+
+                return await receiverRuntime.ReceiveTrustedAsync(
+                    conn,
+                    open,
+                    new DesktopReceiveRequest(
+                        stagingStore,
+                        LocalDeviceName: "Receiver-PC",
+                        TrustManager: receiverTrust,
+                        ResumeStore: receiverResumeStore),
+                    new AutoAcceptInteraction());
+            });
+
+            DesktopTransferResult send1 = await senderRuntime.SendTrustedAsync(
+                new DesktopSendRequest(
+                    Host: "127.0.0.1",
+                    Port: listener1.BoundPort,
+                    Files: [new DesktopTransferFile(sourcePath)],
+                    LocalDeviceName: "Sender-PC",
+                    TrustManager: senderTrust,
+                    ExpectedPeerFingerprintHex: receiverTrust.LocalFingerprintHex(),
+                    CandidateEndpoints: [new LanEndpoint("127.0.0.1", listener1.BoundPort)],
+                    ResumeStore: senderResumeStore),
+                pauseStopInteraction);
+
+            DesktopTransferResult rcv1 = await receive1.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(send1.Paused, send1.Message);
+            Assert.True(rcv1.Paused, rcv1.Message);
+        }
+
+        IReadOnlyList<DesktopAcceptedResumeBatch> senderBatches = await senderResumeStore.ListAcceptedBatchesAsync();
+        Assert.Single(senderBatches);
+        string[] payloadPartFiles = Directory.GetFiles(resumeReceiverDir, "payload.part", SearchOption.AllDirectories);
+        Assert.Single(payloadPartFiles);
+
+        using (var listener2 = new TlsSocketListener(port: 0))
+        {
+            Task<DesktopTransferResult> receive2 = Task.Run(async () =>
+            {
+                await using var conn = await listener2.AcceptConnectionAsync();
+                LanSessionDispatchKind kind = await LanSessionPreambleInspector.InspectAndPrepareAsync(conn);
+                Assert.Equal(LanSessionDispatchKind.Profile2Gld2, kind);
+                var open = Assert.IsType<Profile2Message.SessionOpen>(
+                    await Profile2WireCodec.ReadMessageAsync(conn.TransportStream));
+
+                return await receiverRuntime.ReceiveTrustedResumeAsync(
+                    conn,
+                    open,
+                    new DesktopReceiveRequest(
+                        stagingStore,
+                        LocalDeviceName: "Receiver-PC",
+                        TrustManager: receiverTrust,
+                        ResumeStore: receiverResumeStore),
+                    new AutoAcceptInteraction());
+            });
+
+            DesktopTransferResult resumeSend = await senderRuntime.ResumeTrustedAsync(
+                new DesktopResumeRequest(
+                    senderBatches[0],
+                    new DesktopReceiveRequest(
+                        new QuarantineStagingStore(stagingDir, destDir),
+                        LocalDeviceName: "Sender-PC",
+                        TrustManager: senderTrust,
+                        ResumeStore: senderResumeStore),
+                    [new TrustedEndpointCandidate(new LanEndpoint("127.0.0.1", listener2.BoundPort), false, true)]),
+                new AutoAcceptInteraction());
+
+            DesktopTransferResult resumeReceive = await receive2.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(resumeSend.Success, resumeSend.Message);
+            Assert.True(resumeReceive.Success, resumeReceive.Message);
+        }
+
+        string finalFile = Path.Combine(destDir, "paused-paired.bin");
+        Assert.True(File.Exists(finalFile));
+        Assert.Equal(SHA256.HashData(payload), SHA256.HashData(await File.ReadAllBytesAsync(finalFile)));
+        Assert.Empty(await senderResumeStore.ListAcceptedBatchesAsync());
+        Assert.Empty(await receiverResumeStore.ListAcceptedBatchesAsync());
+    }
+
+    private sealed class TestPersistentIdentityStore : IDesktopPersistentIdentityStore, IDisposable
+    {
+        private readonly ECDsa _ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        public bool HasIdentity() => true;
+        public byte[] GetOrCreatePublicKeyDer() => _ecdsa.ExportSubjectPublicKeyInfo();
+        public string GetFingerprintHex() => Convert.ToHexStringLower(SHA256.HashData(GetOrCreatePublicKeyDer()));
+        public byte[] SignTranscript(ReadOnlySpan<byte> transcript) =>
+            _ecdsa.SignData(transcript, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        public void DeleteIdentity() { }
+        public void Dispose() => _ecdsa.Dispose();
+    }
+
+    private sealed class StopAtBytesRuntimeInteraction : DesktopTransferInteractionBase
+    {
+        private readonly long _stopAtBytes;
+        private readonly DesktopTransferRuntime _runtime;
+        private int _triggered;
+
+        public StopAtBytesRuntimeInteraction(long stopAtBytes, DesktopTransferRuntime runtime)
+        {
+            _stopAtBytes = stopAtBytes;
+            _runtime = runtime;
+        }
+
+        public override Task<bool> ConfirmOfferAsync(DesktopOffer offer, CancellationToken cancellationToken) =>
+            Task.FromResult(true);
+
+        public override Task<bool> ConfirmPeerEnrollmentAsync(VerifiedDesktopPeerIdentity peer, CancellationToken cancellationToken) =>
+            Task.FromResult(true);
+
+        public override void OnProgress(DesktopTransferProgress progress)
+        {
+            if (progress.TransferredBytes >= _stopAtBytes && Interlocked.Exchange(ref _triggered, 1) == 0)
+            {
+                _runtime.StopActiveTransferForResume();
+            }
+        }
+    }
 }

@@ -765,6 +765,52 @@ class ResumableStagingStoreTest {
             )
         }
 
+    @Test
+    fun assembleVerifiedReceiverToStaging_inPlaceConsumesVerifiedChunksAndRejectsTampering() =
+        runTest(testDispatcher) {
+            val chunks = chunks("AAAA", "BBBB", "CC")
+            val tree = digestTree(chunks)
+            val whole = wholeDigest(chunks)
+            initReceiver("inplace-sess", "inplace-item", chunks, nowMs = 1_000L)
+            chunks.forEachIndexed { idx, data ->
+                assertTrue(store.recordReceiverChunk("inplace-sess", "inplace-item", idx.toLong(), data, nowMs = 1_100L + idx))
+            }
+
+            // Tampering with a chunk in read-only Phase 1 fails before any chunk is consumed
+            val entity = fakeDao.get("inplace-sess", "inplace-item")!!
+            val chunk1 = File(entity.stagingPath!!, "chunk_%012d.part".format(1))
+            val originalChunk1 = chunk1.readBytes()
+            chunk1.writeBytes("ZZZZ".toByteArray())
+
+            val badDest = File(tempFolder.root, "receiving/bad.part")
+            assertFalse(
+                store.assembleVerifiedReceiverToStaging(
+                    "inplace-sess",
+                    "inplace-item",
+                    whole,
+                    badDest,
+                    consumeChunksInPlace = true
+                )
+            )
+            assertTrue("Original chunks must remain untouched after failed verify", chunk1.exists())
+
+            // Restore chunk and verify in-place consolidation succeeds
+            chunk1.writeBytes(originalChunk1)
+            val goodDest = File(tempFolder.root, "receiving/good.part")
+            assertTrue(
+                store.assembleVerifiedReceiverToStaging(
+                    "inplace-sess",
+                    "inplace-item",
+                    whole,
+                    goodDest,
+                    consumeChunksInPlace = true
+                )
+            )
+            assertEquals("AAAABBBBCC", goodDest.readText())
+            assertFalse("In-place assembly consumes source chunks to fit tight storage", chunk1.exists())
+            assertEquals(tree.rootHashHex, entity.chunkRootHashHex)
+        }
+
     private suspend fun initReceiver(
         session: String,
         item: String,

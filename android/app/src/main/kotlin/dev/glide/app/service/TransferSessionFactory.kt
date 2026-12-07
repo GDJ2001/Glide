@@ -282,7 +282,10 @@ class TransferSessionFactory(
                     persistentTrustManager != null &&
                     resumableStagingStore != null,
             persistAcceptedResumeBatch = resumableBatchStore?.let { it::saveAccepted },
-            recordResumeBatchCommit = resumableBatchStore?.let { it::recordVerifiedCommit }
+            recordResumeBatchCommit = resumableBatchStore?.let { it::recordVerifiedCommit },
+            purgeAcceptedResumeBatch = resumableStagingStore?.let { store ->
+                { original -> store.purgeOriginalSession(original.value) }
+            }
         )
     }
 
@@ -497,25 +500,52 @@ class TransferSessionFactory(
                 val digest = Sha256Digest(expectedDigest)
                 val alreadyCommitted = receiveStore.findVerifiedCommit(item, journal.totalBytes, digest)
                 if (alreadyCommitted != null) {
-                    if (batchResume == null) store.purgeSession(original.value, item.value)
+                    store.purgeSession(original.value, item.value)
                     return@finalizeResume alreadyCommitted
                 }
-                val staging = receiveStore.prepareStaging(
-                    original, item, journal.totalBytes, journal.itemName, journal.mimeType, journal.relativePath
-                )
-                var committed = false
-                try {
-                    val copied = receiveStore.openStagingOutput(staging).use { output ->
-                        store.copyVerifiedReceiverTo(original.value, item.value, expectedDigest, output)
+                if (receiveStore is dev.glide.data.store.AndroidReceiveStore) {
+                    val (staging, consumeInPlace) = receiveStore.prepareResumeAssemblyStaging(
+                        original, item, journal.totalBytes, journal.itemName, journal.mimeType, journal.relativePath
+                    )
+                    var committed = false
+                    try {
+                        val stagingFile = receiveStore.stagingFileFor(staging)
+                        val assembled = store.assembleVerifiedReceiverToStaging(
+                            original.value,
+                            item.value,
+                            expectedDigest,
+                            stagingFile,
+                            consumeChunksInPlace = consumeInPlace
+                        )
+                        check(assembled) { "Resumed item failed whole-file or chunk digest verification." }
+                        check(persistentTrustManager.trustedPeerByFingerprint(journal.peerFingerprintHex) != null) {
+                            "Resume peer is no longer trusted."
+                        }
+                        receiveStore.commitPreVerifiedStaging(staging, digest).also {
+                            committed = true
+                            store.purgeSession(original.value, item.value)
+                        }
+                    } finally {
+                        if (!committed) withContext(NonCancellable) { receiveStore.discardStaging(staging) }
                     }
-                    check(copied != null && copied.sizeBytes == journal.totalBytes)
-                    check(persistentTrustManager.trustedPeerByFingerprint(journal.peerFingerprintHex) != null)
-                    receiveStore.commitVerified(staging, digest).also {
-                        committed = true
-                        if (batchResume == null) store.purgeSession(original.value, item.value)
+                } else {
+                    val staging = receiveStore.prepareStaging(
+                        original, item, journal.totalBytes, journal.itemName, journal.mimeType, journal.relativePath
+                    )
+                    var committed = false
+                    try {
+                        val copied = receiveStore.openStagingOutput(staging).use { output ->
+                            store.copyVerifiedReceiverTo(original.value, item.value, expectedDigest, output)
+                        }
+                        check(copied != null && copied.sizeBytes == journal.totalBytes)
+                        check(persistentTrustManager.trustedPeerByFingerprint(journal.peerFingerprintHex) != null)
+                        receiveStore.commitVerified(staging, digest).also {
+                            committed = true
+                            store.purgeSession(original.value, item.value)
+                        }
+                    } finally {
+                        if (!committed) withContext(NonCancellable) { receiveStore.discardStaging(staging) }
                     }
-                } finally {
-                    if (!committed) withContext(NonCancellable) { receiveStore.discardStaging(staging) }
                 }
             },
             enableTrueResumeCapability =

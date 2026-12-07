@@ -887,11 +887,17 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 SelectedSendMethod == SendMethod.SavedDevice;
             if (Transfer.ApplySnapshot(snapshot, navigateOnPreparation: trustedSend))
                 ActivePage = LinuxPage.Activity;
+            RemoveResumeEntryImmediate(Transfer.ActiveOrPausedSessionId);
             OnPropertyChanged(nameof(IsTransferBannerVisible));
             OnPropertyChanged(nameof(CanStartReceivingRecovery));
-            if (snapshot.Phase is DesktopTransferPhase.Paused or DesktopTransferPhase.Completed or DesktopTransferPhase.Cancelled or DesktopTransferPhase.Failed)
+            if (snapshot.Phase == DesktopTransferPhase.Paused) EnsureTrustedResumeListener();
+            if (snapshot.ResumableSessionId != null ||
+                snapshot.Phase is DesktopTransferPhase.Preparing or DesktopTransferPhase.Transferring
+                    or DesktopTransferPhase.Paused or DesktopTransferPhase.Completed
+                    or DesktopTransferPhase.Cancelled or DesktopTransferPhase.Failed)
                 _ = RefreshResumeEntriesAsync();
         });
+        _ = RefreshResumeEntriesAsync();
         _runtime.EventOccurred += OnRuntimeEventOccurred;
         _listenerSupervisor.ListenerError += _ => OnUi(() =>
             StatusMessage = "An incoming connection ended unexpectedly. Refresh the link and try again.");
@@ -1005,6 +1011,35 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         SendFilesCommand.RaiseCanExecuteChanged();
         StartQuickShareCommand.RaiseCanExecuteChanged();
         ConnectSavedDeviceCommand?.RaiseCanExecuteChanged();
+        ScheduleStagingSnapshotPrewarm();
+    }
+
+    private CancellationTokenSource? _prewarmCts;
+
+    private void ScheduleStagingSnapshotPrewarm()
+    {
+        _prewarmCts?.Cancel();
+        _prewarmCts?.Dispose();
+        _prewarmCts = null;
+
+        if (StagedItems.Count == 0 || _trustManager == null || TrustedPeers.Count <= 0)
+        {
+            return;
+        }
+
+        string[] paths = StagedItems
+            .Where(static item => !item.IsDirectory)
+            .Select(static item => item.FullPath)
+            .ToArray();
+        if (paths.Length == 0)
+        {
+            return;
+        }
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _prewarmCts = cts;
+        _ = Task.Run(
+            () => DesktopResumeSnapshotCache.Shared.PrewarmAsync(paths, cancellationToken: cts.Token),
+            CancellationToken.None);
     }
 
     private void StartMdnsDiscovery()
@@ -1107,11 +1142,11 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             try
             {
                 var peer = SelectedTrustedPeer;
-                _mdnsDiscovery.QueryPeers();
-                await Task.Delay(450, _activeTransferCts.Token);
-                var candidateEndpoints = TrustedEndpointResolver.ResolveCandidates(
+                var candidateEndpoints = await TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                    _mdnsDiscovery,
                     peer,
-                    _mdnsDiscovery.Snapshot.Peers);
+                    maxWaitMs: 350,
+                    cancellationToken: _activeTransferCts.Token);
                 var request = new DesktopSendRequest(
                     Host: peer.LastKnownHost ?? "",
                     Port: peer.LastKnownPort ?? 0,
@@ -1120,13 +1155,13 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                     TrustManager: _trustManager,
                     ExpectedPeerFingerprintHex: peer.FingerprintHex,
                     CandidateDetails: candidateEndpoints.Count > 0 ? candidateEndpoints : null,
-                    RefreshCandidatesAsync: async ct =>
-                    {
-                        _mdnsDiscovery.QueryPeers();
-                        await Task.Delay(450, ct);
-                        return TrustedEndpointResolver.ResolveCandidates(
-                            peer, _mdnsDiscovery.Snapshot.Peers);
-                    }, ResumeStore: _resumeStore);
+                    RefreshCandidatesAsync: ct =>
+                        TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                            _mdnsDiscovery,
+                            peer,
+                            maxWaitMs: 450,
+                            cancellationToken: ct),
+                    ResumeStore: _resumeStore);
                 DesktopTransferResult result = await _runtime.SendTrustedAsync(request, this, _activeTransferCts.Token);
                 StatusMessage = result.Message;
                 await RefreshResumeEntriesAsync();
@@ -1333,12 +1368,21 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     {
         if (IsListening)
         {
-            if (!_pairing.IsReadyWindowActive)
+            if (!_pairing.IsReadyWindowActive && !HasRetainedResumeWork)
             {
                 await _listenerSupervisor.StopAsync();
                 _listenerOwner?.Dispose();
                 _listenerOwner = null;
                 _mdnsDiscovery.StopAdvertising();
+            }
+            else if (HasRetainedResumeWork && BoundListeningPort > 0 && IsNetworkReady)
+            {
+                _mdnsDiscovery.StartAdvertising(
+                    DeviceName,
+                    BoundListeningPort,
+                    _pairing.ActiveWindowPresenceId ?? _backgroundResumePresenceId,
+                    pairReady: _pairing.IsReadyWindowActive,
+                    trustedReconnectSupported: true);
             }
             _invitationManager.RevokeActive();
             CurrentInvitationUri = "";
@@ -1612,6 +1656,16 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             OnUi(() => RefreshInvitation(announceReady: false));
             return;
         }
+        if (HasRetainedResumeWork && BoundListeningPort > 0 && IsNetworkReady)
+        {
+            _mdnsDiscovery.StartAdvertising(
+                DeviceName,
+                BoundListeningPort,
+                _backgroundResumePresenceId,
+                pairReady: false,
+                trustedReconnectSupported: true);
+            return;
+        }
         _listenerSupervisor.Stop();
         _listenerOwner?.Dispose();
         _listenerOwner = null;
@@ -1855,6 +1909,9 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             ResolveSas(false);
         });
         _lifetimeCts.Cancel();
+        _prewarmCts?.Cancel();
+        _prewarmCts?.Dispose();
+        _prewarmCts = null;
         _activeTransferCts?.Cancel();
         _listenerSupervisor.Dispose();
         _pairing.Dispose();

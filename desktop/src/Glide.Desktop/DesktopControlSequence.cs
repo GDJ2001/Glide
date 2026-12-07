@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Glide.Core.Models;
 using Glide.Core.Pairing;
@@ -128,6 +129,68 @@ internal sealed class DesktopControlSequence
     {
         slidingTimeoutCts.CancelAfter(timeout ?? DefaultRecordTimeout);
         return ReadOwnedCoreAsync(channel, expectedBulkRef, slidingTimeoutCts, callerCancellationToken);
+    }
+
+    internal sealed class SlidingReadWatchdog : IDisposable
+    {
+        private readonly LanRecordChannel _channel;
+        private readonly CancellationTokenSource _slidingTimeoutCts;
+        private readonly CancellationToken _callerToken;
+        private readonly TimeSpan _timeout;
+        private readonly CancellationTokenRegistration _callerRegistration;
+        private readonly CancellationTokenRegistration _abortRegistration;
+        private long _lastRefreshTimestamp;
+
+        public SlidingReadWatchdog(
+            LanRecordChannel channel,
+            CancellationTokenSource slidingTimeoutCts,
+            CancellationToken callerCancellationToken,
+            TimeSpan? timeout = null)
+        {
+            _channel = channel;
+            _slidingTimeoutCts = slidingTimeoutCts;
+            _callerToken = callerCancellationToken;
+            _timeout = timeout ?? DefaultRecordTimeout;
+            _callerRegistration = callerCancellationToken.CanBeCanceled
+                ? callerCancellationToken.Register(static state => ((CancellationTokenSource)state!).Cancel(), slidingTimeoutCts)
+                : default;
+            _abortRegistration = slidingTimeoutCts.Token.Register(
+                static state => ((LanRecordChannel)state!).CancelAndAbortTransport(),
+                channel);
+            _lastRefreshTimestamp = Stopwatch.GetTimestamp();
+            _slidingTimeoutCts.CancelAfter(_timeout);
+        }
+
+        public async ValueTask<LanRecord?> ReadOwnedRecordAsync(BulkRef? expectedBulkRef)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(_lastRefreshTimestamp, now).TotalMilliseconds >= 500)
+            {
+                _lastRefreshTimestamp = now;
+                _slidingTimeoutCts.CancelAfter(_timeout);
+            }
+
+            try
+            {
+                return await _channel.ReadOwnedRecordAsync(
+                    expectedBulkRef,
+                    _slidingTimeoutCts.Token,
+                    callerHandlesTransportAbort: true).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+                when (!_callerToken.IsCancellationRequested)
+            {
+                throw new ProtocolViolationException(
+                    WireErrorCodes.Timeout,
+                    "Timed out waiting for transfer data.");
+            }
+        }
+
+        public void Dispose()
+        {
+            _abortRegistration.Dispose();
+            _callerRegistration.Dispose();
+        }
     }
 
     private static async ValueTask<LanRecord?> ReadOwnedCoreAsync(

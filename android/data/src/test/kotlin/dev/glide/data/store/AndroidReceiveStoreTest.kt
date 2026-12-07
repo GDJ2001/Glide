@@ -355,4 +355,54 @@ class AndroidReceiveStoreTest {
         assertFalse(stagingFile.exists())
         assertNull(journalDao.getByItemId(itemId.value))
     }
+
+    @Test
+    fun prepareResumeAssemblyStaging_usesInPlaceUnderTightSpaceAndCommitsPreVerified() = runTest {
+        // 100 MiB free: less than 256 MiB margin for standard copy, but > 64 MiB headroom for in-place assembly
+        val tightStore = AndroidReceiveStore(
+            rootDir = rootDir,
+            journalDao = journalDao,
+            fileCatalogDao = fileCatalogDao,
+            freeSpaceProvider = { 100L * 1024L * 1024L }
+        )
+
+        val payload = "Tight-space resume payload".toByteArray(Charsets.UTF_8)
+        val digest = Sha256Digest.compute(payload)
+        val (handle, consumeInPlace) = tightStore.prepareResumeAssemblyStaging(
+            sessionId = sessionId,
+            itemId = itemId,
+            expectedBytes = payload.size.toLong(),
+            displayName = "resume.bin",
+            mimeType = "application/octet-stream"
+        )
+        assertTrue("Tight storage must choose in-place chunk consolidation", consumeInPlace)
+
+        val stagingFile = tightStore.stagingFileFor(handle)
+        stagingFile.writeBytes(payload)
+        val committed = tightStore.commitPreVerifiedStaging(handle, digest)
+        val finalFile = File(tightStore.receivedDir, committed.value)
+        assertTrue(finalFile.exists())
+        assertArrayEquals(payload, finalFile.readBytes())
+        assertEquals(digest.value, fileCatalogDao.getByFileKey(committed.value)?.digest)
+
+        // Critically low space (< 64 MiB headroom) still rejects with InsufficientStorage
+        val fullStore = AndroidReceiveStore(
+            rootDir = rootDir,
+            journalDao = journalDao,
+            fileCatalogDao = fileCatalogDao,
+            freeSpaceProvider = { 10L * 1024L * 1024L }
+        )
+        try {
+            fullStore.prepareResumeAssemblyStaging(
+                sessionId = sessionId,
+                itemId = ItemId("33333333-3333-4333-8333-333333333333"),
+                expectedBytes = payload.size.toLong(),
+                displayName = "fail.bin",
+                mimeType = "application/octet-stream"
+            )
+            fail("Expected ReceiveStoreException(InsufficientStorage)")
+        } catch (ex: dev.glide.core.ports.ReceiveStoreException) {
+            assertTrue(ex.failure is TransferFailure.InsufficientStorage)
+        }
+    }
 }

@@ -348,4 +348,140 @@ public sealed class DesktopResumeStoreTests : IDisposable
 
         Assert.Equal(2, purged);
     }
+
+    [Fact]
+    public async Task SnapshotAsync_MultiBlockLargeFile_MatchesSingleThreadedReferenceHashesAndMerkleRoot()
+    {
+        Directory.CreateDirectory(_testRoot);
+        string sourcePath = Path.Combine(_testRoot, "multi-block.bin");
+        int chunkSize = DesktopResumeSourceVerifier.DefaultChunkSize; // 1 MiB
+        int totalLength = (18 * chunkSize) + 12_345; // > 16 MiB (spans 3 x 8 MiB blocks + tail)
+        byte[] payload = RandomNumberGenerator.GetBytes(totalLength);
+        await File.WriteAllBytesAsync(sourcePath, payload);
+
+        DesktopResumeSourceSnapshot snapshot =
+            await new DesktopResumeSourceVerifier().SnapshotAsync(sourcePath, chunkSize);
+
+        string expectedWhole = Convert.ToHexStringLower(SHA256.HashData(payload));
+        int expectedChunkCount = (totalLength + chunkSize - 1) / chunkSize;
+        var expectedChunks = new List<string>(expectedChunkCount);
+        for (int offset = 0; offset < totalLength; offset += chunkSize)
+        {
+            int len = Math.Min(chunkSize, totalLength - offset);
+            expectedChunks.Add(Convert.ToHexStringLower(SHA256.HashData(payload.AsSpan(offset, len))));
+        }
+
+        string expectedRoot = DesktopResumeStore.ComputeMerkleRootHex(expectedChunks);
+
+        Assert.Equal(totalLength, snapshot.TotalBytes);
+        Assert.Equal(expectedChunkCount, snapshot.ChunkHashesHex.Count);
+        Assert.Equal(expectedWhole, snapshot.WholeFileSha256Hex);
+        Assert.Equal(expectedRoot, snapshot.ChunkRootHashHex);
+        Assert.Equal(expectedChunks, snapshot.ChunkHashesHex);
+    }
+
+    [Fact]
+    public async Task DesktopResumeSnapshotCache_ReusesCachedSnapshot_AndInvalidatesOnFileChange()
+    {
+        Directory.CreateDirectory(_testRoot);
+        string sourcePath = Path.Combine(_testRoot, "cached-source.bin");
+        byte[] payload1 = RandomNumberGenerator.GetBytes(3 * 1024 * 1024);
+        await File.WriteAllBytesAsync(sourcePath, payload1);
+
+        var cache = new DesktopResumeSnapshotCache(maxEntries: 8);
+        DesktopResumeSourceSnapshot first = await cache.GetOrComputeAsync(sourcePath);
+        DesktopResumeSourceSnapshot second = await cache.GetOrComputeAsync(sourcePath);
+
+        Assert.Same(first, second);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(payload1)), first.WholeFileSha256Hex);
+
+        byte[] payload2 = RandomNumberGenerator.GetBytes(3 * 1024 * 1024 + 513);
+        await File.WriteAllBytesAsync(sourcePath, payload2);
+        File.SetLastWriteTimeUtc(sourcePath, first.LastWriteTimeUtc.AddSeconds(5));
+
+        DesktopResumeSourceSnapshot updated = await cache.GetOrComputeAsync(sourcePath);
+        Assert.NotSame(first, updated);
+        Assert.Equal(payload2.Length, updated.TotalBytes);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(payload2)), updated.WholeFileSha256Hex);
+    }
+
+    [Fact]
+    public async Task OpenReceiverStreamWriterAsync_ContiguousPayload_CheckpointsTruncatesCrashTailAndResumesCleanly()
+    {
+        var sessionId = new SessionId("11111111-1111-4111-8111-111111111111");
+        var itemId = new ItemId("22222222-2222-4222-8222-222222222222");
+        string testPeer = new('c', 64);
+
+        int chunkSize = DesktopResumeSourceVerifier.DefaultChunkSize; // 1 MiB
+        long totalBytes = (5L * chunkSize) + 777;
+        byte[] allData = RandomNumberGenerator.GetBytes((int)totalBytes);
+        var wholeDigest = new Sha256Digest(Convert.ToHexStringLower(SHA256.HashData(allData)));
+
+        int chunkCount = (int)((totalBytes + chunkSize - 1L) / chunkSize);
+        var chunkHashes = new List<string>(chunkCount);
+        for (int i = 0; i < chunkCount; i++)
+        {
+            int off = i * chunkSize;
+            int len = Math.Min(chunkSize, allData.Length - off);
+            chunkHashes.Add(Convert.ToHexStringLower(SHA256.HashData(allData.AsSpan(off, len))));
+        }
+
+        string merkleRoot = DesktopResumeStore.ComputeMerkleRootHex(chunkHashes);
+        var journal = await _store.InitializeReceiverAsync(
+            sessionId, itemId, "contiguous.bin", testPeer, totalBytes, chunkSize, merkleRoot);
+
+        // Write first 3 chunks through contiguous writer, forcing checkpoint at 2 MiB + final dispose checkpoint at 3 MiB.
+        await using (var writer = await _store.OpenReceiverStreamWriterAsync(
+            sessionId, itemId, expectedStartOffset: 0, checkpointIntervalBytes: 2L * chunkSize))
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                await writer.WriteChunkAsync(
+                    i,
+                    allData.AsMemory(i * chunkSize, chunkSize),
+                    precomputedSha256Hex: chunkHashes[i]);
+            }
+        }
+
+        // Simulate uncheckpointed partial tail written before an unexpected power loss / crash.
+        string payloadPartPath = Path.Combine(journal.StagingPath!, "payload.part");
+        Assert.True(File.Exists(payloadPartPath));
+        await using (var tailStream = new FileStream(payloadPartPath, FileMode.Append, FileAccess.Write, FileShare.None))
+        {
+            await tailStream.WriteAsync(new byte[12_345]);
+        }
+        Assert.Equal((3L * chunkSize) + 12_345, new FileInfo(payloadPartPath).Length);
+
+        // Reconcile from fresh store instance: must verify chunks and truncate tail back to exact 3 MiB boundary.
+        var restartedStore = new DesktopResumeStore(_testRoot, () => _clock);
+        var reconcile = await restartedStore.ReconcileReceiverAsync(
+            sessionId, itemId, testPeer, peerStillTrusted: true);
+        Assert.Equal(DesktopResumeValidationCode.Ready, reconcile.Code);
+        Assert.NotNull(reconcile.Journal);
+        Assert.Equal(3, reconcile.Journal.VerifiedChunks);
+        Assert.Equal(3L * chunkSize, reconcile.Journal.ContiguousByteOffset);
+        Assert.Equal(3L * chunkSize, new FileInfo(payloadPartPath).Length);
+
+        // Resume remaining chunks from offset = 3 MiB.
+        await using (var resumeWriter = await restartedStore.OpenReceiverStreamWriterAsync(
+            sessionId, itemId, expectedStartOffset: 3L * chunkSize))
+        {
+            for (int i = 3; i < chunkCount; i++)
+            {
+                int off = i * chunkSize;
+                int len = Math.Min(chunkSize, allData.Length - off);
+                await resumeWriter.WriteChunkAsync(i, allData.AsMemory(off, len));
+            }
+            await resumeWriter.FlushAndCheckpointAsync();
+        }
+
+        Directory.CreateDirectory(_testDestDir);
+        string destPath = Path.Combine(_testDestDir, "contiguous-final.bin");
+        bool assembled = await restartedStore.AssembleVerifiedReceiverAsync(
+            sessionId, itemId, wholeDigest, destPath);
+        Assert.True(assembled);
+        Assert.True(File.Exists(destPath));
+        Assert.Equal(allData, await File.ReadAllBytesAsync(destPath));
+        Assert.Null(await restartedStore.LoadAsync(sessionId, itemId));
+    }
 }

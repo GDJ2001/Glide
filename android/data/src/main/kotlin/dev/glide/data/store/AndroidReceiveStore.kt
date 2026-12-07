@@ -120,6 +120,162 @@ class AndroidReceiveStore(
         StagingHandle("staging-${itemId.value}")
     }
 
+    /**
+     * Prepares staging for finalizing a verified resumable item. When the full item is already held
+     * in resumable_staging chunks on disk, returns `(handle, consumeChunksInPlace = true)` when a
+     * full duplicate copy would exceed available space, provided at least [RESUME_ASSEMBLY_HEADROOM_BYTES]
+     * remains free for chunk-by-chunk consolidation.
+     */
+    suspend fun prepareResumeAssemblyStaging(
+        sessionId: SessionId,
+        itemId: ItemId,
+        expectedBytes: Long,
+        displayName: String,
+        mimeType: String,
+        relativePath: String? = null
+    ): Pair<StagingHandle, Boolean> = withContext(ioDispatcher) {
+        if (expectedBytes < 0 || expectedBytes > ProtocolLimits.MAX_ITEM_BYTES) {
+            throw ReceiveStoreException(
+                TransferFailure.LimitExceeded(
+                    "Item expected bytes ($expectedBytes) exceeds allowed limits"
+                )
+            )
+        }
+
+        val fullCopyFits = hasAvailableSpace(expectedBytes)
+        if (!fullCopyFits) {
+            val available = freeSpaceProvider(rootDir)
+            if (available < RESUME_ASSEMBLY_HEADROOM_BYTES) {
+                throw ReceiveStoreException(
+                    TransferFailure.InsufficientStorage(
+                        requiredBytes = RESUME_ASSEMBLY_HEADROOM_BYTES,
+                        availableBytes = available
+                    )
+                )
+            }
+        }
+
+        val stagingFileName = "${itemId.value}.part"
+        val stagingFile = File(stagingDir, stagingFileName)
+        val finalKey = UUID.randomUUID().toString()
+        if (stagingFile.exists()) {
+            stagingFile.delete()
+        }
+        stagingFile.createNewFile()
+
+        val sanitizedRelativePath = relativePath?.let { raw ->
+            dev.glide.core.folder.SafeRelativePath.parse(raw).getOrNull()?.normalizedPath
+        }
+
+        val entry = ReceiveJournalEntity(
+            itemId = itemId.value,
+            sessionId = sessionId.value,
+            stagingKey = stagingFileName,
+            finalKey = finalKey,
+            displayName = displayName,
+            mimeType = mimeType,
+            expectedBytes = expectedBytes,
+            verifiedDigest = null,
+            phase = JournalPhases.PREPARED,
+            updatedAtMs = clock(),
+            relativePath = sanitizedRelativePath
+        )
+        journalDao.insertOrUpdate(entry)
+
+        StagingHandle("staging-${itemId.value}") to !fullCopyFits
+    }
+
+    suspend fun stagingFileFor(handle: StagingHandle): File = withContext(ioDispatcher) {
+        val itemId = extractItemId(handle)
+        val entry = journalDao.getByItemId(itemId)
+            ?: throw ReceiveStoreException(
+                TransferFailure.DestinationUnavailable("Staging journal entry missing for handle $handle")
+            )
+        val stagingFile = File(stagingDir, entry.stagingKey)
+        if (!stagingFile.exists()) {
+            throw ReceiveStoreException(
+                TransferFailure.DestinationUnavailable("Staging file does not exist: ${entry.stagingKey}")
+            )
+        }
+        journalDao.updatePhase(itemId, JournalPhases.WRITING, clock())
+        stagingFile
+    }
+
+    /**
+     * Commits a private staging file whose contents were already cryptographically verified during
+     * chunk-by-chunk + whole-file assembly in [ResumableStagingStore.assembleVerifiedReceiverToStaging],
+     * avoiding a redundant multi-gigabyte disk pass.
+     */
+    suspend fun commitPreVerifiedStaging(
+        handle: StagingHandle,
+        verifiedDigest: Sha256Digest
+    ): CommittedFileHandle = withContext(ioDispatcher) {
+        val itemId = extractItemId(handle)
+        val entry = journalDao.getByItemId(itemId)
+            ?: throw ReceiveStoreException(
+                TransferFailure.DestinationUnavailable("Staging journal entry missing for handle $handle")
+            )
+
+        val stagingFile = File(stagingDir, entry.stagingKey)
+        val finalFile = File(receivedDir, entry.finalKey)
+
+        val existingCatalog = fileCatalogDao.getByFileKey(entry.finalKey)
+        if (finalFile.exists() && existingCatalog != null && existingCatalog.digest == verifiedDigest.value) {
+            journalDao.delete(itemId)
+            return@withContext CommittedFileHandle(entry.finalKey)
+        }
+
+        if (!stagingFile.exists()) {
+            throw ReceiveStoreException(
+                TransferFailure.DestinationUnavailable("Staging file missing for commit: ${entry.stagingKey}")
+            )
+        }
+
+        if (stagingFile.length() != entry.expectedBytes) {
+            stagingFile.delete()
+            journalDao.delete(itemId)
+            throw ReceiveStoreException(
+                TransferFailure.IntegrityMismatch(
+                    expected = verifiedDigest,
+                    actual = Sha256Digest("0".repeat(64))
+                )
+            )
+        }
+
+        journalDao.updateVerifiedDigest(
+            itemId = itemId,
+            phase = JournalPhases.COMMITTING,
+            digest = verifiedDigest.value,
+            updatedAtMs = clock()
+        )
+
+        val renamed = stagingFile.renameTo(finalFile)
+        if (!renamed) {
+            throw ReceiveStoreException(
+                TransferFailure.WriteFailure("Atomic file rename failed from ${stagingFile.name} to ${finalFile.name}")
+            )
+        }
+
+        val catalogRecord = ReceivedFileEntity(
+            fileKey = entry.finalKey,
+            originatingItemId = itemId,
+            displayName = entry.displayName,
+            mime = entry.mimeType,
+            length = entry.expectedBytes,
+            digest = verifiedDigest.value,
+            receivedAtMs = clock(),
+            relativePath = entry.relativePath
+        )
+        fileCatalogDao.insertOrUpdate(catalogRecord)
+        journalDao.delete(itemId)
+
+        CommittedFileHandle(entry.finalKey)
+    }
+
+    companion object {
+        internal const val RESUME_ASSEMBLY_HEADROOM_BYTES = 64L * 1024L * 1024L
+    }
+
     override suspend fun openStagingOutput(handle: StagingHandle): OutputStream = withContext(ioDispatcher) {
         val itemId = extractItemId(handle)
         val entry = journalDao.getByItemId(itemId)

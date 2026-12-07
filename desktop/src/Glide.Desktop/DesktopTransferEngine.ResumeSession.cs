@@ -31,6 +31,10 @@ public sealed partial class DesktopTransferEngine
             using var discoveryBudget = _timeoutPolicy.CreateTimeoutTokenSource(
                 _timeoutPolicy.TrustedCandidateBudget, cancellationToken);
             string failure = TrustedEndpointResolver.DeviceUnavailableMessage;
+            TimeSpan firstPassConnectTimeout = endpoints.Count > 1 &&
+                _timeoutPolicy.TcpConnectTimeout > TimeSpan.FromMilliseconds(1500)
+                    ? TimeSpan.FromMilliseconds(1500)
+                    : _timeoutPolicy.TcpConnectTimeout;
             foreach (var candidate in endpoints)
             {
                 var open = new Profile2Message.SessionOpen(SessionId.NewRandom().Value,
@@ -46,7 +50,7 @@ public sealed partial class DesktopTransferEngine
                 {
                     connection = await new TlsSocketClient().ConnectAsync(candidate.Endpoint.Address,
                         candidate.Endpoint.Port, null, discoveryBudget.Token,
-                        tcpConnectTimeout: _timeoutPolicy.TcpConnectTimeout,
+                        tcpConnectTimeout: firstPassConnectTimeout,
                         tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException
@@ -90,6 +94,15 @@ public sealed partial class DesktopTransferEngine
                     return await RunResumeBatchAsync(connection, open, stored, request.Local, peer,
                         interaction, localEndpointHostsTls: false, cancellationToken).ConfigureAwait(false);
                 }
+            }
+            if (await HasUnfinishedAcceptedBatchAsync(request.Local.ResumeStore, original, role).ConfigureAwait(false))
+            {
+                long retainedVerifiedBytes = stored.Manifest.Items.Take(stored.VerifiedCount).Sum(i => i.SizeBytes);
+                return DesktopTransferResult.PausedForResume(
+                    $"{failure} Transfer remains paused.",
+                    original.Value,
+                    stored.VerifiedCount,
+                    retainedVerifiedBytes);
             }
             return DesktopTransferResult.Failed(failure, TransferErrorCategory.Network);
         }
@@ -189,8 +202,14 @@ public sealed partial class DesktopTransferEngine
         var direction = ResumeDirection(role);
         interaction.OnPeerIdentified(direction, peer.DisplayName);
         interaction.OnPhase(direction, DesktopTransferPhase.Preparing);
-        await using var channel = new LanRecordChannel(connection.TransportStream,
-            lifetimeToken: token, abortTransport: connection.AbortTransport);
+        await using var channel = new LanRecordChannel(
+            connection.TransportStream,
+            coalesceWrites: _ioOptions.EnableCoalescedFraming,
+            coalesceBufferBytes: _ioOptions.WriteCoalesceBufferBytes,
+            maxCoalesceDelayMs: (int)Math.Max(1, _ioOptions.MaxWriteBatchDelay.TotalMilliseconds),
+            bufferPool: _bufferPool,
+            lifetimeToken: token,
+            abortTransport: connection.AbortTransport);
         var sequence = new DesktopControlSequence();
         using (var auth = _timeoutPolicy.CreateTimeoutTokenSource(_timeoutPolicy.MachineAuthTimeout, token))
         {
@@ -314,7 +333,7 @@ public sealed partial class DesktopTransferEngine
                     itemIndex, manifest.Items.Count));
                 if (sender)
                     await SendResumedItemAsync(channel, sequence, session, original, item,
-                        store, trust, peer, binding, caps, Progress, token).ConfigureAwait(false);
+                        store, trust, peer, binding, caps, interaction, Progress, token).ConfigureAwait(false);
                 else
                     await ReceiveResumedItemAsync(channel, sequence, session, original, item,
                         local, trust, peer, binding, caps, interaction, Progress, token).ConfigureAwait(false);
@@ -326,7 +345,8 @@ public sealed partial class DesktopTransferEngine
             {
                 await channel.WriteEnvelopeAsync(sequence.Create(MessageTypes.BatchEnd, session,
                     new JsonObject { ["batchId"] = manifest.BatchId }), token).ConfigureAwait(false);
-                var result = await sequence.ReadExpectedAsync(channel, MessageTypes.BatchResult, session, token)
+                var result = await sequence.ReadExpectedAsync(channel, MessageTypes.BatchResult, session, token,
+                        timeout: _timeoutPolicy.CalculateFinalizationDeadline(total))
                     .ConfigureAwait(false);
                 RequireExactString(result, "batchId", manifest.BatchId);
                 RequireExactLong(result, "verifiedCount", manifest.Items.Count);
@@ -335,13 +355,15 @@ public sealed partial class DesktopTransferEngine
             }
             else
             {
-                var end = await sequence.ReadExpectedAsync(channel, MessageTypes.BatchEnd, session, token).ConfigureAwait(false);
+                var end = await sequence.ReadExpectedAsync(channel, MessageTypes.BatchEnd, session, token,
+                    timeout: _timeoutPolicy.CalculateFinalizationDeadline(total)).ConfigureAwait(false);
                 RequireExactString(end, "batchId", manifest.BatchId);
                 await channel.WriteEnvelopeAsync(sequence.Create(MessageTypes.BatchResult, session, new JsonObject
                 {
                     ["batchId"] = manifest.BatchId, ["status"] = "completed", ["verifiedCount"] = manifest.Items.Count,
                     ["totalVerifiedBytes"] = total.ToString()
                 }), token).ConfigureAwait(false);
+                await store.PurgeOriginalSessionAsync(original, CancellationToken.None).ConfigureAwait(false);
             }
             return DesktopTransferResult.Completed("Transfer complete.", manifest.Items.Count, total);
         }

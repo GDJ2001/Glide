@@ -16,8 +16,8 @@ namespace Glide.Transport.Framing;
 /// </summary>
 public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
 {
-    public const int DefaultCoalesceBufferBytes = 256 * 1024;
-    public const int DefaultMaxCoalesceDelayMs = 5;
+    public const int DefaultCoalesceBufferBytes = 1024 * 1024;
+    public const int DefaultMaxCoalesceDelayMs = 2;
 
     private readonly Stream _stream;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -25,6 +25,7 @@ public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
     private readonly bool _coalesceWrites;
     private readonly int _coalesceBufferBytes;
     private readonly int _maxCoalesceDelayMs;
+    private readonly CancellationToken _lifetimeToken;
     private readonly CancellationTokenSource _channelCts;
     private readonly CancellationTokenRegistration _lifetimeRegistration;
     private readonly Action? _abortTransport;
@@ -52,6 +53,7 @@ public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         _bufferPool = bufferPool ?? TransferBufferPool.Shared;
         _abortTransport = abortTransport;
+        _lifetimeToken = lifetimeToken;
         _channelCts = lifetimeToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken)
             : new CancellationTokenSource();
@@ -147,15 +149,33 @@ public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
 
     private void ThrowIfWriteFaulted() => _writeFault?.Throw();
 
-    private async ValueTask AcquireWriteLockAsync(CancellationToken cancellationToken)
+    private ValueTask AcquireWriteLockAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
         ThrowIfWriteFaulted();
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_channelCts.Token, cancellationToken);
+        if (!cancellationToken.IsCancellationRequested &&
+            !_channelCts.IsCancellationRequested &&
+            _writeLock.Wait(0))
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        return AcquireWriteLockSlowAsync(cancellationToken);
+    }
+
+    private async ValueTask AcquireWriteLockSlowAsync(CancellationToken cancellationToken)
+    {
+        bool needsLinked = cancellationToken.CanBeCanceled &&
+            cancellationToken != _channelCts.Token &&
+            cancellationToken != _lifetimeToken;
+        using var linkedCts = needsLinked
+            ? CancellationTokenSource.CreateLinkedTokenSource(_channelCts.Token, cancellationToken)
+            : null;
+        CancellationToken waitToken = linkedCts?.Token ?? _channelCts.Token;
         try
         {
-            await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+            await _writeLock.WaitAsync(waitToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -185,14 +205,22 @@ public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
             return;
         }
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_channelCts.Token, cancellationToken);
-        using var abortReg = linkedCts.Token.Register(static state => ((LanRecordChannel)state!).CancelAndAbortTransport(), this);
+        bool needsLinked = cancellationToken.CanBeCanceled &&
+            cancellationToken != _channelCts.Token &&
+            cancellationToken != _lifetimeToken;
+        using var linkedCts = needsLinked
+            ? CancellationTokenSource.CreateLinkedTokenSource(_channelCts.Token, cancellationToken)
+            : null;
+        CancellationToken writeToken = linkedCts?.Token ?? _channelCts.Token;
+        using var abortReg = needsLinked || !cancellationToken.CanBeCanceled
+            ? (writeToken.CanBeCanceled ? writeToken.Register(static state => ((LanRecordChannel)state!).CancelAndAbortTransport(), this) : default)
+            : default;
         try
         {
-            await _stream.WriteAsync(_writeBuffer.AsMemory(0, pending), linkedCts.Token).ConfigureAwait(false);
+            await _stream.WriteAsync(_writeBuffer.AsMemory(0, pending), writeToken).ConfigureAwait(false);
             if (flushUnderlyingStream)
             {
-                await _stream.FlushAsync(linkedCts.Token).ConfigureAwait(false);
+                await _stream.FlushAsync(writeToken).ConfigureAwait(false);
             }
             _pendingWriteBytes = 0;
         }
@@ -287,11 +315,39 @@ public sealed class LanRecordChannel : IAsyncDisposable, IDisposable
     /// Reads the next LanRecord using pooled payload buffers for DATA records (<see cref="LanRecord.OwnedData"/>)
     /// and zero-allocation UUID matching when <paramref name="expectedBulkRef"/> is supplied.
     /// </summary>
-    public async ValueTask<LanRecord?> ReadOwnedRecordAsync(
+    public ValueTask<LanRecord?> ReadOwnedRecordAsync(
         BulkRef? expectedBulkRef = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadOwnedRecordAsync(expectedBulkRef, cancellationToken, callerHandlesTransportAbort: false);
+
+    /// <summary>
+    /// Reads the next LanRecord using pooled payload buffers for DATA records (<see cref="LanRecord.OwnedData"/>).
+    /// When <paramref name="callerHandlesTransportAbort"/> is true, skips per-record linked CTS and callback
+    /// registration because the caller already tied transport abort to the item stream lifetime.
+    /// </summary>
+    public async ValueTask<LanRecord?> ReadOwnedRecordAsync(
+        BulkRef? expectedBulkRef,
+        CancellationToken cancellationToken,
+        bool callerHandlesTransportAbort)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
+        if (callerHandlesTransportAbort)
+        {
+            _channelCts.Token.ThrowIfCancellationRequested();
+            try
+            {
+                return await LanRecordCodec.ReadOwnedRecordAsync(_stream, _bufferPool, expectedBulkRef, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+            {
+                throw new OperationCanceledException("Channel read cancelled.", ex, cancellationToken);
+            }
+            catch (Exception ex) when (_channelCts.IsCancellationRequested && ex is not OperationCanceledException)
+            {
+                throw new OperationCanceledException("Channel read aborted.", ex, _channelCts.Token);
+            }
+        }
+
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_channelCts.Token, cancellationToken);
         using var abortReg = cancellationToken.CanBeCanceled
             ? cancellationToken.Register(static state => ((LanRecordChannel)state!).CancelAndAbortTransport(), this)

@@ -29,6 +29,7 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
     public bool IsEmpty => !HasTransfer;
     public bool IsResumable => _snapshot.IsResumable || IsPaused;
     public string? PausedSessionId => _snapshot.ResumableSessionId;
+    public string? ActiveOrPausedSessionId => IsActiveOrPaused ? _snapshot.ResumableSessionId : null;
     public bool CanStop => _snapshot.Phase == DesktopTransferPhase.Transferring && _snapshot.IsResumable;
     public bool CanResume => IsPaused && !string.IsNullOrEmpty(PausedSessionId);
     public bool ShowStopResumeButton => CanStop || CanResume;

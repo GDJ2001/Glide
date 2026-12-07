@@ -2,16 +2,16 @@ namespace Glide.Desktop;
 
 /// <summary>
 /// Bounded I/O and pipeline configuration for <see cref="DesktopTransferEngine"/>.
-/// Defaults implement the 1 Gbps streaming contract: 16 buffers of ~64 KiB per active queue,
-/// 8 MiB process-wide application buffer cap, and 256 KiB / 5 ms write coalescing.
+/// Defaults are tuned for sustained 1 Gbps+ LAN throughput: 64 buffers (~4 MiB) per stage queue,
+/// 32 MiB process-wide application buffer cap, and 1 MiB / 2 ms write coalescing.
 /// </summary>
 public sealed record DesktopTransferIoOptions
 {
     public const int DefaultChunkBufferBytes = 65_520;
-    public const int DefaultQueueBufferCount = 16;
-    public const long DefaultMaxProcessTransferBufferBytes = 8L * 1024 * 1024; // 8 MiB
-    public const int DefaultWriteCoalesceBufferBytes = 256 * 1024; // 256 KiB
-    public static readonly TimeSpan DefaultMaxWriteBatchDelay = TimeSpan.FromMilliseconds(5);
+    public const int DefaultQueueBufferCount = 64;
+    public const long DefaultMaxProcessTransferBufferBytes = 32L * 1024 * 1024; // 32 MiB
+    public const int DefaultWriteCoalesceBufferBytes = 1024 * 1024; // 1 MiB
+    public static readonly TimeSpan DefaultMaxWriteBatchDelay = TimeSpan.FromMilliseconds(2);
 
     public static DesktopTransferIoOptions Default { get; } = new();
 

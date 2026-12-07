@@ -1243,7 +1243,24 @@ class TransferCoordinator(
         startCurrentResumeItem()
     }
 
-    private fun setResumePosition(index: Int) {
+    private fun isResumableBatchActive(): Boolean =
+        originalResumableSessionId != null && !_state.value.isTerminal
+
+    private fun Throwable.isOutOfSpaceError(): Boolean {
+        var cur: Throwable? = this
+        while (cur != null) {
+            val msg = cur.message
+            if (msg != null && (msg.contains("ENOSPC", ignoreCase = true) ||
+                    msg.contains("No space left on device", ignoreCase = true))
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private suspend fun setResumePosition(index: Int) {
         val resume = checkNotNull(resumeBatch)
         val peer = checkNotNull(authenticatedPeerFingerprintHex)
         resumeBatchIndex = index
@@ -1259,19 +1276,22 @@ class TransferCoordinator(
         lastResumeProgressNanos = 0L
         _resumeReconnectState.value = ResumeReconnectState.Idle
         val batch = resume.manifest.asTransferBatch()
-        _state.value = _state.value.copy(
-            batch = batch,
-            phase = if (item == null) SessionPhase.AwaitingReceipt else SessionPhase.TransferringItem,
-            currentItemIndex = index.coerceAtMost(batch.items.lastIndex),
-            itemStates = batch.items.mapIndexed { position, offered ->
-                offered.id to ItemTransferState(
-                    offered,
-                    phase = if (position < index) ItemPhase.Verified else ItemPhase.Queued,
-                    transferredBytes = if (position < index) offered.sizeBytes else 0,
-                    actualDigest = if (position < index) offered.digest else null
-                )
-            }.toMap()
-        )
+        mutex.withLock {
+            if (_state.value.isTerminal) return
+            _state.value = _state.value.copy(
+                batch = batch,
+                phase = if (item == null) SessionPhase.AwaitingReceipt else SessionPhase.TransferringItem,
+                currentItemIndex = index.coerceAtMost(batch.items.lastIndex),
+                itemStates = batch.items.mapIndexed { position, offered ->
+                    offered.id to ItemTransferState(
+                        offered,
+                        phase = if (position < index) ItemPhase.Verified else ItemPhase.Queued,
+                        transferredBytes = if (position < index) offered.sizeBytes else 0,
+                        actualDigest = if (position < index) offered.digest else null
+                    )
+                }.toMap()
+            )
+        }
     }
 
     private fun ResumeBatchManifest.asTransferBatch(): TransferBatch = TransferBatch(batchId, items.map {
@@ -1330,6 +1350,7 @@ class TransferCoordinator(
             check(ProtocolCodec.decodeBody<BatchEndBody>(envelope).batchId == manifest.batchId)
             sendHandshakeControl(MessageTypes.BATCH_RESULT, ProtocolCodec.encodeBody(
                 BatchResultBody(manifest.batchId, "completed", manifest.items.size, total.toString())))
+            purgeAcceptedResumeBatch?.invoke(manifest.sessionId)
         }
         try {
             if (sessionHistoryRecorded) {
@@ -2419,29 +2440,52 @@ class TransferCoordinator(
                         "Resumed payload byte count differed from accepted remaining size"
                     )
                 }
+                if (resumeBatch != null) {
+                    mutex.withLock {
+                        val current = _state.value
+                        val curItem = current.currentItemState
+                        if (!current.isTerminal && curItem != null && curItem.item.id == accepted.itemId) {
+                            _state.value = current.copy(
+                                phase = SessionPhase.VerifyingItem,
+                                itemStates = current.itemStates + (
+                                    accepted.itemId to curItem.copy(
+                                        transferredBytes = accepted.totalSizeBytes,
+                                        phase = ItemPhase.Verifying
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
             } catch (
                 error: Exception
             ) {
+                val isSourceReadFailure =
+                    error is java.io.FileNotFoundException ||
+                        error.message == "Resumed payload byte count differed from accepted remaining size"
+                val code =
+                    if (isSourceReadFailure) WireErrorCodes.READ_FAILURE
+                    else WireErrorCodes.TRANSFER_INTERRUPTED
                 _resumeReconnectState.value =
-                    ResumeReconnectState
-                        .Failed(
-                            WireErrorCodes
-                                .READ_FAILURE
-                        )
-                if (!_state.value
-                        .isTerminal
-                ) {
-                    dispatch(
-                        ReducerEvent
-                            .TransportFailure(
-                                TransferFailure
-                                    .ReadFailure(
-                                        "Resumed source stream failed: " +
-                                            (error.message
-                                                ?: "unknown")
-                                    ),
-                                clock()
+                    ResumeReconnectState.Failed(code)
+                if (!_state.value.isTerminal) {
+                    val failure =
+                        if (isSourceReadFailure) {
+                            TransferFailure.ReadFailure(
+                                "Resumed source stream failed: " + (error.message ?: "unknown")
                             )
+                        } else {
+                            TransferFailure.TransferInterrupted(
+                                "Resumed transfer interrupted: " + (error.message ?: "connection closed")
+                            )
+                        }
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            failure,
+                            clock()
+                        )
                     )
                 }
             } finally {
@@ -2496,13 +2540,31 @@ class TransferCoordinator(
         if (result.status ==
             "failed"
         ) {
+            val code =
+                result.code
+                    ?: WireErrorCodes
+                        .INTEGRITY_MISMATCH
             _resumeReconnectState.value =
                 ResumeReconnectState
-                    .Failed(
-                        result.code
-                            ?: WireErrorCodes
-                                .INTEGRITY_MISMATCH
-                    )
+                    .Failed(code)
+            if (resumeBatch != null && !_state.value.isTerminal) {
+                val failure = when (code) {
+                    WireErrorCodes.INSUFFICIENT_STORAGE ->
+                        TransferFailure.InsufficientStorage(accepted.totalSizeBytes, 0L)
+                    WireErrorCodes.WRITE_FAILURE,
+                    WireErrorCodes.DESTINATION_UNAVAILABLE ->
+                        TransferFailure.WriteFailure("Receiver could not save the resumed file ($code)")
+                    WireErrorCodes.TRANSFER_INTERRUPTED,
+                    WireErrorCodes.PEER_LOST ->
+                        TransferFailure.TransferInterrupted("Resumed transfer was interrupted")
+                    else ->
+                        TransferFailure.IntegrityMismatch(
+                            Sha256Digest(accepted.wholeFileSha256Hex),
+                            Sha256Digest("0".repeat(64))
+                        )
+                }
+                dispatch(ReducerEvent.TransportFailure(failure, clock()))
+            }
             return
         }
 
@@ -2616,7 +2678,7 @@ class TransferCoordinator(
                 }
 
                 is ReducerEffect.NotifyTerminalOutcome -> {
-                    if (resumeBatch == null && role == DeviceRole.Sender &&
+                    if (resumeBatch == null &&
                         effect.phase == SessionPhase.Completed && isTrueResumeNegotiated()) {
                         try {
                             purgeAcceptedResumeBatch?.invoke(sessionId)
@@ -2684,10 +2746,16 @@ class TransferCoordinator(
                 val digest = hashingStream.sha256Digest
                 sampler.onComplete(actualBytes)
                 dispatch(ReducerEvent.StreamEof(itemId, actualBytes, digest, clock()))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!_state.value.isTerminal) {
-                    val failure = when (e) {
-                        is java.io.EOFException, is java.io.IOException, is IllegalStateException ->
+                    val failure = when {
+                        e is java.io.FileNotFoundException ->
+                            TransferFailure.SourceUnavailable("Source file unavailable: ${e.message}")
+                        isResumableBatchActive() && (e is java.io.IOException || e is java.io.EOFException) ->
+                            TransferFailure.TransferInterrupted("Transfer interrupted: ${e.message}")
+                        e is java.io.EOFException || e is java.io.IOException || e is IllegalStateException ->
                             TransferFailure.ReadFailure("Stream read failed: ${e.message}")
                         else ->
                             TransferFailure.TransferInterrupted("Stream transfer failed: ${e.message}")
@@ -3341,6 +3409,8 @@ class TransferCoordinator(
                             }
                     sampler.onComplete(hashResult.sizeBytes)
                     dispatch(ReducerEvent.StreamEof(curItem.item.id, hashResult.sizeBytes, hashResult.digest, clock()))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (
                     e: ResumeJournalException
                 ) {
@@ -3356,12 +3426,14 @@ class TransferCoordinator(
                 } catch (e: IllegalStateException) {
                     dispatch(ReducerEvent.TransportFailure(TransferFailure.LimitExceeded("Receive stream limit exceeded: ${e.message}"), clock()))
                 } catch (e: Exception) {
-                    val isEnospc = e.message?.contains("ENOSPC", ignoreCase = true) == true ||
-                        e.message?.contains("No space left on device", ignoreCase = true) == true
-                    val failure = if (isEnospc) {
-                        TransferFailure.InsufficientStorage(curItem.item.sizeBytes, 0L)
-                    } else {
-                        TransferFailure.WriteFailure("Receive stream failed: ${e.message}")
+                    val failure = when {
+                        e is dev.glide.core.ports.ReceiveStoreException -> e.failure
+                        e.isOutOfSpaceError() ->
+                            TransferFailure.InsufficientStorage(curItem.item.sizeBytes, 0L)
+                        isResumableBatchActive() && e is java.io.IOException ->
+                            TransferFailure.TransferInterrupted("Receive stream interrupted: ${e.message}")
+                        else ->
+                            TransferFailure.WriteFailure("Receive stream failed: ${e.message}")
                     }
                     dispatch(ReducerEvent.TransportFailure(failure, clock()))
                 } finally {
@@ -3425,40 +3497,109 @@ class TransferCoordinator(
                 )
 
         try {
-            reportResumedBytes(accepted.itemId, accepted.startByteOffset, force = true)
-            StreamHasher
-                .copyAndHashWithChunks(
-                    inputStream =
-                        incoming.stream,
-                    outputStream = null,
-                    expectedBytes =
-                        remaining,
-                    chunkSize =
-                        start.chunkSize,
-                    startChunkIndex =
-                        start.startChunkIndex,
-                    onChunk = {
-                        chunkIndex,
-                        chunkData ->
-                        val recorded =
-                            recorder(
-                                accepted
-                                    .originalSessionId,
-                                accepted.itemId,
-                                chunkIndex,
-                                chunkData
-                            )
-                        if (!recorded) {
-                            throw ResumeJournalException(
-                                "Resume chunk could not atomically advance the durable journal"
-                            )
+            try {
+                reportResumedBytes(accepted.itemId, accepted.startByteOffset, force = true)
+                StreamHasher
+                    .copyAndHashWithChunks(
+                        inputStream =
+                            incoming.stream,
+                        outputStream = null,
+                        expectedBytes =
+                            remaining,
+                        chunkSize =
+                            start.chunkSize,
+                        startChunkIndex =
+                            start.startChunkIndex,
+                        onChunk = {
+                            chunkIndex,
+                            chunkData ->
+                            val recorded =
+                                recorder(
+                                    accepted
+                                        .originalSessionId,
+                                    accepted.itemId,
+                                    chunkIndex,
+                                    chunkData
+                                )
+                            if (!recorded) {
+                                throw ResumeJournalException(
+                                    "Resume chunk could not atomically advance the durable journal"
+                                )
+                            }
+                            reportResumedBytes(accepted.itemId, chunkIndex * start.chunkSize + chunkData.size)
                         }
-                        reportResumedBytes(accepted.itemId, chunkIndex * start.chunkSize + chunkData.size)
-                    }
+                    )
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: ResumeJournalException) {
+                val result = ResumeResultDto(
+                    profile = dev.glide.core.protocol.IdentityResumeTranscript.RESUME_PROFILE,
+                    requestMessageId = accepted.requestMessageId,
+                    originalSessionId = accepted.originalSessionId.value,
+                    itemId = accepted.itemId.value,
+                    status = "failed",
+                    code = WireErrorCodes.WRITE_FAILURE
                 )
+                try {
+                    sendHandshakeControl(MessageTypes.RESUME_RESULT, ProtocolCodec.encodeBody(result))
+                } catch (_: Exception) {
+                }
+                _resumeReconnectState.value = ResumeReconnectState.Failed(WireErrorCodes.WRITE_FAILURE)
+                if (resumeBatch != null && !_state.value.isTerminal) {
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            TransferFailure.WriteFailure("Resume journal failed: ${error.message}"),
+                            clock()
+                        )
+                    )
+                }
+                return
+            } catch (error: Exception) {
+                if (error.isOutOfSpaceError()) {
+                    val result = ResumeResultDto(
+                        profile = dev.glide.core.protocol.IdentityResumeTranscript.RESUME_PROFILE,
+                        requestMessageId = accepted.requestMessageId,
+                        originalSessionId = accepted.originalSessionId.value,
+                        itemId = accepted.itemId.value,
+                        status = "failed",
+                        code = WireErrorCodes.INSUFFICIENT_STORAGE
+                    )
+                    try {
+                        sendHandshakeControl(MessageTypes.RESUME_RESULT, ProtocolCodec.encodeBody(result))
+                    } catch (_: Exception) {
+                    }
+                    _resumeReconnectState.value = ResumeReconnectState.Failed(WireErrorCodes.INSUFFICIENT_STORAGE)
+                    if (resumeBatch != null && !_state.value.isTerminal) {
+                        dispatch(
+                            ReducerEvent.TransportFailure(
+                                TransferFailure.InsufficientStorage(accepted.totalSizeBytes, 0L),
+                                clock()
+                            )
+                        )
+                    }
+                    return
+                }
+                _resumeReconnectState.value = ResumeReconnectState.Failed(WireErrorCodes.TRANSFER_INTERRUPTED)
+                if (resumeBatch != null && !_state.value.isTerminal) {
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            TransferFailure.TransferInterrupted(
+                                "Resumed receive interrupted: ${error.message ?: "connection closed"}"
+                            ),
+                            clock()
+                        )
+                    )
+                }
+                return
+            }
 
-            if (resumeBatch != null)
-                _state.value = _state.value.copy(phase = SessionPhase.VerifyingItem)
+            if (resumeBatch != null) {
+                mutex.withLock {
+                    if (!_state.value.isTerminal) {
+                        _state.value = _state.value.copy(phase = SessionPhase.VerifyingItem)
+                    }
+                }
+            }
             val committed =
                 finalizer(
                     sessionId,
@@ -3539,9 +3680,24 @@ class TransferCoordinator(
                             start
                                 .wholeFileSha256Hex
                     )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (
             error: Exception
         ) {
+            val (code, mappedFailure) = when {
+                error is dev.glide.core.ports.ReceiveStoreException ->
+                    error.failure.code to error.failure
+                error.isOutOfSpaceError() ->
+                    WireErrorCodes.INSUFFICIENT_STORAGE to TransferFailure.InsufficientStorage(accepted.totalSizeBytes, 0L)
+                error is java.io.IOException ->
+                    WireErrorCodes.WRITE_FAILURE to TransferFailure.WriteFailure("Could not finalize resumed item: ${error.message ?: "storage error"}")
+                else ->
+                    WireErrorCodes.INTEGRITY_MISMATCH to TransferFailure.IntegrityMismatch(
+                        Sha256Digest(start.wholeFileSha256Hex),
+                        Sha256Digest("0".repeat(64))
+                    )
+            }
             val result =
                 ResumeResultDto(
                     profile =
@@ -3558,9 +3714,7 @@ class TransferCoordinator(
                     itemId =
                         accepted.itemId.value,
                     status = "failed",
-                    code =
-                        WireErrorCodes
-                            .INTEGRITY_MISMATCH
+                    code = code
                 )
             try {
                 sendHandshakeControl(
@@ -3574,10 +3728,10 @@ class TransferCoordinator(
 
             _resumeReconnectState.value =
                 ResumeReconnectState
-                    .Failed(
-                        WireErrorCodes
-                            .INTEGRITY_MISMATCH
-                    )
+                    .Failed(code)
+            if (resumeBatch != null && !_state.value.isTerminal) {
+                dispatch(ReducerEvent.TransportFailure(mappedFailure, clock()))
+            }
         } finally {
             try {
                 incoming.stream.close()
