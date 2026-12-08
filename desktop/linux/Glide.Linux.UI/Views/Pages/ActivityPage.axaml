@@ -36,16 +36,24 @@
             <TextBlock Text="{Binding Transfer.Title}" Classes="h3" VerticalAlignment="Center" />
           </StackPanel>
 
-          <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Transfer.RateText}"
-                     FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimaryBrush}"
-                     VerticalAlignment="Center" />
+          <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <TextBlock Text="{Binding Transfer.RateText}"
+                       FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimaryBrush}"
+                       VerticalAlignment="Center" />
+            <Border Background="{DynamicResource SurfaceRaisedBrush}"
+                    CornerRadius="6" Padding="7,2" VerticalAlignment="Center"
+                    IsVisible="{Binding Transfer.HasRemainingTime}">
+              <TextBlock Text="{Binding Transfer.RemainingTimeText}"
+                         Classes="small" VerticalAlignment="Center" />
+            </Border>
+          </StackPanel>
 
           <ProgressBar Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
                        Value="{Binding Transfer.Progress}" IsIndeterminate="{Binding Transfer.IsIndeterminate}" Maximum="100"
                        Height="8" Margin="0,12" CornerRadius="4" />
 
           <StackPanel Grid.Row="2" Grid.Column="0" Spacing="2">
-            <TextBlock Text="{Binding Transfer.PhaseText}" Classes="secondary" />
+            <TextBlock Text="{Binding Transfer.PhaseWithElapsedText}" Classes="secondary" />
             <TextBlock Text="{Binding Transfer.CurrentFile}" Classes="body" FontWeight="Medium"
                        TextTrimming="CharacterEllipsis" />
             <TextBlock Text="{Binding Transfer.BytesText}" Classes="muted" />

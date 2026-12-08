@@ -15,9 +15,10 @@
         <Ellipse Classes="status-dot active" VerticalAlignment="Center" />
         <TextBlock Text="{Binding Transfer.Title}" FontWeight="SemiBold" Classes="body" VerticalAlignment="Center" />
       </StackPanel>
-      <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Transfer.RateText}"
+      <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Transfer.RateAndEtaText}"
                  FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimaryBrush}"
-                 VerticalAlignment="Center" />
+                 VerticalAlignment="Center"
+                 IsVisible="{Binding Transfer.HasRateAndEta}" />
 
       <!-- Progress Bar -->
       <ProgressBar Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"

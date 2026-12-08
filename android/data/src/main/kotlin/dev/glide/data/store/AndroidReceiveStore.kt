@@ -18,11 +18,14 @@ import dev.glide.data.source.StreamHasher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Production implementation of [ReceiveStore] port from :transfer-core.
@@ -42,6 +45,7 @@ class AndroidReceiveStore(
 
     val stagingDir: File = File(rootDir, "receiving")
     val receivedDir: File = File(rootDir, "received")
+    private val verifiedStagingDigests = ConcurrentHashMap<StagingHandle, Sha256Digest>()
 
     init {
         if (!stagingDir.exists()) stagingDir.mkdirs()
@@ -274,6 +278,7 @@ class AndroidReceiveStore(
 
     companion object {
         internal const val RESUME_ASSEMBLY_HEADROOM_BYTES = 64L * 1024L * 1024L
+        internal const val STAGING_IO_BUFFER_BYTES = 1024 * 1024 // 1 MiB staging stream buffer
     }
 
     override suspend fun openStagingOutput(handle: StagingHandle): OutputStream = withContext(ioDispatcher) {
@@ -291,13 +296,26 @@ class AndroidReceiveStore(
         }
 
         journalDao.updatePhase(itemId, JournalPhases.WRITING, clock())
-        java.io.BufferedOutputStream(FileOutputStream(stagingFile), 64 * 1024)
+        BufferedOutputStream(FileOutputStream(stagingFile), STAGING_IO_BUFFER_BYTES)
+    }
+
+    override fun recordVerifiedStagingDigest(handle: StagingHandle, digest: Sha256Digest) {
+        verifiedStagingDigests[handle] = digest
     }
 
     override suspend fun commitVerified(
         handle: StagingHandle,
         digest: Sha256Digest
     ): CommittedFileHandle = withContext(ioDispatcher) {
+        val preVerified = verifiedStagingDigests.remove(handle)
+        if (preVerified == digest) {
+            val itemId = extractItemId(handle)
+            val entry = journalDao.getByItemId(itemId)
+            val stagingFile = entry?.let { File(stagingDir, it.stagingKey) }
+            if (entry != null && stagingFile != null && stagingFile.exists() && stagingFile.length() == entry.expectedBytes) {
+                return@withContext commitPreVerifiedStaging(handle, digest)
+            }
+        }
         val itemId = extractItemId(handle)
         val entry = journalDao.getByItemId(itemId)
             ?: throw ReceiveStoreException(
@@ -334,7 +352,7 @@ class AndroidReceiveStore(
 
         // Verify SHA-256 digest directly from on-disk staged bytes
         val hashResult = StreamHasher.hashStream(
-            inputStream = FileInputStream(stagingFile),
+            inputStream = BufferedInputStream(FileInputStream(stagingFile), STAGING_IO_BUFFER_BYTES),
             expectedBytes = entry.expectedBytes
         )
 
@@ -400,6 +418,7 @@ class AndroidReceiveStore(
     }
 
     override suspend fun discardStaging(handle: StagingHandle) = withContext(ioDispatcher) {
+        verifiedStagingDigests.remove(handle)
         val itemId = extractItemId(handle)
         val entry = journalDao.getByItemId(itemId)
         if (entry != null) {

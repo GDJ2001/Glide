@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using Glide.Desktop.Services;
 
 namespace Glide.Desktop;
 
@@ -14,6 +15,9 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
     private double _progress;
     private string _bytes = "";
     private string _rate = "";
+    private string _remainingTime = "";
+    private string _elapsedTime = "";
+    private bool _isStalled;
     private string? _receivedFolder;
     private int _itemIndex = 1;
     private int _itemCount = 1;
@@ -59,6 +63,20 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
     public double Progress => _progress;
     public string BytesText => _bytes;
     public string RateText => _rate;
+    public string RemainingTimeText => _remainingTime;
+    public string ElapsedTimeText => _elapsedTime;
+    public bool IsStalled => _isStalled;
+    public bool HasRemainingTime => !string.IsNullOrEmpty(_remainingTime);
+    public bool HasElapsedTime => !string.IsNullOrEmpty(_elapsedTime);
+    public string PhaseWithElapsedText =>
+        !string.IsNullOrEmpty(_elapsedTime) && _snapshot.Phase == DesktopTransferPhase.Transferring
+            ? $"{PhaseText} · Elapsed {_elapsedTime}"
+            : PhaseText;
+    public string RateAndEtaText =>
+        _snapshot.Phase == DesktopTransferPhase.Transferring
+            ? DesktopTransferRateCalculator.FormatRateAndEta(_rate, _remainingTime, _isStalled)
+            : "";
+    public bool HasRateAndEta => !string.IsNullOrEmpty(RateAndEtaText);
     public bool IsSuccess => _snapshot.Result?.Success == true;
     public bool IsFailure => HasResult && !IsSuccess && !_snapshot.Result!.Cancelled &&
         _snapshot.Result.ErrorCategory != TransferErrorCategory.UserRejected;
@@ -75,7 +93,7 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
         _snapshot.Result!.VerifiedCount > 0 && !string.IsNullOrWhiteSpace(_receivedFolder);
     public string? ReceivedFolder => _receivedFolder;
     public string ResultSummary => !HasResult ? "" : _snapshot.Result!.Success
-        ? $"{_snapshot.Result.VerifiedCount} file(s) verified · {FormatBytes(_snapshot.Result.VerifiedBytes)}"
+        ? FormatSuccessSummary(_snapshot.Result)
         : _snapshot.Result.Cancelled ? "The transfer was cancelled."
         : _snapshot.Result.ErrorCategory == TransferErrorCategory.UserRejected ? "The file offer was declined."
         : _snapshot.Result.ErrorCategory switch
@@ -106,7 +124,8 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
             }
             _runId = snapshot.RunId;
             _navigated = false;
-            _currentFile = _bytes = _rate = "";
+            _currentFile = _bytes = _rate = _remainingTime = _elapsedTime = "";
+            _isStalled = false;
             _progress = 0;
             _itemIndex = 1;
             _itemCount = 1;
@@ -119,7 +138,11 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
             _verifiedCount = pausedResult.VerifiedCount;
         }
         if (snapshot.Phase is DesktopTransferPhase.Paused or DesktopTransferPhase.Verifying or DesktopTransferPhase.Saving or DesktopTransferPhase.WaitingForConfirmation)
+        {
             _rate = "";
+            _remainingTime = "";
+            _isStalled = false;
+        }
         if (IsSuccess) _progress = 100;
         bool navigate = !_navigated && (snapshot.Phase == DesktopTransferPhase.Transferring ||
             (navigateOnPreparation && snapshot.Phase == DesktopTransferPhase.Preparing));
@@ -139,7 +162,19 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
                 _itemCount = Math.Max(1, p.Progress.ItemCount);
                 _progress = p.Progress.Fraction * 100;
                 _bytes = p.TransferredBytesText;
-                _rate = _snapshot.Phase == DesktopTransferPhase.Transferring ? p.RateText : "";
+                _elapsedTime = p.ElapsedTimeText;
+                if (_snapshot.Phase == DesktopTransferPhase.Transferring)
+                {
+                    _isStalled = p.IsStalled;
+                    _rate = p.IsStalled ? "Stalled" : p.RateText;
+                    _remainingTime = p.IsStalled ? "—" : p.RemainingTimeText;
+                }
+                else
+                {
+                    _isStalled = false;
+                    _rate = "";
+                    _remainingTime = "";
+                }
                 break;
             case TransferEvent.ItemStatusChanged item: _currentFile = item.ItemName; break;
         }
@@ -151,6 +186,19 @@ public sealed class DesktopTransferPresentation : INotifyPropertyChanged
         Changed();
     }
     private void Changed() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+    private static string FormatSuccessSummary(DesktopTransferResult result)
+    {
+        string baseText = $"{result.VerifiedCount} file(s) verified · {FormatBytes(result.VerifiedBytes)}";
+        if (result.ElapsedDuration is { TotalSeconds: > 0 } duration)
+        {
+            string durText = DesktopTransferRateCalculator.FormatDuration(duration);
+            string avgText = result.AverageBytesPerSecond > 0
+                ? $" ({DesktopTransferRateCalculator.FormatRate(result.AverageBytesPerSecond)} avg)"
+                : "";
+            return $"{baseText} · {durText}{avgText}";
+        }
+        return baseText;
+    }
     private static string ResultTitle(DesktopTransferResult result) => result.Success ? "Transfer complete" :
         result.Cancelled ? "Transfer cancelled" : result.ErrorCategory == TransferErrorCategory.UserRejected
             ? "Transfer declined" : "Transfer failed";

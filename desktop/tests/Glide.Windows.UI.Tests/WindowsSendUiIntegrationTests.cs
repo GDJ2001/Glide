@@ -178,7 +178,13 @@ public sealed class WindowsSendUiIntegrationTests
                 viewModel.Transfer.ApplyEvent(new TransferEvent.ProgressUpdated(
                     new DesktopTransferProgress(DesktopTransferDirection.Send,
                         "Test desktop", "large-file.bin", 6, 65),
-                    1, "1 B/s", "6 B / 65 B"));
+                    1, "1 B/s", "6 B / 65 B",
+                    TimeSpan.FromSeconds(59), "~59s left",
+                    TimeSpan.FromSeconds(6), "6s",
+                    IsStalled: false));
+                Assert.Equal("~59s left", viewModel.Transfer.RemainingTimeText);
+                Assert.Equal("1 B/s · ~59s left", viewModel.Transfer.RateAndEtaText);
+                Assert.Equal("Transferring… · Elapsed 6s", viewModel.Transfer.PhaseWithElapsedText);
                 PumpDispatcherUntil(() => progressBar.Visibility == Visibility.Visible &&
                     progressBar.ActualWidth > 0, TimeSpan.FromSeconds(3), window);
                 Assert.True(progressBar.ActualWidth > 0,

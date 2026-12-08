@@ -3,12 +3,15 @@ package dev.glide.app.service
 import dev.glide.app.transfer.ActiveSessionTracker
 import dev.glide.app.ui.transfer.TransferUiState
 import dev.glide.app.ui.transfer.toUiState
+import dev.glide.core.coordinator.SessionPhase
 import dev.glide.core.coordinator.TransferCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -83,27 +86,51 @@ object TransferSessionManager {
         statePresenter.reset()
 
         activeJob = scope.launch {
-            coordinator.state.collect { sessionState ->
-                val committedKeys = coordinator.committedItemFiles.mapKeys { it.key.value }.mapValues { it.value.value }
-                val nextUiState = statePresenter.present(
-                    sessionState = sessionState,
-                    peerDisplayName = peerDisplayName,
-                    committedFileKey = coordinator.lastCommittedFileHandle?.value,
-                    committedItemKeys = committedKeys,
-                    current = _uiState.value
-                )
-                if (nextUiState != null) _uiState.value = nextUiState
+            var timingTickerJob: kotlinx.coroutines.Job? = null
+            try {
+                coordinator.state.collect { sessionState ->
+                    val committedKeys = coordinator.committedItemFiles.mapKeys { it.key.value }.mapValues { it.value.value }
+                    val nextUiState = statePresenter.present(
+                        sessionState = sessionState,
+                        peerDisplayName = peerDisplayName,
+                        committedFileKey = coordinator.lastCommittedFileHandle?.value,
+                        committedItemKeys = committedKeys,
+                        current = _uiState.value
+                    )
+                    if (nextUiState != null) _uiState.value = nextUiState
 
-                val isActive = !sessionState.phase.isTerminal
-                ActiveSessionTracker.setSessionActive(coordinator.sessionId.value, isActive)
+                    if (sessionState.phase == SessionPhase.TransferringItem) {
+                        if (timingTickerJob == null || timingTickerJob?.isActive != true) {
+                            timingTickerJob = launch {
+                                while (isActive) {
+                                    delay(1000L)
+                                    val ticked = statePresenter.tick(_uiState.value)
+                                    if (ticked != null) {
+                                        _uiState.value = ticked
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        timingTickerJob?.cancel()
+                        timingTickerJob = null
+                    }
 
-                if (sessionState.phase.isTerminal) {
-                    // The reducer publishes its terminal state before terminal effects (history,
-                    // quarantine cleanup and transport disconnect) have necessarily finished.
-                    // Do not cancel coordinator jobs until that cleanup barrier is complete.
-                    coordinator.awaitTerminalCleanup()
-                    finalizeTerminalSession(coordinator)
+                    val isActive = !sessionState.phase.isTerminal
+                    ActiveSessionTracker.setSessionActive(coordinator.sessionId.value, isActive)
+
+                    if (sessionState.phase.isTerminal) {
+                        timingTickerJob?.cancel()
+                        timingTickerJob = null
+                        // The reducer publishes its terminal state before terminal effects (history,
+                        // quarantine cleanup and transport disconnect) have necessarily finished.
+                        // Do not cancel coordinator jobs until that cleanup barrier is complete.
+                        coordinator.awaitTerminalCleanup()
+                        finalizeTerminalSession(coordinator)
+                    }
                 }
+            } finally {
+                timingTickerJob?.cancel()
             }
         }
 

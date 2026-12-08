@@ -87,7 +87,7 @@ class TransferSessionFactory(
                     ?.let { verifier ->
                         { handle ->
                             val snapshot =
-                                verifier.snapshot(
+                                verifier.snapshotCached(
                                     handle
                                 )
                             ResumeSourcePreflight(
@@ -285,6 +285,26 @@ class TransferSessionFactory(
             recordResumeBatchCommit = resumableBatchStore?.let { it::recordVerifiedCommit },
             purgeAcceptedResumeBatch = resumableStagingStore?.let { store ->
                 { original -> store.purgeOriginalSession(original.value) }
+            },
+            openReceiverResumeStream = resumableStagingStore?.let { store ->
+                { originalSessionId, itemId ->
+                    store.openContiguousReceiverStream(originalSessionId.value, itemId.value)
+                }
+            },
+            promoteReceiverResumeToStaging = if (
+                resumableStagingStore != null &&
+                receiveStore is dev.glide.data.store.AndroidReceiveStore
+            ) {
+                { originalSessionId, itemId, stagingHandle ->
+                    val destFile = receiveStore.stagingFileFor(stagingHandle)
+                    resumableStagingStore.promoteContiguousPayloadToStaging(
+                        originalSessionId = originalSessionId.value,
+                        itemId = itemId.value,
+                        destinationStagingFile = destFile
+                    )
+                }
+            } else {
+                null
             }
         )
     }
@@ -491,6 +511,9 @@ class TransferSessionFactory(
             },
             recordReceiverResumeChunk = { original, item, index, bytes ->
                 store.recordReceiverChunk(original.value, item.value, index, bytes)
+            },
+            openReceiverResumeStream = { originalSessionId, itemId ->
+                store.openContiguousReceiverStream(originalSessionId.value, itemId.value)
             },
             finalizeReceiverResumeItem = finalizeResume@{ _, original, item, expectedDigest ->
                 val journal = checkNotNull(store.getJournal(original.value, item.value))

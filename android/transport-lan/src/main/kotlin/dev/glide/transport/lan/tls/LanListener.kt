@@ -60,6 +60,7 @@ class LanListener(
 
     init {
         serverSocket.reuseAddress = true
+        LanSocketTuning.applyPreBindServerOptions(serverSocket)
         val socketAddress = if (bindAddress != null) {
             InetSocketAddress(bindAddress, port)
         } else {
@@ -134,6 +135,7 @@ class LanListener(
         coroutineScope.launch {
             var sslSocket: SSLSocket? = null
             try {
+                LanSocketTuning.applyHighThroughputOptions(rawSocket)
                 rawSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
                 sslSocket = sslContext.socketFactory.createSocket(
@@ -142,6 +144,8 @@ class LanListener(
                     rawSocket.port,
                     true // closing the TLS stream must close its underlying socket
                 ) as SSLSocket
+
+                runCatching { sslSocket.tcpNoDelay = true }
 
                 sslSocket.useClientMode = false
                 sslSocket.enabledProtocols = arrayOf(PinnedTlsConnector.PROTOCOL_TLS_V1_3)

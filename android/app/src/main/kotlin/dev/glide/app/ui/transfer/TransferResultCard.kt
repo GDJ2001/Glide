@@ -236,6 +236,19 @@ private fun CompletedResultCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (state.durationMs > 0L) {
+                        val durText = TransferFormatting.formatDuration(state.durationMs)
+                        val avgText = if (state.averageSpeedBytesPerSec > 0L) {
+                            " · ${TransferFormatting.formatSpeed(state.averageSpeedBytesPerSec)} avg"
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "Completed in $durText$avgText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 

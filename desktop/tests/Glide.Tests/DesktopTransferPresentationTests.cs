@@ -136,4 +136,73 @@ public sealed class DesktopTransferPresentationTests
             RunId: run, ResumableSessionId: "sess-1"));
         Assert.Null(state.ActiveOrPausedSessionId);
     }
+
+    [Fact]
+    public void TimingProperties_TrackEtaElapsedStallAndCompletionSummary()
+    {
+        var state = new DesktopTransferPresentation();
+        Guid run = Guid.NewGuid();
+        state.ApplySnapshot(new(DesktopTransferPhase.Transferring,
+            DesktopTransferDirection.Send, "Workstation", "Sending", RunId: run));
+
+        state.ApplyEvent(new TransferEvent.ProgressUpdated(
+            new DesktopTransferProgress(DesktopTransferDirection.Send, "Workstation", "archive.tar", 2_500_000_000L, 5_000_000_000L),
+            100_000_000.0,
+            "100.0 MB/s",
+            "2.5 GB / 5.0 GB",
+            TimeSpan.FromSeconds(25),
+            "~25s left",
+            TimeSpan.FromSeconds(25),
+            "25s",
+            IsStalled: false));
+
+        Assert.Equal("~25s left", state.RemainingTimeText);
+        Assert.Equal("25s", state.ElapsedTimeText);
+        Assert.Equal("Transferring… · Elapsed 25s", state.PhaseWithElapsedText);
+        Assert.Equal("100.0 MB/s · ~25s left", state.RateAndEtaText);
+        Assert.True(state.HasRemainingTime);
+        Assert.True(state.HasRateAndEta);
+        Assert.False(state.IsStalled);
+
+        // Stalled tick transitions both rate and ETA indicator cleanly.
+        state.ApplyEvent(new TransferEvent.ProgressUpdated(
+            new DesktopTransferProgress(DesktopTransferDirection.Send, "Workstation", "archive.tar", 2_500_000_000L, 5_000_000_000L),
+            0.0,
+            "Stalled",
+            "2.5 GB / 5.0 GB",
+            null,
+            "—",
+            TimeSpan.FromSeconds(27),
+            "27s",
+            IsStalled: true));
+
+        Assert.True(state.IsStalled);
+        Assert.Equal("Stalled", state.RateText);
+        Assert.Equal("—", state.RemainingTimeText);
+        Assert.Equal("Stalled", state.RateAndEtaText);
+
+        // Verifying hides live transfer rate/ETA while preserving completion timing summary.
+        state.ApplySnapshot(new(DesktopTransferPhase.Verifying,
+            DesktopTransferDirection.Send, "Workstation", "Verifying", RunId: run));
+        Assert.Equal("", state.RateText);
+        Assert.Equal("", state.RemainingTimeText);
+        Assert.False(state.HasRateAndEta);
+
+        state.ApplySnapshot(new(DesktopTransferPhase.Completed,
+            DesktopTransferDirection.Send,
+            "Workstation",
+            "Transfer complete.",
+            new DesktopTransferResult(
+                Success: true,
+                Rejected: false,
+                Cancelled: false,
+                Message: "Transfer complete.",
+                VerifiedCount: 1,
+                VerifiedBytes: 5_000_000_000L,
+                ElapsedDuration: TimeSpan.FromSeconds(46),
+                AverageBytesPerSecond: 108_700_000.0),
+            RunId: run));
+
+        Assert.Equal("1 file(s) verified · 5 GB · 46s (108.7 MB/s avg)", state.ResultSummary);
+    }
 }

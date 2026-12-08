@@ -64,7 +64,7 @@ public partial class MainWindow : Window
         Grid.SetRow(SelectedFileActions, narrowContent ? 1 : 0);
         Grid.SetColumn(SelectedFileActions, narrowContent ? 0 : 1);
         bool narrowHistory = layoutWidth - SidebarColumn.Width.Value -
-            MainContent.Margin.Left - MainContent.Margin.Right < 620;
+            MainContent.Margin.Left - MainContent.Margin.Right < 660;
         Grid.SetRow(ActivityHistoryActions, narrowHistory ? 1 : 0);
         Grid.SetColumn(ActivityHistoryActions, narrowHistory ? 0 : 1);
         Grid.SetColumnSpan(ActivityHistoryActions, narrowHistory ? 2 : 1);

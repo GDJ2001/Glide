@@ -148,4 +148,35 @@ class BatchTransferRateTrackerTest {
         assertEquals(0L, snap.speedBytesPerSec)
         assertFalse(snap.isStalled)
     }
+
+    @Test
+    fun etaElapsedAndPauseTiming_excludesPausedGapAndDetectsStallOnTick() {
+        val tracker = createTracker(emaAlpha = 0.5, stallTimeoutMs = 2000L)
+        val total = 10_000_000L
+
+        virtualTimeMs = 1000L
+        tracker.updateProgress(cumulativeBatchBytes = 0L, totalBytes = total)
+
+        virtualTimeMs = 2000L
+        tracker.updateProgress(cumulativeBatchBytes = 1_000_000L, totalBytes = total)
+
+        virtualTimeMs = 3000L
+        val snap2 = tracker.updateProgress(cumulativeBatchBytes = 2_000_000L, totalBytes = total)
+        assertEquals(2000L, snap2.elapsedMs)
+        val eta2 = snap2.estimatedRemainingMs
+        assertTrue(eta2 != null && eta2 > 0L)
+
+        // Pause for 15 seconds: elapsed must NOT advance by 15s
+        tracker.pauseTiming()
+        virtualTimeMs = 18_000L
+        tracker.resumeTiming()
+        assertEquals(2000L, tracker.totalActiveElapsedMs)
+
+        // Silent tick after >= 2s flags stalled
+        virtualTimeMs = 20_100L
+        val stalledSnap = tracker.tick(cumulativeBatchBytes = 2_000_000L, totalBytes = total)
+        assertTrue(stalledSnap.isStalled)
+        assertEquals(null, stalledSnap.estimatedRemainingMs)
+        assertEquals(4100L, stalledSnap.elapsedMs)
+    }
 }

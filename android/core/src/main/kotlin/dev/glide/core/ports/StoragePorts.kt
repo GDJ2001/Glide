@@ -9,6 +9,7 @@ import dev.glide.core.domain.Sha256Digest
 import dev.glide.core.domain.SourceHandle
 import dev.glide.core.domain.StagingHandle
 import dev.glide.core.domain.TransferFailure
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -56,9 +57,20 @@ interface ReceiveStore {
         relativePath: String? = null
     ): StagingHandle
     suspend fun openStagingOutput(handle: StagingHandle): OutputStream
+    fun recordVerifiedStagingDigest(handle: StagingHandle, digest: Sha256Digest) {}
     suspend fun commitVerified(handle: StagingHandle, digest: Sha256Digest): CommittedFileHandle
     suspend fun findVerifiedCommit(itemId: ItemId, sizeBytes: Long, digest: Sha256Digest): CommittedFileHandle? = null
     suspend fun discardStaging(handle: StagingHandle)
+}
+
+/**
+ * Pure-Kotlin handle for contiguous single-file resumable receiver streaming with periodic
+ * durable checkpoints instead of per-chunk temporary files and fsync stalls.
+ */
+interface ReceiverResumeStream : Closeable {
+    val outputStream: OutputStream
+    suspend fun recordVerifiedChunk(chunkIndex: Long, chunkBytes: Int, sha256Hex: String): Boolean
+    suspend fun flushCheckpoint()
 }
 
 data class SessionRecord(

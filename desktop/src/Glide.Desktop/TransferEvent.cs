@@ -29,7 +29,12 @@ public abstract record TransferEvent
         DesktopTransferProgress Progress,
         double RateBytesPerSecond,
         string RateText,
-        string TransferredBytesText) : TransferEvent;
+        string TransferredBytesText,
+        TimeSpan? EstimatedRemaining = null,
+        string RemainingTimeText = "",
+        TimeSpan Elapsed = default,
+        string ElapsedTimeText = "",
+        bool IsStalled = false) : TransferEvent;
 
     public sealed record ItemStatusChanged(
         DesktopTransferDirection Direction,

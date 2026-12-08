@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -896,7 +897,8 @@ public static partial class Program
         else
         {
             Console.ForegroundColor = ConsoleColor.Green;
-            Console.WriteLine($"[SUCCESS] {result.Message}");
+            string durationSummary = interaction.FormatCompletionSummary(result.VerifiedBytes);
+            Console.WriteLine($"[SUCCESS] {result.Message}{durationSummary}");
             Console.ResetColor();
         }
 
@@ -910,6 +912,11 @@ public static partial class Program
         string? destinationRoot = null)
         : DesktopTransferInteractionBase
     {
+        private readonly DesktopTransferRateCalculator _rateCalculator = new();
+        private bool _rateSeeded;
+        private DesktopTransferPhase _phase = DesktopTransferPhase.Preparing;
+        private long _lastProgressPrintTimestamp;
+        private string? _lastProgressItem;
         public override Task<bool> ConfirmOfferAsync(
             DesktopOffer offer,
             CancellationToken cancellationToken)
@@ -1040,6 +1047,76 @@ public static partial class Program
         {
             if (!isDaemon)
                 Console.WriteLine($"[{status.ToUpperInvariant()}] {itemName}");
+        }
+
+        public override void OnProgress(DesktopTransferProgress progress)
+        {
+            if (isDaemon) return;
+            if (!_rateSeeded)
+            {
+                _rateCalculator.Reset(progress.TransferredBytes);
+                if (_phase != DesktopTransferPhase.Transferring)
+                {
+                    _rateCalculator.PauseTiming();
+                }
+                _rateSeeded = true;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            bool isFinal = progress.TransferredBytes >= progress.TotalBytes;
+            bool itemChanged = !string.Equals(_lastProgressItem, progress.ItemName, StringComparison.Ordinal);
+            if (!isFinal && !itemChanged &&
+                Stopwatch.GetElapsedTime(_lastProgressPrintTimestamp, now).TotalSeconds < 1.0)
+            {
+                return;
+            }
+
+            _lastProgressPrintTimestamp = now;
+            _lastProgressItem = progress.ItemName;
+
+            DesktopTransferRateSnapshot snap = _rateCalculator.UpdateSnapshot(
+                progress.TransferredBytes,
+                progress.TotalBytes);
+            int percent = (int)Math.Round(progress.Fraction * 100.0);
+            string etaSuffix = string.IsNullOrEmpty(snap.RemainingTimeText)
+                ? ""
+                : $" · {snap.RemainingTimeText}";
+            string elapsedSuffix = string.IsNullOrEmpty(snap.ElapsedTimeText)
+                ? ""
+                : $" (elapsed {snap.ElapsedTimeText})";
+            Console.WriteLine(
+                $"[{progress.Direction.ToString().ToUpperInvariant()}] {percent}% · {snap.TransferredBytesText} · {snap.RateText}{etaSuffix}{elapsedSuffix}");
+        }
+
+        public override void OnPhase(DesktopTransferDirection direction, DesktopTransferPhase phase)
+        {
+            if (isDaemon) return;
+            if (phase == DesktopTransferPhase.Transferring && _phase != phase)
+            {
+                _rateCalculator.ResumeTiming();
+            }
+            else if (phase != DesktopTransferPhase.Transferring && _phase == DesktopTransferPhase.Transferring)
+            {
+                _rateCalculator.PauseTiming();
+            }
+            _phase = phase;
+        }
+
+        public string FormatCompletionSummary(long verifiedBytes)
+        {
+            _rateCalculator.PauseTiming();
+            TimeSpan elapsed = _rateCalculator.TotalActiveElapsed;
+            if (elapsed <= TimeSpan.Zero) return "";
+            long transferred = _rateCalculator.SessionTransferredBytes > 0
+                ? _rateCalculator.SessionTransferredBytes
+                : verifiedBytes;
+            string dur = DesktopTransferRateCalculator.FormatDuration(elapsed);
+            if (transferred > 0)
+            {
+                string avg = DesktopTransferRateCalculator.FormatRate(transferred / elapsed.TotalSeconds);
+                return $" ({dur}, {avg} avg)";
+            }
+            return $" ({dur})";
         }
 
         public override void OnHistory(DesktopHistoryEntry entry)

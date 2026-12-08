@@ -421,10 +421,19 @@ class TransferNotificationManager(
             val seconds = remainingBytes / speedBytesPerSec
             return when {
                 seconds < 60 -> " · ${seconds}s remaining"
-                else -> {
+                seconds < 3600 -> {
                     val minutes = seconds / 60
                     val remSecs = seconds % 60
                     " · ${minutes}m ${remSecs}s remaining"
+                }
+                else -> {
+                    val hours = seconds / 3600
+                    val remMinutes = (seconds % 3600) / 60
+                    if (remMinutes > 0L) {
+                        " · ${hours}h ${remMinutes}m remaining"
+                    } else {
+                        " · ${hours}h remaining"
+                    }
                 }
             }
         }

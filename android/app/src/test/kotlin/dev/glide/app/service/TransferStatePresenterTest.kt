@@ -59,10 +59,37 @@ class TransferStatePresenterTest {
             state(1_000, SessionPhase.Completed), "Peer", null, emptyMap(), updated
         )
         assertTrue(completed is TransferUiState.Completed)
+        val completedUi = completed as TransferUiState.Completed
+        assertEquals(251L, completedUi.durationMs)
+        assertTrue(completedUi.averageSpeedBytesPerSec > 0L)
 
         presenter.reset()
-        val restarted = presenter.present(state(0), "Peer", null, emptyMap(), completed!!)
+        val restarted = presenter.present(state(0), "Peer", null, emptyMap(), completedUi)
         assertTrue(restarted is TransferUiState.Transferring)
         assertEquals(0L, (restarted as TransferUiState.Transferring).speedBytesPerSec)
+    }
+
+    @Test
+    fun tickDetectsSilentStall_andPreservesElapsedAcrossVerifyPause() {
+        var now = 10_000L
+        val presenter = TransferStatePresenter { now }
+
+        val s1 = presenter.present(state(100), "Peer", null, emptyMap(), TransferUiState.Idle) as TransferUiState.Transferring
+        now += 500L
+        val s2 = presenter.present(state(600), "Peer", null, emptyMap(), s1) as TransferUiState.Transferring
+        assertEquals(500L, s2.elapsedMs)
+
+        // Transition into VerifyingItem and wait 10s there: 10s must NOT count toward active elapsed
+        val verifying = presenter.present(state(600, SessionPhase.VerifyingItem), "Peer", null, emptyMap(), s2)
+        assertTrue(verifying is TransferUiState.Verifying)
+        now += 10_000L
+
+        val resumed = presenter.present(state(600, SessionPhase.TransferringItem), "Peer", null, emptyMap(), verifying!!) as TransferUiState.Transferring
+        assertEquals(500L, resumed.elapsedMs)
+
+        now += 2_100L
+        val stalled = presenter.tick(resumed) as TransferUiState.Transferring
+        assertTrue(stalled.isStalled)
+        assertEquals(2_600L, stalled.elapsedMs)
     }
 }

@@ -236,7 +236,7 @@ class AndroidFileExporter(
     )
 
     companion object {
-        const val BUFFER_SIZE = 64 * 1024 // 64 KiB fixed streaming buffer
+        const val BUFFER_SIZE = 1024 * 1024 // 1 MiB fixed streaming buffer
     }
 
     override suspend fun exportToDownloads(

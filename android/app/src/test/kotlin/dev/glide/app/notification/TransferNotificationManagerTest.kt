@@ -292,6 +292,11 @@ class TransferNotificationManagerTest {
         // Minutes remaining
         // 125 seconds remaining at 1 B/s = 2m 5s
         assertEquals(" · 2m 5s remaining", TransferNotificationManager.formatEta(0L, 125L, 1L))
+
+        // Hours remaining
+        // 4320 seconds remaining at 1 B/s = 1h 12m
+        assertEquals(" · 1h 12m remaining", TransferNotificationManager.formatEta(0L, 4320L, 1L))
+        assertEquals(" · 2h remaining", TransferNotificationManager.formatEta(0L, 7200L, 1L))
     }
 
     @Test

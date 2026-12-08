@@ -74,7 +74,9 @@ sealed interface TransferUiState {
         val itemCount: Int = 1,
         val isStalled: Boolean = false,
         val isResumable: Boolean = false,
-        val peerDeviceType: dev.glide.app.ui.discovery.DeviceType = dev.glide.app.ui.discovery.DeviceType.Phone
+        val peerDeviceType: dev.glide.app.ui.discovery.DeviceType = dev.glide.app.ui.discovery.DeviceType.Phone,
+        val elapsedMs: Long = 0L,
+        val estimatedRemainingMs: Long? = null
     ) : TransferUiState
 
     data class Paused(
@@ -113,7 +115,9 @@ sealed interface TransferUiState {
         val itemCount: Int = 1,
         val items: List<dev.glide.core.domain.TransferItem> = emptyList(),
         val verifiedItems: List<VerifiedItemUiState> = emptyList(),
-        val peerDeviceType: dev.glide.app.ui.discovery.DeviceType = dev.glide.app.ui.discovery.DeviceType.Phone
+        val peerDeviceType: dev.glide.app.ui.discovery.DeviceType = dev.glide.app.ui.discovery.DeviceType.Phone,
+        val durationMs: Long = 0L,
+        val averageSpeedBytesPerSec: Long = 0L
     ) : TransferUiState
 
     data class Cancelled(

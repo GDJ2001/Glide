@@ -21,6 +21,7 @@ import dev.glide.core.ports.ConnectionEvent
 import dev.glide.core.ports.HistoryStore
 import dev.glide.core.ports.ItemRecord
 import dev.glide.core.ports.ReceiveStore
+import dev.glide.core.ports.ReceiverResumeStream
 import dev.glide.core.ports.SessionRecord
 import dev.glide.core.ports.InputStreamProvider
 import dev.glide.core.ports.StreamExpectation
@@ -167,7 +168,18 @@ class TransferCoordinator(
     private val resumeBatch: ResumeBatchReconnect? = null,
     private val purgeAcceptedResumeBatch: (suspend (SessionId) -> Unit)? = null,
     private val recoverResumeCommitReceipts: (suspend (ResumeBatchManifest, Int) -> Int)? = null,
-    val peerDisplayName: String? = null
+    val peerDisplayName: String? = null,
+    val openReceiverResumeStream:
+        (suspend (
+            SessionId,
+            ItemId
+        ) -> ReceiverResumeStream?)? = null,
+    val promoteReceiverResumeToStaging:
+        (suspend (
+            SessionId,
+            ItemId,
+            StagingHandle
+        ) -> Boolean)? = null
 ) {
     private var resumeReconnectPlan = resumeReconnectPlan
     private var resumeBatchStarted = false
@@ -3326,87 +3338,94 @@ class TransferCoordinator(
                             }
                         }
                     )
-                    val hashResult =
-                        receiveStore
-                            .openStagingOutput(
-                                staging
+                    val resumeEnabled =
+                        isTrueResumeNegotiated() &&
+                            itemHasResumeMetadata(
+                                curItem.item
                             )
-                            .use { out ->
-                                val resumeEnabled =
-                                    isTrueResumeNegotiated() &&
-                                        itemHasResumeMetadata(
-                                            curItem.item
-                                        )
 
-                                if (resumeEnabled) {
-                                    val recorder =
-                                        recordReceiverResumeChunk
-                                            ?: throw ResumeJournalException(
-                                                "Receiver resume chunk authority is unavailable"
+                    val hashResult = if (resumeEnabled) {
+                        val chunkSize =
+                            curItem.item.resumeChunkSize
+                                ?: throw ResumeJournalException("Resume chunk size is missing")
+                        val contiguousOpener = openReceiverResumeStream
+                        val contiguousPromoter = promoteReceiverResumeToStaging
+                        if (contiguousOpener != null && contiguousPromoter != null) {
+                            val resumeStream = contiguousOpener.invoke(sessionId, curItem.item.id)
+                                ?: throw ResumeJournalException("Contiguous receiver resume stream is unavailable")
+                            val result = resumeStream.use { stream ->
+                                val res = StreamHasher.copyAndHashPipelinedWithChunkDigests(
+                                    inputStream = incoming.stream,
+                                    outputStream = stream.outputStream,
+                                    expectedBytes = curItem.item.sizeBytes,
+                                    chunkSize = chunkSize,
+                                    onChunkPersisted = { chunkIndex, chunkBytes, chunkSha256Hex ->
+                                        val recorded = stream.recordVerifiedChunk(chunkIndex, chunkBytes, chunkSha256Hex)
+                                        if (!recorded) {
+                                            throw ResumeJournalException(
+                                                "Durable resume journal rejected chunk $chunkIndex"
                                             )
-                                    val chunkSize =
-                                        curItem.item
-                                            .resumeChunkSize
-                                            ?: throw ResumeJournalException(
-                                                "Resume chunk size is missing"
-                                            )
-
-                                    StreamHasher
-                                        .copyAndHashWithChunks(
-                                            inputStream =
-                                                incoming.stream,
-                                            outputStream =
-                                                out,
-                                            expectedBytes =
-                                                curItem.item
-                                                    .sizeBytes,
-                                            chunkSize =
-                                                chunkSize,
-                                            onChunk = {
-                                                chunkIndex,
-                                                chunkData ->
-                                                val recorded =
-                                                    recorder(
-                                                        sessionId,
-                                                        curItem.item.id,
-                                                        chunkIndex,
-                                                        chunkData
-                                                    )
-                                                if (!recorded) {
-                                                    throw ResumeJournalException(
-                                                        "Durable resume journal rejected chunk " +
-                                                            chunkIndex
-                                                    )
-                                                }
-                                            },
-                                            onProgress = {
-                                                bytesRead ->
-                                                sampler
-                                                    .onBytesRead(
-                                                        bytesRead
-                                                    )
-                                            }
-                                        )
-                                } else {
-                                    StreamHasher
-                                        .copyAndHash(
-                                            inputStream =
-                                                incoming.stream,
-                                            outputStream =
-                                                out,
-                                            expectedBytes =
-                                                curItem.item
-                                                    .sizeBytes,
-                                            onProgress = {
-                                                bytesRead ->
-                                                sampler
-                                                    .onBytesRead(
-                                                        bytesRead
-                                                    )
-                                            }
-                                        )
-                                }
+                                        }
+                                    },
+                                    onProgress = { bytesRead ->
+                                        sampler.onBytesRead(bytesRead)
+                                    }
+                                )
+                                stream.flushCheckpoint()
+                                res
                             }
+                            if (!contiguousPromoter.invoke(sessionId, curItem.item.id, staging)) {
+                                throw ResumeJournalException("Failed to promote verified resume payload to staging")
+                            }
+                            receiveStore.recordVerifiedStagingDigest(staging, result.digest)
+                            result
+                        } else {
+                            receiveStore.openStagingOutput(staging).use { out ->
+                                val recorder =
+                                    recordReceiverResumeChunk
+                                        ?: throw ResumeJournalException(
+                                            "Receiver resume chunk authority is unavailable"
+                                        )
+                                val res = StreamHasher.copyAndHashWithChunks(
+                                    inputStream = incoming.stream,
+                                    outputStream = out,
+                                    expectedBytes = curItem.item.sizeBytes,
+                                    chunkSize = chunkSize,
+                                    onChunk = { chunkIndex, chunkData ->
+                                        val recorded = recorder(
+                                            sessionId,
+                                            curItem.item.id,
+                                            chunkIndex,
+                                            chunkData
+                                        )
+                                        if (!recorded) {
+                                            throw ResumeJournalException(
+                                                "Durable resume journal rejected chunk $chunkIndex"
+                                            )
+                                        }
+                                    },
+                                    onProgress = { bytesRead ->
+                                        sampler.onBytesRead(bytesRead)
+                                    }
+                                )
+                                receiveStore.recordVerifiedStagingDigest(staging, res.digest)
+                                res
+                            }
+                        }
+                    } else {
+                        receiveStore.openStagingOutput(staging).use { out ->
+                            StreamHasher.copyAndHash(
+                                inputStream = incoming.stream,
+                                outputStream = out,
+                                expectedBytes = curItem.item.sizeBytes,
+                                onProgress = { bytesRead ->
+                                    sampler.onBytesRead(bytesRead)
+                                }
+                            )
+                        }.also { res ->
+                            receiveStore.recordVerifiedStagingDigest(staging, res.digest)
+                        }
+                    }
                     sampler.onComplete(hashResult.sizeBytes)
                     dispatch(ReducerEvent.StreamEof(curItem.item.id, hashResult.sizeBytes, hashResult.digest, clock()))
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -3458,21 +3477,16 @@ class TransferCoordinator(
                     }
                     return
                 }
-        val recorder =
-            recordReceiverResumeChunk
-                ?: run {
-                    try {
-                        incoming.stream.close()
-                    } catch (_: Exception) {
-                    }
-                    _resumeReconnectState.value =
-                        ResumeReconnectState
-                            .Failed(
-                                WireErrorCodes
-                                    .WRITE_FAILURE
-                            )
-                    return
-                }
+        val recorder = recordReceiverResumeChunk
+        val contiguousOpener = openReceiverResumeStream
+        if (recorder == null && contiguousOpener == null) {
+            try {
+                incoming.stream.close()
+            } catch (_: Exception) {
+            }
+            _resumeReconnectState.value = ResumeReconnectState.Failed(WireErrorCodes.WRITE_FAILURE)
+            return
+        }
         val finalizer =
             finalizeReceiverResumeItem
                 ?: run {
@@ -3499,28 +3513,43 @@ class TransferCoordinator(
         try {
             try {
                 reportResumedBytes(accepted.itemId, accepted.startByteOffset, force = true)
-                StreamHasher
-                    .copyAndHashWithChunks(
-                        inputStream =
-                            incoming.stream,
+                val resumeStream = contiguousOpener?.invoke(accepted.originalSessionId, accepted.itemId)
+                if (resumeStream != null) {
+                    resumeStream.use { stream ->
+                        StreamHasher.copyAndHashPipelinedWithChunkDigests(
+                            inputStream = incoming.stream,
+                            outputStream = stream.outputStream,
+                            expectedBytes = remaining,
+                            chunkSize = start.chunkSize,
+                            startChunkIndex = start.startChunkIndex,
+                            onChunkPersisted = { chunkIndex, chunkBytes, chunkSha256Hex ->
+                                val recorded = stream.recordVerifiedChunk(chunkIndex, chunkBytes, chunkSha256Hex)
+                                if (!recorded) {
+                                    throw ResumeJournalException(
+                                        "Resume chunk could not atomically advance the durable journal"
+                                    )
+                                }
+                                reportResumedBytes(accepted.itemId, chunkIndex * start.chunkSize + chunkBytes)
+                            }
+                        )
+                        stream.flushCheckpoint()
+                    }
+                } else {
+                    val activeRecorder = recorder
+                        ?: throw ResumeJournalException("Resume chunk recorder unavailable")
+                    StreamHasher.copyAndHashWithChunks(
+                        inputStream = incoming.stream,
                         outputStream = null,
-                        expectedBytes =
-                            remaining,
-                        chunkSize =
-                            start.chunkSize,
-                        startChunkIndex =
-                            start.startChunkIndex,
-                        onChunk = {
-                            chunkIndex,
-                            chunkData ->
-                            val recorded =
-                                recorder(
-                                    accepted
-                                        .originalSessionId,
-                                    accepted.itemId,
-                                    chunkIndex,
-                                    chunkData
-                                )
+                        expectedBytes = remaining,
+                        chunkSize = start.chunkSize,
+                        startChunkIndex = start.startChunkIndex,
+                        onChunk = { chunkIndex, chunkData ->
+                            val recorded = activeRecorder(
+                                accepted.originalSessionId,
+                                accepted.itemId,
+                                chunkIndex,
+                                chunkData
+                            )
                             if (!recorded) {
                                 throw ResumeJournalException(
                                     "Resume chunk could not atomically advance the durable journal"
@@ -3529,6 +3558,7 @@ class TransferCoordinator(
                             reportResumedBytes(accepted.itemId, chunkIndex * start.chunkSize + chunkData.size)
                         }
                     )
+                }
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: ResumeJournalException) {

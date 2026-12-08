@@ -171,6 +171,93 @@ public sealed class DesktopTransferRuntimeTests
         Assert.Equal("0 B/s", rateText);
     }
 
+    [Fact]
+    public void RateCalculator_ComputesWarmupEtaActiveElapsedAndSilentStall()
+    {
+        var fakeTime = new TestTimeProvider();
+        var calculator = new Glide.Desktop.Services.DesktopTransferRateCalculator(fakeTime);
+        const long totalBytes = 1_000_000_000L; // 1 GB
+        calculator.Reset(0L);
+
+        // Initial warmup (< 500 ms and < 2 samples): reports Estimating…
+        fakeTime.Advance(TimeSpan.FromMilliseconds(200));
+        var warmupSnap = calculator.UpdateSnapshot(20_000_000L, totalBytes);
+        Assert.Equal("100.0 MB/s", warmupSnap.RateText);
+        Assert.Equal("Estimating…", warmupSnap.RemainingTimeText);
+        Assert.Null(warmupSnap.EstimatedRemaining);
+        Assert.False(warmupSnap.IsStalled);
+
+        // Second valid sample crosses warmup -> ETA reported (~9s..10s left)
+        fakeTime.Advance(TimeSpan.FromMilliseconds(800));
+        var activeSnap = calculator.UpdateSnapshot(100_000_000L, totalBytes);
+        Assert.Equal("1s", activeSnap.ElapsedTimeText);
+        Assert.NotNull(activeSnap.EstimatedRemaining);
+        Assert.EndsWith("s left", activeSnap.RemainingTimeText);
+
+        // Pause timing for 20s consent/verify pause: active elapsed must NOT grow
+        calculator.PauseTiming();
+        fakeTime.Advance(TimeSpan.FromSeconds(20));
+        calculator.ResumeTiming();
+        Assert.True(calculator.TotalActiveElapsed < TimeSpan.FromSeconds(2));
+
+        // Silent-stream 2.1s stall detected on heartbeat tick
+        fakeTime.Advance(TimeSpan.FromMilliseconds(2100));
+        var stalledSnap = calculator.EvaluateTick(100_000_000L, totalBytes);
+        Assert.True(stalledSnap.IsStalled);
+        Assert.Equal("Stalled", stalledSnap.RateText);
+        Assert.Equal("—", stalledSnap.RemainingTimeText);
+        Assert.Equal("3s", stalledSnap.ElapsedTimeText);
+    }
+
+    [Fact]
+    public async Task Runtime_AttachesElapsedDurationAndAverageSpeed_OnSuccess()
+    {
+        var executor = new TimedCompletionExecutor();
+        await using var runtime = new DesktopTransferRuntime(executor);
+        var events = new List<TransferEvent>();
+        runtime.EventOccurred += (_, ev) => { lock (events) events.Add(ev); };
+
+        DesktopTransferResult result = await runtime.SendAsync(Request(), new TestInteraction());
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.ElapsedDuration);
+        Assert.True(result.ElapsedDuration!.Value > TimeSpan.Zero);
+        Assert.True(result.AverageBytesPerSecond > 0);
+        Assert.Contains(events, ev => ev is TransferEvent.ProgressUpdated p && !string.IsNullOrEmpty(p.RemainingTimeText));
+    }
+
+    private sealed class TestTimeProvider : TimeProvider
+    {
+        private long _ticks = TimeSpan.FromSeconds(100).Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        public void Advance(TimeSpan delta) => _ticks += delta.Ticks;
+    }
+
+    private sealed class TimedCompletionExecutor : IDesktopTransferExecutor
+    {
+        public async Task<DesktopTransferResult> SendAsync(
+            DesktopSendRequest request,
+            IDesktopTransferInteraction interaction,
+            CancellationToken cancellationToken = default)
+        {
+            interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.Transferring);
+            interaction.OnProgress(new DesktopTransferProgress(DesktopTransferDirection.Send, "Peer", "test.bin", 0, 2_000_000));
+            await Task.Delay(200, cancellationToken);
+            interaction.OnProgress(new DesktopTransferProgress(DesktopTransferDirection.Send, "Peer", "test.bin", 500_000, 2_000_000));
+            await Task.Delay(350, cancellationToken);
+            interaction.OnProgress(new DesktopTransferProgress(DesktopTransferDirection.Send, "Peer", "test.bin", 2_000_000, 2_000_000));
+            return DesktopTransferResult.Completed("Transfer complete.", 1, 2_000_000);
+        }
+
+        public Task<DesktopTransferResult> ReceiveAsync(
+            TlsSocketConnection connection,
+            DesktopReceiveRequest request,
+            IDesktopTransferInteraction interaction,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
     private static DesktopSendRequest Request() =>
         new("unused", 1, []);
 

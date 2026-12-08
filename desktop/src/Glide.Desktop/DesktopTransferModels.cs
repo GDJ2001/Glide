@@ -87,7 +87,9 @@ public sealed record DesktopTransferResult(
     long VerifiedBytes = 0,
     TransferErrorCategory ErrorCategory = TransferErrorCategory.None,
     bool Paused = false,
-    string? ResumableSessionId = null)
+    string? ResumableSessionId = null,
+    TimeSpan? ElapsedDuration = null,
+    double AverageBytesPerSecond = 0)
 {
     public static DesktopTransferResult Completed(string message, int count, long bytes) =>
         new(true, false, false, message, count, bytes);

@@ -24,9 +24,11 @@ import dev.glide.core.transport.lan.LanBootstrapCodec
 import dev.glide.core.transport.lan.LanBootstrapMessage
 import dev.glide.core.transport.lan.LanBootstrapResult
 import dev.glide.core.transport.lan.LanRecord
+import dev.glide.transport.lan.framing.BufferedLanRecordReader
 import dev.glide.transport.lan.framing.LanRecordReader
 import dev.glide.transport.lan.framing.LanRecordWriter
 import dev.glide.transport.lan.framing.LanStreamBridge
+import dev.glide.transport.lan.framing.PooledLanRecord
 import dev.glide.transport.lan.network.LanNetworkScope
 import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.lan.pairing.InvitationAuthority
@@ -818,32 +820,50 @@ class LanTransferTransport(
         socket: SSLSocket,
         inputStream: java.io.InputStream
     ) {
+        val reader = BufferedLanRecordReader(inputStream)
         try {
             while (coroutineScope.isActive && !socket.isClosed) {
-                val record = LanRecordReader.readRecord(inputStream)
-                when (record) {
-                    is LanRecord.Control -> {
-                        _controlMessages.emit(ControlMessage(peerId = peerId, payload = record.payload))
+                when (val pooled = reader.readPooledRecord()) {
+                    is PooledLanRecord.OwnedData -> {
+                        try {
+                            streamBridge.handleIncomingData(
+                                peerId = peerId,
+                                bulkRef = pooled.bulkRef,
+                                buffer = pooled.buffer,
+                                onIncomingStream = { _incomingStreams.tryEmit(it) },
+                                onBulkProgress = { _bulkProgress.tryEmit(it) }
+                            )
+                        } catch (t: Throwable) {
+                            pooled.buffer.close()
+                            throw t
+                        }
                     }
-                    is LanRecord.Data -> {
-                        streamBridge.handleIncomingData(
-                            peerId = peerId,
-                            record = record,
-                            onIncomingStream = { _incomingStreams.tryEmit(it) },
-                            onBulkProgress = { _bulkProgress.tryEmit(it) }
-                        )
-                    }
-                    is LanRecord.StreamEnd -> {
-                        streamBridge.handleIncomingStreamEnd(
-                            peerId = peerId,
-                            record = record,
-                            onIncomingStream = { _incomingStreams.tryEmit(it) },
-                            onBulkProgress = { _bulkProgress.tryEmit(it) }
-                        )
-                    }
-                    else -> {
-                        // Unexpected bootstrap record after connected
-                        throw IOException("Unexpected record kind during transfer: ${record.kind}")
+                    is PooledLanRecord.Other -> {
+                        when (val record = pooled.record) {
+                            is LanRecord.Control -> {
+                                _controlMessages.emit(ControlMessage(peerId = peerId, payload = record.payload))
+                            }
+                            is LanRecord.Data -> {
+                                streamBridge.handleIncomingData(
+                                    peerId = peerId,
+                                    record = record,
+                                    onIncomingStream = { _incomingStreams.tryEmit(it) },
+                                    onBulkProgress = { _bulkProgress.tryEmit(it) }
+                                )
+                            }
+                            is LanRecord.StreamEnd -> {
+                                streamBridge.handleIncomingStreamEnd(
+                                    peerId = peerId,
+                                    record = record,
+                                    onIncomingStream = { _incomingStreams.tryEmit(it) },
+                                    onBulkProgress = { _bulkProgress.tryEmit(it) }
+                                )
+                            }
+                            else -> {
+                                // Unexpected bootstrap record after connected
+                                throw IOException("Unexpected record kind during transfer: ${record.kind}")
+                            }
+                        }
                     }
                 }
             }

@@ -74,6 +74,68 @@ object TransferFormatting {
     }
 
     /**
+     * Formats a smoothed remaining duration in milliseconds, falling back to [formatEta]
+     * during warmup or stall states. Uses m+s precision below 10 minutes.
+     */
+    fun formatEtaMs(
+        remainingMs: Long?,
+        remainingBytes: Long,
+        speedBytesPerSec: Long,
+        isStalled: Boolean = false
+    ): String {
+        if (isStalled) return "—"
+        if (remainingBytes <= 0L) return "—"
+        if (remainingMs != null && remainingMs > 0L) {
+            val totalSeconds = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+            return when {
+                totalSeconds < 60L -> "~${totalSeconds}s remaining"
+                totalSeconds < 600L -> {
+                    val minutes = totalSeconds / 60L
+                    val seconds = totalSeconds % 60L
+                    if (seconds > 0L) "~${minutes}m ${seconds}s remaining" else "~${minutes}m remaining"
+                }
+                totalSeconds < 3600L -> {
+                    val minutes = (totalSeconds + 30L) / 60L
+                    "~${minutes}m remaining"
+                }
+                else -> {
+                    val hours = totalSeconds / 3600L
+                    val minutes = ((totalSeconds % 3600L) + 30L) / 60L
+                    if (minutes >= 60L) {
+                        "~${hours + 1L}h remaining"
+                    } else if (minutes > 0L) {
+                        "~${hours}h ${minutes}m remaining"
+                    } else {
+                        "~${hours}h remaining"
+                    }
+                }
+            }
+        }
+        return formatEta(remainingBytes, speedBytesPerSec, isStalled)
+    }
+
+    /**
+     * Formats active elapsed or completed duration in milliseconds (e.g., "< 1s", "46s", "3m 15s", "1h 12m").
+     */
+    fun formatDuration(durationMs: Long): String {
+        if (durationMs < 1000L) return "< 1s"
+        val totalSeconds = ((durationMs + 500L) / 1000L).coerceAtLeast(1L)
+        return when {
+            totalSeconds < 60L -> "${totalSeconds}s"
+            totalSeconds < 3600L -> {
+                val minutes = totalSeconds / 60L
+                val seconds = totalSeconds % 60L
+                if (seconds > 0L) "${minutes}m ${seconds}s" else "${minutes}m"
+            }
+            else -> {
+                val hours = totalSeconds / 3600L
+                val minutes = (totalSeconds % 3600L) / 60L
+                if (minutes > 0L) "${hours}h ${minutes}m" else "${hours}h"
+            }
+        }
+    }
+
+    /**
      * Formats progress fraction (0.0f .. 1.0f) as an integer percentage string ("0%" .. "100%").
      * Uses tabular figures format for layout stability.
      */

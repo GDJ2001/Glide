@@ -129,7 +129,17 @@ private fun ActiveTransferringCard(
 
     val remainingBytes = (state.totalBytes - state.transferredBytes).coerceAtLeast(0L)
     val speedText = TransferFormatting.formatSpeed(state.speedBytesPerSec, state.isStalled)
-    val etaText = TransferFormatting.formatEta(remainingBytes, state.speedBytesPerSec, state.isStalled)
+    val etaText = TransferFormatting.formatEtaMs(
+        state.estimatedRemainingMs,
+        remainingBytes,
+        state.speedBytesPerSec,
+        state.isStalled
+    )
+    val elapsedSuffix = if (state.elapsedMs >= 1000L) {
+        " · Elapsed ${TransferFormatting.formatDuration(state.elapsedMs)}"
+    } else {
+        ""
+    }
     val percentText = TransferFormatting.formatPercent(animatedProgress)
 
     val throttler = remember { AccessibilityProgressThrottler() }
@@ -158,7 +168,7 @@ private fun ActiveTransferringCard(
             .testTag("transfer_progress_card")
             .semantics {
                 liveRegion = LiveRegionMode.Polite
-                contentDescription = "$roleLabel: ${state.itemName.isolateBidi()}. $percentText complete, ${TransferFormatting.formatBytes(state.transferredBytes)} of ${TransferFormatting.formatBytes(state.totalBytes)}."
+                contentDescription = "$roleLabel: ${state.itemName.isolateBidi()}. $percentText complete, ${TransferFormatting.formatBytes(state.transferredBytes)} of ${TransferFormatting.formatBytes(state.totalBytes)}, $speedText, $etaText."
             }
     ) {
         Column(
@@ -254,7 +264,7 @@ private fun ActiveTransferringCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "${TransferFormatting.formatBytes(state.transferredBytes)} / ${TransferFormatting.formatBytes(state.totalBytes)}",
+                        text = "${TransferFormatting.formatBytes(state.transferredBytes)} / ${TransferFormatting.formatBytes(state.totalBytes)}$elapsedSuffix",
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Default,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

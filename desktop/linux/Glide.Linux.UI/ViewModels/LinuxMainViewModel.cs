@@ -79,6 +79,8 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     private string _transferTitle = "";
     private double _transferProgressFraction = 0;
     private string _transferRateText = "";
+    private string _remainingTimeText = "";
+    private string _elapsedTimeText = "";
     private string _transferredBytesText = "";
     private string _currentTransferFile = "";
     private CancellationTokenSource? _activeTransferCts;
@@ -416,6 +418,18 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     {
         get => _transferRateText;
         set => SetProperty(ref _transferRateText, value);
+    }
+
+    public string RemainingTimeText
+    {
+        get => _remainingTimeText;
+        set => SetProperty(ref _remainingTimeText, value);
+    }
+
+    public string ElapsedTimeText
+    {
+        get => _elapsedTimeText;
+        set => SetProperty(ref _elapsedTimeText, value);
     }
 
     public string TransferredBytesText
@@ -1731,6 +1745,8 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                         TransferProgressFraction = latest.Progress.Fraction;
                         TransferredBytesText = latest.TransferredBytesText;
                         TransferRateText = latest.RateText;
+                        RemainingTimeText = latest.RemainingTimeText;
+                        ElapsedTimeText = latest.ElapsedTimeText;
                     }
                 });
             }
@@ -1821,9 +1837,11 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 _rateCalculator.Reset(latest.TransferredBytes);
             }
             TransferProgressFraction = latest.Fraction;
-            var (_, rateText, transferredText) = _rateCalculator.Update(latest.TransferredBytes, latest.TotalBytes);
-            TransferredBytesText = transferredText;
-            TransferRateText = rateText;
+            var snap = _rateCalculator.UpdateSnapshot(latest.TransferredBytes, latest.TotalBytes);
+            TransferredBytesText = snap.TransferredBytesText;
+            TransferRateText = snap.RateText;
+            RemainingTimeText = snap.RemainingTimeText;
+            ElapsedTimeText = snap.ElapsedTimeText;
         });
     }
 

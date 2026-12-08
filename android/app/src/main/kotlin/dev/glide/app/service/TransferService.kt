@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.core.app.NotificationCompat
 import dev.glide.app.ui.transfer.TransferUiState
@@ -61,6 +63,9 @@ class TransferService : Service() {
     @Volatile private var notificationSettings = dev.glide.core.ports.GlideSettings()
     private var releaseHotspotHostLease: (() -> Unit)? = null
     private var releaseHotspotClientLease: (() -> Unit)? = null
+    private val lockGuard = Any()
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val startRequestLock = Any()
     private var lastStartRequestKey: String? = null
@@ -414,6 +419,7 @@ class TransferService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             foreground = true
+            acquireTransferPerformanceLocks()
             return true
         } catch (e: SecurityException) {
             // API 34+ throws SecurityException if prerequisite connected device permissions are denied
@@ -528,6 +534,7 @@ class TransferService : Service() {
     }
 
     private fun handleTerminalTeardown() {
+        releaseTransferPerformanceLocks()
         releaseHotspotHostLease?.invoke()
         releaseHotspotHostLease = null
         releaseHotspotClientLease?.invoke()
@@ -577,6 +584,7 @@ class TransferService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        releaseTransferPerformanceLocks()
         releaseHotspotHostLease?.invoke()
         releaseHotspotHostLease = null
         releaseHotspotClientLease?.invoke()
@@ -649,7 +657,53 @@ class TransferService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireTransferPerformanceLocks() {
+        synchronized(lockGuard) {
+            runCatching {
+                if (wifiLock == null) {
+                    val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wifiManager?.createWifiLock(mode, "Glide:TransferWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                wifiLock?.let { if (!it.isHeld) it.acquire() }
+            }
+            runCatching {
+                if (wakeLock == null) {
+                    val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = powerManager?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Glide:TransferWakeLock"
+                    )?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                wakeLock?.acquire(TRANSFER_WAKE_LOCK_TIMEOUT_MS)
+            }
+        }
+    }
+
+    private fun releaseTransferPerformanceLocks() {
+        synchronized(lockGuard) {
+            runCatching {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            }
+            wifiLock = null
+            runCatching {
+                wakeLock?.let { if (it.isHeld) it.release() }
+            }
+            wakeLock = null
+        }
+    }
+
     companion object {
+        private const val TRANSFER_WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L // 2h safety ceiling
         private const val ACTION_START_RETAINED_RESUME = "dev.glide.app.action.START_RETAINED_RESUME"
 
         fun startRetainedResume(context: Context, sessionId: String, deviceName: String) {

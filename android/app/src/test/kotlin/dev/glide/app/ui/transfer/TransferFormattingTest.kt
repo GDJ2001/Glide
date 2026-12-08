@@ -72,4 +72,19 @@ class TransferFormattingTest {
         assertEquals("100%", TransferFormatting.formatPercent(1.0f))
         assertEquals("100%", TransferFormatting.formatPercent(1.5f))
     }
+
+    @Test
+    fun formatDuration_and_formatEtaMs_formatExpectedPrecision() {
+        assertEquals("< 1s", TransferFormatting.formatDuration(450L))
+        assertEquals("46s", TransferFormatting.formatDuration(46_000L))
+        assertEquals("3m 15s", TransferFormatting.formatDuration(195_000L))
+        assertEquals("1h 12m", TransferFormatting.formatDuration(4_320_000L))
+
+        assertEquals("~42s remaining", TransferFormatting.formatEtaMs(42_000L, 1_000L, 100L))
+        assertEquals("~3m 15s remaining", TransferFormatting.formatEtaMs(195_000L, 1_000L, 100L))
+        assertEquals("~18m remaining", TransferFormatting.formatEtaMs(1_080_000L, 1_000L, 100L))
+        assertEquals("~1h 12m remaining", TransferFormatting.formatEtaMs(4_320_000L, 1_000L, 100L))
+        assertEquals("—", TransferFormatting.formatEtaMs(10_000L, 1_000L, 100L, isStalled = true))
+        assertEquals("Estimating…", TransferFormatting.formatEtaMs(null, 1_000L, 0L))
+    }
 }

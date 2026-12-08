@@ -44,6 +44,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     private string _transferTitle = "";
     private double _totalProgress;
     private string _transferRateText = "";
+    private string _remainingTimeText = "";
+    private string _elapsedTimeText = "";
     private string _transferredBytesText = "";
     private string _currentFileName = "";
     private CancellationTokenSource? _activeTransferCts;
@@ -943,6 +945,18 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     {
         get => _transferRateText;
         set => SetProperty(ref _transferRateText, value);
+    }
+
+    public string RemainingTimeText
+    {
+        get => _remainingTimeText;
+        set => SetProperty(ref _remainingTimeText, value);
+    }
+
+    public string ElapsedTimeText
+    {
+        get => _elapsedTimeText;
+        set => SetProperty(ref _elapsedTimeText, value);
     }
 
     public string TransferredBytesText
@@ -1888,13 +1902,14 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             CurrentFileName = latest.ItemName;
             TotalProgress = latest.Fraction * 100.0;
 
-            var (_, rateText, _) = _transferRateCalculator.Update(
+            var rateSnapshot = _transferRateCalculator.UpdateSnapshot(
                 latest.TransferredBytes,
                 latest.TotalBytes);
 
-            TransferRateText = _transferRuntime.Snapshot.Phase == DesktopTransferPhase.Transferring
-                ? rateText
-                : "";
+            bool isTransferring = _transferRuntime.Snapshot.Phase == DesktopTransferPhase.Transferring;
+            TransferRateText = isTransferring ? rateSnapshot.RateText : "";
+            RemainingTimeText = isTransferring ? rateSnapshot.RemainingTimeText : "";
+            ElapsedTimeText = rateSnapshot.ElapsedTimeText;
             TransferredBytesText =
                 $"{TransferItemViewModel.FormatSize(latest.TransferredBytes)} / " +
                 $"{TransferItemViewModel.FormatSize(latest.TotalBytes)}";

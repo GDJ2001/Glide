@@ -285,6 +285,24 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
             }
             DesktopTransferResult result = await operationTask.ConfigureAwait(false);
             observer.MarkCompleted();
+            if (result.Success)
+            {
+                TimeSpan activeElapsed = observer.TotalActiveElapsed;
+                if (activeElapsed > TimeSpan.Zero)
+                {
+                    long transferred = observer.SessionTransferredBytes > 0
+                        ? observer.SessionTransferredBytes
+                        : result.VerifiedBytes;
+                    double avgBps = transferred > 0
+                        ? transferred / activeElapsed.TotalSeconds
+                        : 0;
+                    result = result with
+                    {
+                        ElapsedDuration = activeElapsed,
+                        AverageBytesPerSecond = avgBps
+                    };
+                }
+            }
             DesktopTransferPhase phase = result switch
             {
                 { Success: true } => DesktopTransferPhase.Completed,
@@ -400,17 +418,42 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
         private readonly IDesktopTransferInteraction _inner;
         private readonly DesktopTransferDirection _direction;
         private readonly Guid _runId;
+        private readonly object _timingLock = new();
         private readonly DesktopTransferRateCalculator _rate = new();
         private long _lastProgressTimestamp;
         private string? _lastProgressItem;
+        private DesktopTransferProgress? _lastProgress;
         private long _lastProgressBytes;
+        private long _lastTotalBytes;
         private DesktopTransferPhase _lastPhase = DesktopTransferPhase.Preparing;
+        private CancellationTokenSource? _heartbeatCts;
         private int _completed;
         private bool _rateSeeded;
         private const long ProgressIntervalMilliseconds = 200; // <= 5 Hz max
+        private const long HeartbeatSilenceMilliseconds = 900;
         public string PeerName { get; private set; }
         public bool IsResumable { get; private set; }
         public string? ResumableSessionId { get; private set; }
+        public TimeSpan TotalActiveElapsed
+        {
+            get
+            {
+                lock (_timingLock)
+                {
+                    return _rate.TotalActiveElapsed;
+                }
+            }
+        }
+        public long SessionTransferredBytes
+        {
+            get
+            {
+                lock (_timingLock)
+                {
+                    return _rate.SessionTransferredBytes;
+                }
+            }
+        }
 
         public RuntimeInteraction(DesktopTransferRuntime owner, IDesktopTransferInteraction inner,
             DesktopTransferDirection direction, string peerName, Guid runId)
@@ -421,9 +464,20 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
             PeerName = peerName;
             _runId = runId;
             _rate.Reset();
+            _rate.PauseTiming();
         }
 
-        public void MarkCompleted() => Interlocked.Exchange(ref _completed, 1);
+        public void MarkCompleted()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                StopHeartbeat();
+                lock (_timingLock)
+                {
+                    _rate.PauseTiming();
+                }
+            }
+        }
 
         public override void OnResumableBatchReady(DesktopTransferDirection direction, string originalSessionId)
         {
@@ -473,28 +527,58 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
         public override void OnProgress(DesktopTransferProgress progress)
         {
             if (Volatile.Read(ref _completed) != 0) return;
-            if (!_rateSeeded)
-            {
-                _rate.Reset(progress.TransferredBytes);
-                _rateSeeded = true;
-            }
-            _lastProgressBytes = progress.TransferredBytes;
-            // File streaming must not wait for a UI dispatch on every 64 KiB record.
-            // Always publish the first update, item changes, and the final byte.
+
             long now = Stopwatch.GetTimestamp();
-            bool isFinal = progress.TransferredBytes >= progress.TotalBytes;
-            bool itemChanged = !string.Equals(_lastProgressItem, progress.ItemName, StringComparison.Ordinal);
-            if (!isFinal && !itemChanged &&
-                Stopwatch.GetElapsedTime(_lastProgressTimestamp, now).TotalMilliseconds < ProgressIntervalMilliseconds)
+            bool shouldEmit;
+            lock (_timingLock)
+            {
+                if (!_rateSeeded)
+                {
+                    _rate.Reset(progress.TransferredBytes);
+                    if (_lastPhase != DesktopTransferPhase.Transferring)
+                    {
+                        _rate.PauseTiming();
+                    }
+                    _rateSeeded = true;
+                }
+                _lastProgress = progress;
+                _lastProgressBytes = progress.TransferredBytes;
+                _lastTotalBytes = progress.TotalBytes;
+
+                // File streaming must not wait for a UI dispatch on every 64 KiB record.
+                // Always publish the first update, item changes, and the final byte.
+                bool isFinal = progress.TransferredBytes >= progress.TotalBytes;
+                bool itemChanged = !string.Equals(_lastProgressItem, progress.ItemName, StringComparison.Ordinal);
+                shouldEmit = isFinal || itemChanged ||
+                    Stopwatch.GetElapsedTime(_lastProgressTimestamp, now).TotalMilliseconds >= ProgressIntervalMilliseconds;
+                if (shouldEmit)
+                {
+                    _lastProgressTimestamp = now;
+                    _lastProgressItem = progress.ItemName;
+                }
+            }
+
+            if (!shouldEmit)
             {
                 return;
             }
 
-            _lastProgressTimestamp = now;
-            _lastProgressItem = progress.ItemName;
             _inner.OnProgress(progress);
-            var rate = _rate.Update(progress.TransferredBytes, progress.TotalBytes);
-            _owner.NotifyEvent(new TransferEvent.ProgressUpdated(progress, rate.BytesPerSecond, rate.RateText, rate.TransferredBytesText));
+            DesktopTransferRateSnapshot rate;
+            lock (_timingLock)
+            {
+                rate = _rate.UpdateSnapshot(progress.TransferredBytes, progress.TotalBytes);
+            }
+            _owner.NotifyEvent(new TransferEvent.ProgressUpdated(
+                progress,
+                rate.BytesPerSecond,
+                rate.RateText,
+                rate.TransferredBytesText,
+                rate.EstimatedRemaining,
+                rate.RemainingTimeText,
+                rate.Elapsed,
+                rate.ElapsedTimeText,
+                rate.IsStalled));
         }
         public override void OnItemStatus(DesktopTransferDirection direction, string itemName, string status)
         {
@@ -506,11 +590,36 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
         public override void OnPhase(DesktopTransferDirection direction, DesktopTransferPhase phase)
         {
             if (Volatile.Read(ref _completed) != 0) return;
-            // Verification and destination commit can take time after the last network byte.
-            // Do not fold that pause into the rate of the next file in the batch.
-            if (phase == DesktopTransferPhase.Transferring && _lastPhase != phase)
-                _rate.Reset(_lastProgressBytes);
-            _lastPhase = phase;
+            bool enteredTransferring = false;
+            bool leftTransferring = false;
+            lock (_timingLock)
+            {
+                // Verification and destination commit can take time after the last network byte.
+                // Do not fold that pause into active transfer elapsed time or the next file's rate.
+                if (phase == DesktopTransferPhase.Transferring && _lastPhase != phase)
+                {
+                    if (_rateSeeded)
+                    {
+                        _rate.ResetRateWindow(_lastProgressBytes);
+                    }
+                    _rate.ResumeTiming();
+                    enteredTransferring = true;
+                }
+                else if (phase != DesktopTransferPhase.Transferring && _lastPhase == DesktopTransferPhase.Transferring)
+                {
+                    _rate.PauseTiming();
+                    leftTransferring = true;
+                }
+                _lastPhase = phase;
+            }
+            if (enteredTransferring)
+            {
+                StartHeartbeat();
+            }
+            else if (leftTransferring)
+            {
+                StopHeartbeat();
+            }
             _inner.OnPhase(direction, phase);
             string message = phase switch
             {
@@ -529,6 +638,85 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
                 RunId: _runId,
                 IsResumable: IsResumable,
                 ResumableSessionId: ResumableSessionId));
+        }
+
+        private void StartHeartbeat()
+        {
+            if (Volatile.Read(ref _completed) != 0) return;
+            CancellationTokenSource nextCts = new();
+            CancellationTokenSource? previous;
+            lock (_timingLock)
+            {
+                if (Volatile.Read(ref _completed) != 0 || _lastPhase != DesktopTransferPhase.Transferring)
+                {
+                    nextCts.Dispose();
+                    return;
+                }
+                previous = _heartbeatCts;
+                _heartbeatCts = nextCts;
+            }
+            previous?.Cancel();
+            previous?.Dispose();
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                    while (await timer.WaitForNextTickAsync(nextCts.Token).ConfigureAwait(false))
+                    {
+                        if (Volatile.Read(ref _completed) != 0) break;
+                        DesktopTransferProgress? latest;
+                        DesktopTransferRateSnapshot? snap = null;
+                        lock (_timingLock)
+                        {
+                            if (_lastPhase != DesktopTransferPhase.Transferring || _lastProgress is null)
+                                continue;
+                            long now = Stopwatch.GetTimestamp();
+                            if (Stopwatch.GetElapsedTime(_lastProgressTimestamp, now).TotalMilliseconds < HeartbeatSilenceMilliseconds)
+                                continue;
+                            latest = _lastProgress;
+                            snap = _rate.EvaluateTick(_lastProgressBytes, _lastTotalBytes);
+                            _lastProgressTimestamp = now;
+                        }
+                        if (latest != null && snap != null)
+                        {
+                            _owner.NotifyEvent(new TransferEvent.ProgressUpdated(
+                                latest,
+                                snap.BytesPerSecond,
+                                snap.RateText,
+                                snap.TransferredBytesText,
+                                snap.EstimatedRemaining,
+                                snap.RemainingTimeText,
+                                snap.Elapsed,
+                                snap.ElapsedTimeText,
+                                snap.IsStalled));
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch
+                {
+                    // Never allow heartbeat diagnostics to fault a transfer runtime.
+                }
+            }, CancellationToken.None);
+        }
+
+        private void StopHeartbeat()
+        {
+            CancellationTokenSource? cts;
+            lock (_timingLock)
+            {
+                cts = _heartbeatCts;
+                _heartbeatCts = null;
+            }
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+                cts.Dispose();
+            }
         }
     }
 

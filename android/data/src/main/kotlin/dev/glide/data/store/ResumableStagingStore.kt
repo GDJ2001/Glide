@@ -1,5 +1,6 @@
 package dev.glide.data.store
 
+import dev.glide.core.ports.ReceiverResumeStream
 import dev.glide.core.resume.ContentDigestTree
 import dev.glide.core.resume.ResumeToken
 import dev.glide.data.db.ResumableBatchDao
@@ -7,15 +8,20 @@ import dev.glide.data.db.ResumableSessionDao
 import dev.glide.data.db.ResumableSessionEntity
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 /**
@@ -342,6 +348,207 @@ class ResumableStagingStore(
         }
 
     /**
+     * Opens a single contiguous private file (`payload.part`) buffered with a 1 MiB stream and
+     * checkpoints durable progress (fsync + Room compareAndAdvance) every 32 MiB or 1 second instead
+     * of allocating/fsyncing per-chunk temporary files on every 1 MiB chunk.
+     */
+    suspend fun openContiguousReceiverStream(
+        originalSessionId: String,
+        itemId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ReceiverResumeStream? = withContext(ioDispatcher) {
+        val journal = resumableSessionDao.get(originalSessionId, itemId)
+            ?: return@withContext null
+        if (journal.journalRole != ResumableSessionEntity.ROLE_RECEIVER ||
+            nowMs >= journal.expiresAtMs
+        ) {
+            return@withContext null
+        }
+
+        val itemDir = journal.stagingPath?.let(::File) ?: return@withContext null
+        if (!isInsideStagingRoot(itemDir)) {
+            return@withContext null
+        }
+        if (!itemDir.exists() && !itemDir.mkdirs()) {
+            return@withContext null
+        }
+
+        val prefix = decodeVerifiedPrefix(journal.verifiedChunkHashesHex)
+        if (prefix.size.toLong() != journal.verifiedChunks) {
+            return@withContext null
+        }
+
+        val payloadFile = File(itemDir, PAYLOAD_PART_FILE_NAME)
+        val raf = RandomAccessFile(payloadFile, "rw")
+        try {
+            if (raf.length() < journal.contiguousByteOffset) {
+                raf.close()
+                return@withContext null
+            }
+            raf.setLength(journal.contiguousByteOffset)
+            raf.seek(journal.contiguousByteOffset)
+        } catch (t: Throwable) {
+            try { raf.close() } catch (_: Throwable) {}
+            throw t
+        }
+
+        val rawOut = object : OutputStream() {
+            override fun write(b: Int) {
+                raf.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                raf.write(b, off, len)
+            }
+        }
+        val bufferedOut = BufferedOutputStream(rawOut, CONTIGUOUS_WRITE_BUFFER_BYTES)
+
+        ContiguousReceiverStreamImpl(
+            originalSessionId = originalSessionId,
+            itemId = itemId,
+            journal = journal,
+            raf = raf,
+            bufferedOut = bufferedOut,
+            initialHashesCsv = journal.verifiedChunkHashesHex
+        )
+    }
+
+    /**
+     * Atomically promotes a completely received and live-verified `payload.part` directly into
+     * [destinationStagingFile], eliminating duplicate staging writes.
+     */
+    suspend fun promoteContiguousPayloadToStaging(
+        originalSessionId: String,
+        itemId: String,
+        destinationStagingFile: File
+    ): Boolean = withContext(ioDispatcher) {
+        val journal = resumableSessionDao.get(originalSessionId, itemId)
+            ?: return@withContext false
+        val itemDir = journal.stagingPath?.let(::File) ?: return@withContext false
+        if (!isInsideStagingRoot(itemDir)) return@withContext false
+
+        val payloadFile = File(itemDir, PAYLOAD_PART_FILE_NAME)
+        if (!payloadFile.isFile || payloadFile.length() != journal.totalBytes) {
+            return@withContext false
+        }
+
+        destinationStagingFile.parentFile?.let { parent ->
+            if (!parent.exists() && !parent.mkdirs()) {
+                return@withContext false
+            }
+        }
+
+        atomicReplace(payloadFile, destinationStagingFile)
+        destinationStagingFile.isFile && destinationStagingFile.length() == journal.totalBytes
+    }
+
+    private inner class ContiguousReceiverStreamImpl(
+        private val originalSessionId: String,
+        private val itemId: String,
+        private val journal: ResumableSessionEntity,
+        private val raf: RandomAccessFile,
+        private val bufferedOut: BufferedOutputStream,
+        initialHashesCsv: String
+    ) : ReceiverResumeStream {
+
+        private val chunkCount = totalChunkCount(journal.totalBytes, journal.chunkSize)
+        private val hashesCsvBuilder = StringBuilder(initialHashesCsv)
+        private val closed = AtomicBoolean(false)
+
+        private var committedChunks = journal.verifiedChunks
+        private var committedOffset = journal.contiguousByteOffset
+        private var pendingChunks = journal.verifiedChunks
+        private var pendingOffset = journal.contiguousByteOffset
+        private var bytesSinceCheckpoint = 0L
+        private var lastCheckpointNanos = System.nanoTime()
+
+        override val outputStream: OutputStream = bufferedOut
+
+        override suspend fun recordVerifiedChunk(
+            chunkIndex: Long,
+            chunkBytes: Int,
+            sha256Hex: String
+        ): Boolean {
+            if (closed.get() ||
+                chunkIndex != pendingChunks ||
+                chunkIndex !in 0 until chunkCount ||
+                chunkBytes != expectedChunkLength(journal.totalBytes, journal.chunkSize, chunkIndex) ||
+                !LOWER_HEX_64.matches(sha256Hex)
+            ) {
+                return false
+            }
+
+            if (hashesCsvBuilder.isNotEmpty()) {
+                hashesCsvBuilder.append(',')
+            }
+            hashesCsvBuilder.append(sha256Hex)
+            pendingChunks++
+            pendingOffset = min(journal.totalBytes, pendingOffset + chunkBytes.toLong())
+            bytesSinceCheckpoint += chunkBytes.toLong()
+
+            val now = System.nanoTime()
+            val shouldCheckpoint = bytesSinceCheckpoint >= CHECKPOINT_INTERVAL_BYTES ||
+                (now - lastCheckpointNanos) >= CHECKPOINT_INTERVAL_NANOS ||
+                pendingOffset >= journal.totalBytes
+
+            if (shouldCheckpoint) {
+                return persistCheckpointInternal(now)
+            }
+            return true
+        }
+
+        override suspend fun flushCheckpoint() {
+            if (pendingChunks > committedChunks) {
+                if (!persistCheckpointInternal(System.nanoTime())) {
+                    throw IllegalStateException("Failed to flush resume checkpoint to database")
+                }
+            }
+        }
+
+        private suspend fun persistCheckpointInternal(nowNanos: Long): Boolean = withContext(ioDispatcher) {
+            if (pendingChunks == committedChunks) return@withContext true
+            bufferedOut.flush()
+            raf.fd.sync()
+            val advanced = resumableSessionDao.compareAndAdvance(
+                originalSessionId = originalSessionId,
+                itemId = itemId,
+                expectedVerifiedChunks = committedChunks,
+                expectedContiguousByteOffset = committedOffset,
+                newVerifiedChunks = pendingChunks,
+                newContiguousByteOffset = pendingOffset,
+                newVerifiedChunkHashesHex = hashesCsvBuilder.toString(),
+                updatedAtMs = System.currentTimeMillis()
+            )
+            if (advanced != 1) {
+                return@withContext false
+            }
+            committedChunks = pendingChunks
+            committedOffset = pendingOffset
+            bytesSinceCheckpoint = 0L
+            lastCheckpointNanos = nowNanos
+            true
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    if (pendingChunks > committedChunks) {
+                        runBlocking {
+                            persistCheckpointInternal(System.nanoTime())
+                        }
+                    } else {
+                        bufferedOut.flush()
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort flush on synchronous close; suspend flushCheckpoint() throws directly.
+                } finally {
+                    try { raf.close() } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
+
+    /**
      * Records exactly the next receiver chunk from the authenticated transfer stream.
      *
      * The chunk is hashed locally, fsynced to a private temporary file, then the DB prefix is
@@ -586,55 +793,105 @@ class ResumableStagingStore(
                 return@withContext ResumeReceiverRevalidationResult.JournalMismatch
             }
 
+            val validFile = java.io.File(itemDir, PAYLOAD_PART_FILE_NAME)
             var validChunks = 0L
             var validOffset = 0L
-            while (validChunks <
-                journal.verifiedChunks
-            ) {
-                val file =
-                    chunkFile(
-                        itemDir,
-                        validChunks
-                    )
-                val expectedLength =
-                    expectedChunkLength(
-                        journal.totalBytes,
-                        journal.chunkSize,
-                        validChunks
-                    )
-                if (!file.isFile ||
-                    file.length() !=
-                        expectedLength
-                            .toLong() ||
-                    sha256Hex(
-                        file
-                    ) !=
-                        prefix[
+
+            if (validFile.isFile) {
+                val actualLength = validFile.length()
+                val reusableDigest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                BufferedInputStream(FileInputStream(validFile), COPY_BUFFER_BYTES).use { input ->
+                    while (validChunks < journal.verifiedChunks) {
+                        val expectedLength = expectedChunkLength(
+                            journal.totalBytes,
+                            journal.chunkSize,
                             validChunks
-                                .toInt()
-                        ]
-                ) {
-                    break
+                        )
+                        if (validOffset + expectedLength.toLong() > actualLength) {
+                            break
+                        }
+                        reusableDigest.reset()
+                        var chunkRead = 0
+                        while (chunkRead < expectedLength) {
+                            val n = input.read(
+                                buffer,
+                                0,
+                                minOf(buffer.size, expectedLength - chunkRead)
+                            )
+                            if (n <= 0) break
+                            reusableDigest.update(buffer, 0, n)
+                            chunkRead += n
+                        }
+                        if (chunkRead != expectedLength ||
+                            toHex(reusableDigest.digest()) != prefix[validChunks.toInt()]
+                        ) {
+                            break
+                        }
+                        validOffset += expectedLength.toLong()
+                        validChunks++
+                    }
                 }
 
-                validOffset +=
-                    expectedLength
-                        .toLong()
-                validChunks++
-            }
+                if (requirePositiveRemainder && validChunks > 0 && validOffset == journal.totalBytes) {
+                    validChunks--
+                    validOffset = validChunks * journal.chunkSize
+                }
 
-            if (requirePositiveRemainder && validChunks > 0 && validOffset == journal.totalBytes) {
-                validChunks--
-                validOffset = validChunks * journal.chunkSize
+                if (actualLength != validOffset) {
+                    RandomAccessFile(validFile, "rw").use { it.setLength(validOffset) }
+                }
+            } else {
+                while (validChunks <
+                    journal.verifiedChunks
+                ) {
+                    val file =
+                        chunkFile(
+                            itemDir,
+                            validChunks
+                        )
+                    val expectedLength =
+                        expectedChunkLength(
+                            journal.totalBytes,
+                            journal.chunkSize,
+                            validChunks
+                        )
+                    if (!file.isFile ||
+                        file.length() !=
+                            expectedLength
+                                .toLong() ||
+                        sha256Hex(
+                            file
+                        ) !=
+                            prefix[
+                                validChunks
+                                    .toInt()
+                            ]
+                    ) {
+                        break
+                    }
+
+                    validOffset +=
+                        expectedLength
+                            .toLong()
+                    validChunks++
+                }
+
+                if (requirePositiveRemainder && validChunks > 0 && validOffset == journal.totalBytes) {
+                    validChunks--
+                    validOffset = validChunks * journal.chunkSize
+                }
             }
 
             if (validChunks <
                 journal.verifiedChunks
             ) {
-                deleteChunkSuffix(
-                    itemDir,
-                    validChunks
-                )
+                if (!validFile.isFile) {
+                    deleteChunkSuffix(
+                        itemDir,
+                        validChunks
+                    )
+                }
                 val validPrefix =
                     prefix.take(
                         validChunks.toInt()
@@ -838,72 +1095,109 @@ class ResumableStagingStore(
                     "SHA-256"
                 )
             var copied = 0L
+            val contiguousPayload = File(itemDir, PAYLOAD_PART_FILE_NAME)
 
-            for (index in prefix.indices) {
-                val chunk =
-                    chunkFile(
-                        itemDir,
-                        index.toLong()
-                    )
-                val expectedLength =
-                    expectedChunkLength(
-                        journal.totalBytes,
-                        journal.chunkSize,
-                        index.toLong()
-                    )
-                if (!chunk.isFile ||
-                    chunk.length() !=
-                        expectedLength.toLong()
-                ) {
+            if (contiguousPayload.isFile) {
+                if (contiguousPayload.length() != journal.totalBytes) {
                     return@withContext null
                 }
-
-                val chunkDigest =
-                    MessageDigest.getInstance(
-                        "SHA-256"
-                    )
-                FileInputStream(
-                    chunk
-                ).use { input ->
-                    val buffer =
-                        ByteArray(
-                            COPY_BUFFER_BYTES
+                val chunkDigest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                BufferedInputStream(FileInputStream(contiguousPayload), COPY_BUFFER_BYTES).use { input ->
+                    for (index in prefix.indices) {
+                        val expectedLength = expectedChunkLength(
+                            journal.totalBytes,
+                            journal.chunkSize,
+                            index.toLong()
                         )
-                    while (true) {
-                        val read =
-                            input.read(buffer)
-                        if (read < 0) {
-                            break
+                        chunkDigest.reset()
+                        var chunkRead = 0
+                        while (chunkRead < expectedLength) {
+                            val n = input.read(
+                                buffer,
+                                0,
+                                minOf(buffer.size, expectedLength - chunkRead)
+                            )
+                            if (n < 0) return@withContext null
+                            if (n == 0) continue
+                            chunkDigest.update(buffer, 0, n)
+                            wholeDigest.update(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                            chunkRead += n
+                            copied += n.toLong()
                         }
-                        if (read == 0) {
-                            continue
+                        if (toHex(chunkDigest.digest()) != prefix[index]) {
+                            return@withContext null
                         }
-                        chunkDigest.update(
-                            buffer,
-                            0,
-                            read
-                        )
-                        wholeDigest.update(
-                            buffer,
-                            0,
-                            read
-                        )
-                        output.write(
-                            buffer,
-                            0,
-                            read
-                        )
-                        copied +=
-                            read.toLong()
                     }
                 }
+            } else {
+                for (index in prefix.indices) {
+                    val chunk =
+                        chunkFile(
+                            itemDir,
+                            index.toLong()
+                        )
+                    val expectedLength =
+                        expectedChunkLength(
+                            journal.totalBytes,
+                            journal.chunkSize,
+                            index.toLong()
+                        )
+                    if (!chunk.isFile ||
+                        chunk.length() !=
+                            expectedLength.toLong()
+                    ) {
+                        return@withContext null
+                    }
 
-                if (toHex(
-                        chunkDigest.digest()
-                    ) !=
-                    prefix[index]
-                ) {
-                    return@withContext null
+                    val chunkDigest =
+                        MessageDigest.getInstance(
+                            "SHA-256"
+                        )
+                    FileInputStream(
+                        chunk
+                    ).use { input ->
+                        val buffer =
+                            ByteArray(
+                                COPY_BUFFER_BYTES
+                            )
+                        while (true) {
+                            val read =
+                                input.read(buffer)
+                            if (read < 0) {
+                                break
+                            }
+                            if (read == 0) {
+                                continue
+                            }
+                            chunkDigest.update(
+                                buffer,
+                                0,
+                                read
+                            )
+                            wholeDigest.update(
+                                buffer,
+                                0,
+                                read
+                            )
+                            output.write(
+                                buffer,
+                                0,
+                                read
+                            )
+                            copied +=
+                                read.toLong()
+                        }
+                    }
+
+                    if (toHex(
+                            chunkDigest.digest()
+                        ) !=
+                        prefix[index]
+                    ) {
+                        return@withContext null
+                    }
                 }
             }
 
@@ -1013,6 +1307,34 @@ class ResumableStagingStore(
                 )
             ) {
                 return@withContext false
+            }
+
+            val contiguousPayload = File(itemDir, PAYLOAD_PART_FILE_NAME)
+            if (contiguousPayload.isFile) {
+                val verified = verifyContiguousPayload(
+                    payloadFile = contiguousPayload,
+                    journal = journal,
+                    prefix = prefix,
+                    expectedWholeFileSha256Hex = expectedWholeFileSha256Hex
+                )
+                if (!verified) {
+                    return@withContext false
+                }
+                destinationFile.parentFile?.let { parent ->
+                    if (!parent.exists() && !parent.mkdirs()) {
+                        return@withContext false
+                    }
+                }
+                val promoted = promoteVerifiedFile(
+                    source = contiguousPayload,
+                    destination = destinationFile,
+                    expectedSize = journal.totalBytes,
+                    expectedSha256Hex = expectedWholeFileSha256Hex
+                )
+                if (promoted) {
+                    purgeInternal(journal)
+                }
+                return@withContext promoted
             }
 
             val assembled =
@@ -1202,6 +1524,39 @@ class ResumableStagingStore(
                 if (!parent.exists() && !parent.mkdirs()) {
                     return@withContext false
                 }
+            }
+
+            val contiguousPayload = File(itemDir, PAYLOAD_PART_FILE_NAME)
+            if (contiguousPayload.isFile) {
+                val verified = verifyContiguousPayload(
+                    payloadFile = contiguousPayload,
+                    journal = journal,
+                    prefix = prefix,
+                    expectedWholeFileSha256Hex = expectedWholeFileSha256Hex
+                )
+                if (!verified) {
+                    return@withContext false
+                }
+                if (destinationStagingFile.exists()) {
+                    destinationStagingFile.delete()
+                }
+                if (consumeChunksInPlace) {
+                    atomicReplace(contiguousPayload, destinationStagingFile)
+                } else {
+                    FileOutputStream(destinationStagingFile).use { out ->
+                        val buffer = ByteArray(COPY_BUFFER_BYTES)
+                        BufferedInputStream(FileInputStream(contiguousPayload), COPY_BUFFER_BYTES).use { input ->
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                if (n > 0) out.write(buffer, 0, n)
+                            }
+                        }
+                        out.fd.sync()
+                    }
+                }
+                return@withContext destinationStagingFile.isFile &&
+                    destinationStagingFile.length() == journal.totalBytes
             }
 
             if (!consumeChunksInPlace) {
@@ -1859,12 +2214,54 @@ class ResumableStagingStore(
         )
     }
 
+    private fun verifyContiguousPayload(
+        payloadFile: File,
+        journal: ResumableSessionEntity,
+        prefix: List<String>,
+        expectedWholeFileSha256Hex: String
+    ): Boolean {
+        if (!payloadFile.isFile || payloadFile.length() != journal.totalBytes) {
+            return false
+        }
+        val wholeDigest = MessageDigest.getInstance("SHA-256")
+        val chunkDigest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        BufferedInputStream(FileInputStream(payloadFile), COPY_BUFFER_BYTES).use { input ->
+            for (index in prefix.indices) {
+                val expectedLen = expectedChunkLength(
+                    journal.totalBytes,
+                    journal.chunkSize,
+                    index.toLong()
+                )
+                chunkDigest.reset()
+                var chunkRead = 0
+                while (chunkRead < expectedLen) {
+                    val n = input.read(buffer, 0, minOf(buffer.size, expectedLen - chunkRead))
+                    if (n < 0) return false
+                    if (n == 0) continue
+                    chunkDigest.update(buffer, 0, n)
+                    wholeDigest.update(buffer, 0, n)
+                    chunkRead += n
+                }
+                if (toHex(chunkDigest.digest()) != prefix[index]) {
+                    return false
+                }
+            }
+        }
+        return toHex(wholeDigest.digest()) == expectedWholeFileSha256Hex
+    }
+
     private fun toHex(
         value: ByteArray
-    ): String =
-        value.joinToString("") {
-            "%02x".format(it)
+    ): String {
+        val chars = CharArray(value.size * 2)
+        for (i in value.indices) {
+            val v = value[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
         }
+        return String(chars)
+    }
 
     private fun promoteVerifiedFile(
         source: File,
@@ -2005,6 +2402,14 @@ class ResumableStagingStore(
             Regex(
                 "^[0-9a-f]{64}$"
             )
+        private val HEX_CHARS = charArrayOf(
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        )
+        internal const val PAYLOAD_PART_FILE_NAME = "payload.part"
+        internal const val CONTIGUOUS_WRITE_BUFFER_BYTES = 1024 * 1024 // 1 MiB sequential write buffer
+        internal const val CHECKPOINT_INTERVAL_BYTES = 32L * 1024L * 1024L // 32 MiB durable checkpoint interval
+        internal const val CHECKPOINT_INTERVAL_NANOS = 1_000_000_000L // 1 second durable checkpoint interval
         private const val
             MAX_SOURCE_HANDLE_CHARS = 512
         private const val
@@ -2012,7 +2417,7 @@ class ResumableStagingStore(
             16 * 1024 * 1024
         private const val
             COPY_BUFFER_BYTES =
-            64 * 1024
+            1024 * 1024
     }
 }
 

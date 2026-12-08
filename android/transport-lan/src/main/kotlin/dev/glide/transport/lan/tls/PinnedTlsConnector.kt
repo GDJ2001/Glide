@@ -120,10 +120,13 @@ class PinnedTlsConnector(
                 }
             }
 
-            // 3. Connect raw TCP socket with 5-second timeout (or per-endpoint override)
+            // 3. Tune TCP buffers & disable Nagle BEFORE connect() so SYN negotiates full window scaling
+            LanSocketTuning.applyHighThroughputOptions(rawSocket)
+
+            // 4. Connect raw TCP socket with 5-second timeout (or per-endpoint override)
             rawSocket.connect(InetSocketAddress(address, port), connectTimeoutOverrideMs ?: connectTimeoutMs)
 
-            // 4. Wrap with TLS 1.3 and PinnedTrustManager
+            // 5. Wrap with TLS 1.3 and PinnedTrustManager
             val trustManager = PinnedTrustManager(expectedSpkiSha256Hex)
             val sslContext = LanTlsProvider.createTls13Context()
             sslContext.init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
@@ -134,6 +137,8 @@ class PinnedTlsConnector(
                 port,
                 true
             ) as SSLSocket
+
+            runCatching { sslSocket.tcpNoDelay = true }
 
             sslSocket.useClientMode = true
             sslSocket.enabledProtocols = arrayOf(PROTOCOL_TLS_V1_3)

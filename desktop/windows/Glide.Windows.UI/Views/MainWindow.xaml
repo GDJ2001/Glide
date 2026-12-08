@@ -355,12 +355,16 @@
                                     <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="{Binding Transfer.Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Transfer.Title}" />
-                                        <TextBlock Text="{Binding Transfer.PhaseText}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
+                                        <TextBlock Text="{Binding Transfer.PhaseWithElapsedText}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,3,0,0" />
                                         <TextBlock Text="{Binding Transfer.CurrentFile}" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,3,0,0" />
                                     </StackPanel>
                                     <StackPanel x:Name="ActivityTransferActions" Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="{Binding Transfer.BytesText}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,12,0" />
-                                        <TextBlock Text="{Binding Transfer.RateText}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0" />
+                                        <TextBlock Text="{Binding Transfer.RateText}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                        <Border Background="{DynamicResource SurfaceRaisedBrush}" CornerRadius="6" Padding="8,3" VerticalAlignment="Center" Margin="0,0,12,0"
+                                                Visibility="{Binding Transfer.HasRemainingTime, Converter={StaticResource BoolToVis}}">
+                                            <TextBlock Text="{Binding Transfer.RemainingTimeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center" />
+                                        </Border>
                                         <Button x:Name="ActivityStopResumeButton"
                                                 Style="{StaticResource CompactIconButtonStyle}"
                                                 Command="{Binding ToggleStopResumeTransferCommand}"
@@ -486,6 +490,8 @@
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Transfer.BytesText}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                        <TextBlock Text="{Binding Transfer.RateAndEtaText}" Foreground="{DynamicResource PrimaryBrush}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"
+                                   Visibility="{Binding Transfer.HasRateAndEta, Converter={StaticResource BoolToVis}}" />
                         <Button Style="{StaticResource CompactIconButtonStyle}"
                                 Width="30" Height="30" MinWidth="30" MinHeight="30"
                                 Command="{Binding ToggleStopResumeTransferCommand}"

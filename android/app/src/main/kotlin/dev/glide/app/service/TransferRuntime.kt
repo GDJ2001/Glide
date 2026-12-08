@@ -52,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Collections
 import java.util.UUID
@@ -1154,79 +1155,104 @@ class TransferRuntime private constructor(
             )
             var observedOrigSessionId = coordinator.originalResumableSessionId
             activeCoordinatorJob = scope.launch {
-                coordinator.state.collect { sessionState ->
-                    if (activeCoordinator !== coordinator) return@collect
-                    val currentOrigSessionId = coordinator.originalResumableSessionId
-                    if (currentOrigSessionId != null && currentOrigSessionId != observedOrigSessionId) {
-                        observedOrigSessionId = currentOrigSessionId
-                        bumpRetainedTransfersVersion()
-                    }
-                    diagnosticsObserver?.onSessionState(sessionState)
-
-                    val committedKeys = coordinator.committedItemFiles
-                        .mapKeys { it.key.value }
-                        .mapValues { it.value.value }
-                    val nextUiState = statePresenter.present(
-                        sessionState = sessionState,
-                        peerDisplayName = peerDisplayName,
-                        committedFileKey = coordinator.lastCommittedFileHandle?.value,
-                        committedItemKeys = committedKeys,
-                        current = _transferState.value
-                    )
-                    val resolvedUiState = if (nextUiState is TransferUiState.Transferring &&
-                        coordinator.originalResumableSessionId != null
-                    ) {
-                        nextUiState.copy(isResumable = true)
-                    } else {
-                        nextUiState
-                    }
-                    if (resolvedUiState != null && sessionState.phase != SessionPhase.Interrupted) {
-                        _transferState.value = resolvedUiState
-                    }
-
-                    // Keep the service and its single-operation gate active while verified
-                    // received files are being published to the selected public folder.
-                    val pendingPublicSave = resolvedUiState is TransferUiState.Completed &&
-                        resolvedUiState.role == dev.glide.core.domain.DeviceRole.Receiver &&
-                        applicationContext != null
-                    val active = !sessionState.phase.isTerminal || pendingPublicSave
-                    _isSessionActive.value = active
-                    _activeSessionId.value = coordinator.sessionId.value.takeIf { active }
-
-                    if (sessionState.phase.isTerminal) {
-                        coordinator.awaitTerminalCleanup()
-                        val stillOwned = synchronized(lock) {
-                            activeCoordinator === coordinator
+                var timingTickerJob: Job? = null
+                try {
+                    coordinator.state.collect { sessionState ->
+                        if (activeCoordinator !== coordinator) return@collect
+                        val currentOrigSessionId = coordinator.originalResumableSessionId
+                        if (currentOrigSessionId != null && currentOrigSessionId != observedOrigSessionId) {
+                            observedOrigSessionId = currentOrigSessionId
+                            bumpRetainedTransfersVersion()
                         }
-                        if (!stillOwned) return@collect
-                        if (sessionState.phase == SessionPhase.Interrupted) {
-                            val pausedUi = buildPausedStateIfRetained(coordinator, sessionState, peerDisplayName)
-                            if (pausedUi != null) {
-                                _transferState.value = pausedUi
-                            } else if (resolvedUiState != null) {
-                                _transferState.value = resolvedUiState
-                            }
-                        }
-                        val shouldSave = synchronized(lock) {
-                            if (autoSavedSessionId == coordinator.sessionId.value) false
-                            else {
-                                autoSavedSessionId = coordinator.sessionId.value
-                                true
-                            }
-                        }
-                        if (shouldSave && resolvedUiState is TransferUiState.Completed &&
-                            resolvedUiState.role == dev.glide.core.domain.DeviceRole.Receiver
+                        diagnosticsObserver?.onSessionState(sessionState)
+
+                        val committedKeys = coordinator.committedItemFiles
+                            .mapKeys { it.key.value }
+                            .mapValues { it.value.value }
+                        val nextUiState = statePresenter.present(
+                            sessionState = sessionState,
+                            peerDisplayName = peerDisplayName,
+                            committedFileKey = coordinator.lastCommittedFileHandle?.value,
+                            committedItemKeys = committedKeys,
+                            current = _transferState.value
+                        )
+                        val resolvedUiState = if (nextUiState is TransferUiState.Transferring &&
+                            coordinator.originalResumableSessionId != null
                         ) {
-                            try {
-                                autoSaveVerifiedFiles(resolvedUiState)
-                            } catch (e: Exception) {
-                                _autoSaveStatus.value = ExportUiStatus.Failed(
-                                    "Could not save the verified files: ${e.message ?: "Unknown error"}"
-                                )
-                            }
+                            nextUiState.copy(isResumable = true)
+                        } else {
+                            nextUiState
                         }
-                        finalizeTerminalCoordinator(coordinator)
+                        if (resolvedUiState != null && sessionState.phase != SessionPhase.Interrupted) {
+                            _transferState.value = resolvedUiState
+                        }
+
+                        if (sessionState.phase == SessionPhase.TransferringItem) {
+                            if (timingTickerJob == null || timingTickerJob?.isActive != true) {
+                                timingTickerJob = launch {
+                                    while (isActive) {
+                                        delay(1000L)
+                                        if (activeCoordinator !== coordinator) break
+                                        val ticked = statePresenter.tick(_transferState.value)
+                                        if (ticked != null) {
+                                            _transferState.value = ticked
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            timingTickerJob?.cancel()
+                            timingTickerJob = null
+                        }
+
+                        // Keep the service and its single-operation gate active while verified
+                        // received files are being published to the selected public folder.
+                        val pendingPublicSave = resolvedUiState is TransferUiState.Completed &&
+                            resolvedUiState.role == dev.glide.core.domain.DeviceRole.Receiver &&
+                            applicationContext != null
+                        val active = !sessionState.phase.isTerminal || pendingPublicSave
+                        _isSessionActive.value = active
+                        _activeSessionId.value = coordinator.sessionId.value.takeIf { active }
+
+                        if (sessionState.phase.isTerminal) {
+                            timingTickerJob?.cancel()
+                            timingTickerJob = null
+                            coordinator.awaitTerminalCleanup()
+                            val stillOwned = synchronized(lock) {
+                                activeCoordinator === coordinator
+                            }
+                            if (!stillOwned) return@collect
+                            if (sessionState.phase == SessionPhase.Interrupted) {
+                                val pausedUi = buildPausedStateIfRetained(coordinator, sessionState, peerDisplayName)
+                                if (pausedUi != null) {
+                                    _transferState.value = pausedUi
+                                } else if (resolvedUiState != null) {
+                                    _transferState.value = resolvedUiState
+                                }
+                            }
+                            val shouldSave = synchronized(lock) {
+                                if (autoSavedSessionId == coordinator.sessionId.value) false
+                                else {
+                                    autoSavedSessionId = coordinator.sessionId.value
+                                    true
+                                }
+                            }
+                            if (shouldSave && resolvedUiState is TransferUiState.Completed &&
+                                resolvedUiState.role == dev.glide.core.domain.DeviceRole.Receiver
+                            ) {
+                                try {
+                                    autoSaveVerifiedFiles(resolvedUiState)
+                                } catch (e: Exception) {
+                                    _autoSaveStatus.value = ExportUiStatus.Failed(
+                                        "Could not save the verified files: ${e.message ?: "Unknown error"}"
+                                    )
+                                }
+                            }
+                            finalizeTerminalCoordinator(coordinator)
+                        }
                     }
+                } finally {
+                    timingTickerJob?.cancel()
                 }
             }
         }

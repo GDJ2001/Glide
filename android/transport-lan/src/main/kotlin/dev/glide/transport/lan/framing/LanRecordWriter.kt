@@ -43,6 +43,18 @@ class LanRecordWriter(
         lastFlushNanos = System.nanoTime()
     }
 
+    /**
+     * Flushes coalesced DATA records when the upstream pipeline temporarily drains
+     * or finishes a batch burst, avoiding tail-end idle latency.
+     */
+    @Throws(IOException::class)
+    @Synchronized
+    fun flushIfPending() {
+        if (pendingDataBytes > 0) {
+            flushPending()
+        }
+    }
+
     @Throws(IOException::class)
     @Synchronized
     fun writeBootstrap(payload: ByteArray) {
@@ -150,8 +162,8 @@ class LanRecordWriter(
     }
 
     private companion object {
-        const val WRITE_BUFFER_BYTES = 256 * 1024
-        const val DATA_FLUSH_THRESHOLD_BYTES = 3 * (5 + 16 + 65520)
-        const val MAX_BATCH_DELAY_NANOS = 5_000_000L
+        const val WRITE_BUFFER_BYTES = 1024 * 1024 // 1 MiB socket coalescing buffer
+        const val DATA_FLUSH_THRESHOLD_BYTES = 15 * (5 + 16 + 65520) // ~983 KiB (15 full frames)
+        const val MAX_BATCH_DELAY_NANOS = 2_000_000L // 2 ms max tail delay
     }
 }
