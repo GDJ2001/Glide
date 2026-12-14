@@ -76,6 +76,7 @@ fun HomeScreen(
     onResumeRetained: (String) -> Unit = {},
     onDiscardRetained: (String) -> Unit = {},
     pairedDevices: List<TrustedPeerRecord> = emptyList(),
+    onlinePairedFingerprints: Set<String> = emptySet(),
     onPairDevice: () -> Unit = {},
     onSelectPairedDevice: (TrustedPeerRecord) -> Unit = {},
     recentActivities: List<RecentActivity> = emptyList(),
@@ -220,7 +221,11 @@ fun HomeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 pairedDevices.forEach { peer ->
-                    PairedDeviceCard(peer, onClick = { onSelectPairedDevice(peer) })
+                    PairedDeviceCard(
+                        peer = peer,
+                        isOnline = peer.peerFingerprintHex in onlinePairedFingerprints,
+                        onClick = { onSelectPairedDevice(peer) }
+                    )
                 }
             }
         }
@@ -274,6 +279,7 @@ private fun HomeAction(
 @Composable
 private fun PairedDeviceCard(
     peer: TrustedPeerRecord,
+    isOnline: Boolean = false,
     onClick: () -> Unit
 ) {
     val whenText = if (peer.lastSeenAtMs > 0) {
@@ -323,7 +329,15 @@ private fun PairedDeviceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (peer.lastSeenAtMs > 0) {
+                if (isOnline) {
+                    Text(
+                        text = "Available nearby",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (peer.lastSeenAtMs > 0) {
                     Text(
                         text = "Last seen $whenText",
                         style = MaterialTheme.typography.bodySmall,

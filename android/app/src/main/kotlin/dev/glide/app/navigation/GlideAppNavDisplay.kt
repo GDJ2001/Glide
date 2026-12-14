@@ -217,6 +217,24 @@ fun GlideAppNavDisplay(
                     androidx.compose.runtime.mutableStateOf<List<dev.glide.app.ui.history.RetainedResumeEntryUi>>(emptyList())
                 }
                 val homeScope = androidx.compose.runtime.rememberCoroutineScope()
+                val onlineLanPeers = if (transferRuntime != null) {
+                    val peersFlow by transferRuntime.onlineLanPeers.collectAsStateWithLifecycle()
+                    peersFlow
+                } else {
+                    emptyList()
+                }
+                val onlinePairedFingerprints = androidx.compose.runtime.remember(onlineLanPeers, transferRuntime) {
+                    if (transferRuntime == null) emptySet()
+                    else onlineLanPeers.mapNotNull { transferRuntime.resolveTrustedLanPeerFingerprint(it.id) }.toSet()
+                }
+                androidx.compose.runtime.DisposableEffect(pairedDevices.isNotEmpty(), transferRuntime) {
+                    if (transferRuntime != null && pairedDevices.isNotEmpty()) {
+                        transferRuntime.dispatch(dev.glide.app.service.TransferRuntimeCommand.StartLanPeerDiscovery)
+                    }
+                    onDispose {
+                        transferRuntime?.dispatch(dev.glide.app.service.TransferRuntimeCommand.StopLanPeerDiscovery)
+                    }
+                }
                 if (transferRuntime != null) {
                     val homeTrust by transferRuntime.trustState.collectAsStateWithLifecycle()
                     val retainedVersion by transferRuntime.retainedTransfersVersion.collectAsStateWithLifecycle()
@@ -267,6 +285,7 @@ fun GlideAppNavDisplay(
                         }
                     },
                     pairedDevices = pairedDevices,
+                    onlinePairedFingerprints = onlinePairedFingerprints,
                     onPairDevice = {
                         backStack.add(GlideRoute.PairDevice)
                     },
