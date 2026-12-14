@@ -42,6 +42,24 @@ class PinnedTlsConnector(
         const val PROTOCOL_TLS_V1_3 = "TLSv1.3"
     }
 
+    fun orderEndpointsByActiveSubnets(endpoints: List<dev.glide.core.pairing.LanEndpoint>): List<dev.glide.core.pairing.LanEndpoint> {
+        if (endpoints.size <= 1) return endpoints
+        val activeSubnets = when (val state = networkScope?.networkState?.value) {
+            is LanNetworkState.Available -> state.subnets
+            else -> emptyList()
+        }
+        if (activeSubnets.isEmpty()) return endpoints
+        return endpoints.sortedBy { ep ->
+            val addr = runCatching { InetAddress.getByName(ep.address) }.getOrNull()
+            val onLink = addr != null && LanAddressValidator.validateAddress(
+                address = addr,
+                activeSubnets = activeSubnets,
+                allowLoopbackForTesting = allowLoopbackForTesting
+            ) is LanAddressValidationResult.Valid
+            if (onLink) 0 else 1
+        }
+    }
+
     /**
      * Connects to [address] and [port], performing strict pinned TLS handshake.
      *

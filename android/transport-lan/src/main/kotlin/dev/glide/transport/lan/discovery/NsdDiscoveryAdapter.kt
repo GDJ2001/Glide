@@ -64,7 +64,9 @@ class NsdDiscoveryAdapter(
         val port: Int,
         val presenceId: String,
         val observedAtMs: Long,
-        val networkGeneration: Long
+        val networkGeneration: Long,
+        val isPairReady: Boolean = false,
+        val deviceType: String = LanTxtRecord.DEVICE_TYPE_UNKNOWN
     )
 
     enum class RegistrationStatus { Stopped, Registering, Ready, Failed }
@@ -312,14 +314,16 @@ class NsdDiscoveryAdapter(
                 }
             }
             observationCache[resolved.serviceName] = observation
-            if (txtRecord.supportsTrustedReconnect && resolved.port in 1..65535) {
+            if ((txtRecord.supportsTrustedReconnect || txtRecord.isPairReady) && resolved.port in 1..65535) {
                 trustedCandidates[resolved.serviceName] = TrustedReconnectCandidate(
                     displayName = observation.label,
                     address = eligibleAddress.hostAddress?.substringBefore('%') ?: return,
                     port = resolved.port,
                     presenceId = txtRecord.p,
                     observedAtMs = observation.observedAtMs,
-                    networkGeneration = networkGeneration
+                    networkGeneration = networkGeneration,
+                    isPairReady = txtRecord.isPairReady,
+                    deviceType = txtRecord.dt
                 )
             } else {
                 trustedCandidates.remove(resolved.serviceName)

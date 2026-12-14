@@ -3,8 +3,10 @@ package dev.glide.app.service
 import android.content.Context
 import dev.glide.app.discovery.ProductionDiscoveryController
 import dev.glide.app.diagnostics.AndroidTransferDiagnosticsObserver
+import dev.glide.app.lan.LanPairOnlyState
 import dev.glide.app.lan.LanReceiverRuntimeState
 import dev.glide.app.lan.LanSenderHostState
+import dev.glide.app.lan.PairReadyLanPeer
 import dev.glide.app.lan.ProductionLanController
 import dev.glide.transport.lan.discovery.DiscoveredHotspotHost
 import dev.glide.app.ui.discovery.BlockedReason
@@ -191,6 +193,14 @@ class TransferRuntime private constructor(
     val onlineLanPeers: StateFlow<List<DiscoveredPeer>> = _onlineLanPeers.asStateFlow()
     private val lanPeerDiscoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var lanPeerDiscoveryJob: Job? = null
+
+    private val _fallbackPairOnlyState = MutableStateFlow<LanPairOnlyState>(LanPairOnlyState.Idle)
+    val pairOnlyState: StateFlow<LanPairOnlyState> =
+        lanController?.pairOnlyState ?: _fallbackPairOnlyState.asStateFlow()
+
+    private val _pairReadyPeers = MutableStateFlow<List<PairReadyLanPeer>>(emptyList())
+    val pairReadyPeers: StateFlow<List<PairReadyLanPeer>> = _pairReadyPeers.asStateFlow()
+    private var pairOnlyDiscoveryJob: Job? = null
 
     private val _isSessionActive = MutableStateFlow(false)
     val isSessionActive: StateFlow<Boolean> = _isSessionActive.asStateFlow()
@@ -1869,6 +1879,96 @@ class TransferRuntime private constructor(
         return _trustState.value.trustedPeers
             .firstOrNull { it.peerFingerprintHex.startsWith(prefix, ignoreCase = true) }
             ?.peerFingerprintHex
+    }
+
+    fun startPairReadyWindow(
+        localDeviceName: String,
+        useOfflineHotspot: Boolean = false
+    ): Boolean {
+        val controller = lanController ?: return false
+        val manager = persistentTrustManager ?: return false
+        val scope = synchronized(lock) { serviceScope } ?: lanPeerDiscoveryScope
+        lanPeerDiscoveryScope.launch {
+            runCatching { manager.initialize() }
+            controller.startPairReadyWindow(
+                ownerScope = scope,
+                localDeviceName = localDeviceName,
+                trustManager = manager,
+                useOfflineHotspot = useOfflineHotspot,
+                onPaired = {
+                    lanPeerDiscoveryScope.launch { refreshPersistentTrustState() }
+                }
+            )
+        }
+        return true
+    }
+
+    fun stopPairReadyWindow() {
+        lanController?.stopPairReadyWindow()
+    }
+
+    fun startPairOnlyDiscovery() {
+        val controller = lanController ?: return
+        synchronized(lock) {
+            if (pairOnlyDiscoveryJob?.isActive == true) return
+            pairOnlyDiscoveryJob = lanPeerDiscoveryScope.launch {
+                while (isActive) {
+                    val found = runCatching {
+                        controller.probePairReadyPeers(timeoutMs = 1_100L)
+                    }.getOrDefault(emptyList())
+                    _pairReadyPeers.value = found
+                    delay(1_800L)
+                }
+            }
+        }
+    }
+
+    fun stopPairOnlyDiscovery() {
+        synchronized(lock) {
+            pairOnlyDiscoveryJob?.cancel()
+            pairOnlyDiscoveryJob = null
+        }
+        _pairReadyPeers.value = emptyList()
+    }
+
+    fun pairWithPeerByPin(
+        host: String,
+        port: Int,
+        expectedPresenceId: String?,
+        sixDigitPin: String,
+        localDeviceName: String
+    ): Boolean {
+        val controller = lanController ?: return false
+        val manager = persistentTrustManager ?: return false
+        val scope = synchronized(lock) { serviceScope } ?: lanPeerDiscoveryScope
+        lanPeerDiscoveryScope.launch {
+            runCatching { manager.initialize() }
+            controller.pairWithPeerByPin(
+                ownerScope = scope,
+                host = host,
+                port = port,
+                expectedPresenceId = expectedPresenceId,
+                sixDigitPin = sixDigitPin,
+                localDeviceName = localDeviceName,
+                trustManager = manager,
+                onSuccess = {
+                    lanPeerDiscoveryScope.launch { refreshPersistentTrustState() }
+                }
+            )
+        }
+        return true
+    }
+
+    fun approvePairOnly() {
+        lanController?.approvePairOnly()
+    }
+
+    fun declinePairOnly() {
+        lanController?.declinePairOnly()
+    }
+
+    fun resetPairOnlyState() {
+        lanController?.resetPairOnlyState()
     }
 
     private fun nearbyPermissionDenied(receiveMode: Boolean): Boolean {

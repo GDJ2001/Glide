@@ -100,8 +100,9 @@ class MainActivity : ComponentActivity() {
                         Tuple4(peers, receiver, sessionActive, pairing)
                     },
                     transferRuntime.receiveReadinessState,
-                    transferRuntime.lanSenderHostState
-                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState ->
+                    transferRuntime.lanSenderHostState,
+                    transferRuntime.pairOnlyState
+                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState, pairOnlyState ->
                     shouldAutoStartTrustedLanReceiver(
                         hasTrustedPeers = peers.isNotEmpty(),
                         lanReceiverState = receiver,
@@ -110,7 +111,8 @@ class MainActivity : ComponentActivity() {
                         isNearbyAdvertisingActive =
                             receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
                                 receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
-                        lanSenderHostState = senderHostState
+                        lanSenderHostState = senderHostState,
+                        isPairOnlyActive = pairOnlyState !is dev.glide.app.lan.LanPairOnlyState.Idle
                     )
                 }.collect { shouldStart ->
                     if (shouldStart) {
@@ -128,7 +130,8 @@ class MainActivity : ComponentActivity() {
                                 isNearbyAdvertisingActive =
                                     receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
                                         receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
-                                lanSenderHostState = transferRuntime.lanSenderHostState.value
+                                lanSenderHostState = transferRuntime.lanSenderHostState.value,
+                                isPairOnlyActive = transferRuntime.pairOnlyState.value !is dev.glide.app.lan.LanPairOnlyState.Idle
                             )
                         ) {
                             TransferService.startLanReceiver(
@@ -346,12 +349,13 @@ internal fun shouldAutoStartTrustedLanReceiver(
     isSessionActive: Boolean,
     pairingState: dev.glide.app.ui.pairing.PairingUiState,
     isNearbyAdvertisingActive: Boolean = false,
-    lanSenderHostState: dev.glide.app.lan.LanSenderHostState = dev.glide.app.lan.LanSenderHostState.Idle
+    lanSenderHostState: dev.glide.app.lan.LanSenderHostState = dev.glide.app.lan.LanSenderHostState.Idle,
+    isPairOnlyActive: Boolean = false
 ): Boolean {
     if (!hasTrustedPeers || lanReceiverState !is LanReceiverRuntimeState.Idle || isSessionActive) {
         return false
     }
-    if (isNearbyAdvertisingActive || lanSenderHostState !is dev.glide.app.lan.LanSenderHostState.Idle) {
+    if (isNearbyAdvertisingActive || lanSenderHostState !is dev.glide.app.lan.LanSenderHostState.Idle || isPairOnlyActive) {
         return false
     }
     return pairingState !is dev.glide.app.ui.pairing.PairingUiState.Connecting &&

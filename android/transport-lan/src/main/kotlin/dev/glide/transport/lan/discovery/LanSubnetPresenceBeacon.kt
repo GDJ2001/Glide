@@ -280,7 +280,7 @@ class LanSubnetPresenceBeacon(
 
         val parsed = decodeResponse(bytes, length) ?: return
         val (tcpPort, txtRecord) = parsed
-        if (!txtRecord.supportsTrustedReconnect) return
+        if (!txtRecord.supportsTrustedReconnect && !txtRecord.isPairReady) return
         val hostIp = sender.hostAddress?.substringBefore('%') ?: return
 
         val key = "$hostIp:$tcpPort:${txtRecord.p}"
@@ -295,7 +295,9 @@ class LanSubnetPresenceBeacon(
                 port = tcpPort,
                 presenceId = txtRecord.p,
                 observedAtMs = System.currentTimeMillis(),
-                networkGeneration = available.generation
+                networkGeneration = available.generation,
+                isPairReady = txtRecord.isPairReady,
+                deviceType = txtRecord.dt
             )
         }
     }

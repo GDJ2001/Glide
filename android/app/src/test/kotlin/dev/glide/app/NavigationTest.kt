@@ -28,6 +28,7 @@ class NavigationTest {
                 subclass(GlideRoute.Transfer::class)
                 subclass(GlideRoute.History::class)
                 subclass(GlideRoute.Settings::class)
+                subclass(GlideRoute.PairDevice::class)
                 subclass(GlideRoute.QrScanner::class)
             }
         }
@@ -38,6 +39,13 @@ class NavigationTest {
         val serialized = json.encodeToString(GlideRoute.serializer(), GlideRoute.Home)
         val deserialized = json.decodeFromString(GlideRoute.serializer(), serialized)
         assertEquals(GlideRoute.Home, deserialized)
+    }
+
+    @Test
+    fun pairDeviceRoute_serializationRoundTrip() {
+        val serialized = json.encodeToString(GlideRoute.serializer(), GlideRoute.PairDevice)
+        val deserialized = json.decodeFromString(GlideRoute.serializer(), serialized)
+        assertEquals(GlideRoute.PairDevice, deserialized)
     }
 
     @Test

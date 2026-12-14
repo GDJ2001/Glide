@@ -15,6 +15,8 @@ import dev.glide.core.pairing.HotspotInvitationCodec
 import dev.glide.core.pairing.InvitationCodec
 import dev.glide.core.pairing.LanEndpoint
 import dev.glide.core.pairing.LanInvitation
+import dev.glide.core.pairing.PairReadyWindowAuthority
+import dev.glide.core.pairing.Profile2Constants
 import dev.glide.core.ports.ConnectionEvent
 import dev.glide.core.transport.lan.LanBootstrapMessage
 import dev.glide.transport.lan.LanTransferTransport
@@ -26,13 +28,16 @@ import dev.glide.transport.lan.network.LanAddressValidator
 import dev.glide.transport.lan.network.LanNetworkScope
 import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.lan.pairing.InvitationAuthority
+import dev.glide.transport.lan.pairing.Profile2PairingClient
 import dev.glide.transport.lan.tls.LanLeaseIdentity
 import dev.glide.transport.lan.tls.LanListener
+import dev.glide.transport.lan.tls.PinnedTlsConnector
 import java.io.Closeable
 import java.net.InetAddress
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -89,6 +94,46 @@ sealed interface LanSenderHostState {
         val message: String,
         val canRetry: Boolean = true
     ) : LanSenderHostState
+}
+
+data class PairReadyLanPeer(
+    val displayName: String,
+    val address: String,
+    val port: Int,
+    val presenceId: String,
+    val deviceType: String = "unknown",
+    val isBleHotspotHost: Boolean = false,
+    val bleAddress: String? = null
+)
+
+sealed interface LanPairOnlyState {
+    data object Idle : LanPairOnlyState
+
+    data class TargetReady(
+        val pin: String,
+        val formattedPin: String,
+        val secondsRemaining: Int,
+        val qrInvitationUri: String,
+        val endpointsSummary: String,
+        val hotspotSsid: String? = null,
+        val hotspotPassphrase: String? = null,
+        val isOfflineHotspot: Boolean = false,
+        val statusNotice: String? = null
+    ) : LanPairOnlyState
+
+    data class TargetApproval(
+        val peerName: String,
+        val fingerprintShort: String
+    ) : LanPairOnlyState
+
+    data class InitiatorApproval(
+        val peerName: String,
+        val fingerprintShort: String
+    ) : LanPairOnlyState
+
+    data class Verifying(val peerName: String) : LanPairOnlyState
+    data class Success(val peerName: String) : LanPairOnlyState
+    data class Failed(val message: String, val errorCode: String? = null) : LanPairOnlyState
 }
 
 /**
@@ -184,12 +229,41 @@ class ProductionLanController private constructor(
         val connectionJob: Job
     )
 
+    private data class PairReadyResources(
+        val generation: Long,
+        val presenceId: String,
+        val localDeviceName: String,
+        val windowAuthority: PairReadyWindowAuthority,
+        val endpointsSummary: String,
+        val hotspotSsid: String?,
+        val hotspotPassphrase: String?,
+        val isOfflineHotspot: Boolean,
+        val tickerJob: Job?,
+        val reusedReceiver: ReceiverResources?,
+        val standaloneNetworkScope: LanNetworkScope?,
+        val standaloneIdentity: LanLeaseIdentity?,
+        val standaloneListener: LanListener?,
+        val standaloneTransport: LanTransferTransport?,
+        val standaloneListenerScope: CoroutineScope?,
+        val standaloneTransportScope: CoroutineScope?,
+        val standaloneHost: AndroidHotspotConnections.Host?
+    )
+
     private val lock = Any()
     private var receiverResources: ReceiverResources? = null
     private var senderHostResources: SenderHostResources? = null
     private var senderResources: SenderResources? = null
+    private var pairReadyResources: PairReadyResources? = null
+    private var pairSetupJob: Job? = null
+    private var pairInitiatorJob: Job? = null
+    private var pairGeneration: Long = 0
+    @Volatile private var pendingPairApproval: CompletableDeferred<Boolean>? = null
     private var setupJob: Job? = null
     private var lifecycleGeneration: Long = 0
+
+    private val _pairOnlyState =
+        MutableStateFlow<LanPairOnlyState>(LanPairOnlyState.Idle)
+    val pairOnlyState: StateFlow<LanPairOnlyState> = _pairOnlyState.asStateFlow()
 
     private val _receiverState =
         MutableStateFlow<LanReceiverRuntimeState>(LanReceiverRuntimeState.Idle)
@@ -424,7 +498,7 @@ class ProductionLanController private constructor(
                     activeTransport.trustedAdvertisingStatus?.collect { status ->
                         if (status == dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.RegistrationStatus.Failed &&
                             isCurrentGeneration(generation)) {
-                            activeTransport.stopTrustedAdvertising()
+                            activeTransport.stopNsdAdvertisingOnly()
                         }
                     }
                 }
@@ -435,7 +509,8 @@ class ProductionLanController private constructor(
                 activeListenerScope.launch {
                     delay(rotationDelayMs)
                     while (isCurrentGeneration(generation) &&
-                        shouldDeferLeaseRotation(_receiverState.value, activeIdentity)
+                        (shouldDeferLeaseRotation(_receiverState.value, activeIdentity) ||
+                            synchronized(lock) { pairReadyResources != null })
                     ) {
                         delay(2_000L)
                     }
@@ -936,6 +1011,17 @@ class ProductionLanController private constructor(
 
                 val advertiseUri = hotspotQr ?: InvitationCodec.encode(invitation)
                 bleSignaler?.startHosting(senderName = cleanName, invitationUri = advertiseUri)
+                if (trustedReceiveManager != null) {
+                    runCatching {
+                        activeTransport.subnetPresenceBeacon.startAdvertising(
+                            deviceName = cleanName,
+                            localPort = activeListener.localPort,
+                            presenceId = invitation.presence,
+                            supportsTrustedReconnect = true,
+                            isPairReady = false
+                        )
+                    }
+                }
 
                 val connectionJob = activeTransportScope.launch {
                     activeTransport.observeConnectionEvents().collect { event ->
@@ -943,15 +1029,18 @@ class ProductionLanController private constructor(
                         when (event) {
                             is ConnectionEvent.Connected -> {
                                 bleSignaler?.stopHosting()
+                                activeTransport.subnetPresenceBeacon.stopAdvertising()
                                 authority.revokeActiveInvitation()
                                 _senderHostState.value = LanSenderHostState.Connected(event.peer)
                                 onConnected(activeTransport, event.peer)
                             }
                             is ConnectionEvent.Failed -> {
+                                activeTransport.subnetPresenceBeacon.stopAdvertising()
                                 _senderHostState.value = LanSenderHostState.Error(event.reason)
                                 onFailure(event.reason)
                             }
                             is ConnectionEvent.Rejected -> {
+                                activeTransport.subnetPresenceBeacon.stopAdvertising()
                                 _senderHostState.value = LanSenderHostState.Error("Receiver declined connection.")
                                 onFailure("Receiver declined connection.")
                             }
@@ -1085,6 +1174,7 @@ class ProductionLanController private constructor(
     @SuppressLint("NewApi")
     fun stopAll() {
         bleSignaler?.stopHosting()
+        stopPairReadyWindowInternal(resetState = true)
         val receiver: ReceiverResources?
         val senderHost: SenderHostResources?
         val sender: SenderResources?
@@ -1092,6 +1182,8 @@ class ProductionLanController private constructor(
             lifecycleGeneration++
             setupJob?.cancel()
             setupJob = null
+            pairInitiatorJob?.cancel()
+            pairInitiatorJob = null
             receiver = receiverResources
             senderHost = senderHostResources
             sender = senderResources
@@ -1136,6 +1228,500 @@ class ProductionLanController private constructor(
         _senderHostState.value = LanSenderHostState.Idle
     }
 
+    /**
+     * Starts a 120-second Ready-to-pair window supporting both QR-less 6-digit PIN (`spake2-pin-v1`)
+     * and optional QR fallback (`qr-token-v2`). Reuses an active idle trusted receiver listener
+     * when on Wi-Fi, or spins a scoped offline Hotspot/listener when [useOfflineHotspot] is true.
+     */
+    @SuppressLint("NewApi")
+    fun startPairReadyWindow(
+        ownerScope: CoroutineScope,
+        localDeviceName: String,
+        trustManager: PersistentTrustManager,
+        useOfflineHotspot: Boolean = false,
+        onPaired: (TrustedPeerRecord) -> Unit = {}
+    ): Boolean {
+        val readinessError = readinessError()
+        if (readinessError != null) {
+            _pairOnlyState.value = LanPairOnlyState.Failed(readinessError)
+            return false
+        }
+
+        val cleanName = localDeviceName.trim().ifEmpty { "Glide Device" }
+        val existingReceiver = synchronized(lock) { receiverResources }
+        val existingPort = existingReceiver?.let { runCatching { it.listener.localPort }.getOrDefault(-1) } ?: -1
+        val existingAvailable = existingReceiver?.networkScope?.networkState?.value as? LanNetworkState.Available
+        val canReuseReceiver = !useOfflineHotspot &&
+            existingReceiver != null &&
+            !existingReceiver.identity.isExpiringSoon(marginMs = REUSE_LEASE_MARGIN_MS) &&
+            existingPort in 1..65535 &&
+            existingAvailable != null
+
+        stopPairReadyWindowInternal(resetState = false)
+        if (useOfflineHotspot) {
+            stopAll()
+        }
+
+        val gen = synchronized(lock) { ++pairGeneration }
+        _pairOnlyState.value = LanPairOnlyState.Verifying("Starting pairing...")
+
+        pairSetupJob = ownerScope.launch {
+            var standaloneHost: AndroidHotspotConnections.Host? = null
+            var standaloneScope: LanNetworkScope? = null
+            var standaloneIdentity: LanLeaseIdentity? = null
+            var standaloneListener: LanListener? = null
+            var standaloneTransport: LanTransferTransport? = null
+            var standaloneListenerScope: CoroutineScope? = null
+            var standaloneTransportScope: CoroutineScope? = null
+
+            try {
+                val activeReceiver = if (canReuseReceiver) existingReceiver else null
+                val networkScope: LanNetworkScope
+                val identity: LanLeaseIdentity
+                val listener: LanListener
+                val transport: LanTransferTransport
+                val available: LanNetworkState.Available
+
+                if (activeReceiver != null) {
+                    networkScope = activeReceiver.networkScope
+                    identity = activeReceiver.identity
+                    listener = activeReceiver.listener
+                    transport = activeReceiver.transport
+                    available = existingAvailable!!
+                } else {
+                    if (useOfflineHotspot) {
+                        standaloneHost = appContext?.let { AndroidHotspotConnections.createHost(it) }
+                        if (standaloneHost == null && !allowLoopbackEndpointsForTesting) {
+                            throw IllegalStateException(
+                                "Could not start offline Hotspot. Turn on Location or enable Mobile Hotspot in Settings."
+                            )
+                        }
+                    }
+
+                    networkScope = networkScopeFactory()
+                    standaloneScope = networkScope
+                    if (useOfflineHotspot) {
+                        if (!allowLoopbackEndpointsForTesting) {
+                            networkScope.refreshExtraLocalInterfaces()
+                        }
+                        available = awaitHotspotAvailableNetwork(
+                            networkScope,
+                            allowLoopback = allowLoopbackEndpointsForTesting
+                        ) ?: throw IllegalStateException(
+                            "Hotspot interface did not become ready. Try again or enable Mobile Hotspot in Settings."
+                        )
+                    } else {
+                        if (!allowLoopbackEndpointsForTesting) {
+                            networkScope.refreshExtraLocalInterfaces()
+                        }
+                        available = awaitAvailableNetwork(networkScope) ?: throw IllegalStateException(
+                            "Connect to Wi-Fi or choose Pair offline via Hotspot."
+                        )
+                    }
+
+                    identity = identityFactory()
+                    standaloneIdentity = identity
+                    val lScope = childScope(ownerScope)
+                    standaloneListenerScope = lScope
+                    val tScope = childScope(ownerScope)
+                    standaloneTransportScope = tScope
+                    listener = listenerFactory(identity, networkScope, lScope)
+                    standaloneListener = listener
+                    transport = transportFactory(networkScope, tScope)
+                    standaloneTransport = transport
+                    transport.attachServerListener(listener, InvitationAuthority())
+                }
+
+                val endpoints = endpointsFor(
+                    addresses = available.localAddresses,
+                    port = listener.localPort,
+                    hotspotOnly = useOfflineHotspot && !allowLoopbackEndpointsForTesting
+                )
+                if (endpoints.isEmpty()) {
+                    throw IllegalStateException("No local network address is available for pairing.")
+                }
+
+                val presenceId = java.util.UUID.randomUUID().toString().replace("-", "")
+                val authority = PairReadyWindowAuthority(
+                    presenceId = presenceId,
+                    deviceName = cleanName,
+                    platform = "android",
+                    endpoints = endpoints,
+                    serverSpkiSha256Hex = identity.spkiSha256
+                )
+
+                val hotspotSsid = standaloneHost?.ssid?.takeIf { it.isNotBlank() }
+                val hotspotPass = standaloneHost?.passphrase?.takeIf { it.isNotBlank() }
+                val epSummary = endpoints.joinToString(", ") { "${it.address}:${it.port}" }
+
+                fun publishTargetReady(notice: String? = null) {
+                    if (synchronized(lock) { pairGeneration != gen }) return
+                    _pairOnlyState.value = LanPairOnlyState.TargetReady(
+                        pin = String(authority.copyPinBytes() ?: ByteArray(0), java.nio.charset.StandardCharsets.US_ASCII)
+                            .ifEmpty { authority.formattedPinDisplay.replace(" ", "") },
+                        formattedPin = authority.formattedPinDisplay,
+                        secondsRemaining = authority.remainingSeconds(),
+                        qrInvitationUri = authority.qrInvitationUri,
+                        endpointsSummary = epSummary,
+                        hotspotSsid = hotspotSsid,
+                        hotspotPassphrase = hotspotPass,
+                        isOfflineHotspot = useOfflineHotspot,
+                        statusNotice = notice
+                    )
+                }
+
+                transport.configureTrustedReceive(trustManager, cleanName)
+                transport.configurePairOnlyResponder(
+                    LanTransferTransport.PairOnlyResponderHandler(
+                        activeWindowProvider = { authority },
+                        isBusyProvider = { false },
+                        onVerifying = {
+                            if (synchronized(lock) { pairGeneration == gen }) {
+                                _pairOnlyState.value = LanPairOnlyState.Verifying("Device")
+                            }
+                        },
+                        approvePeer = { verified ->
+                            val deferred = CompletableDeferred<Boolean>()
+                            pendingPairApproval = deferred
+                            if (synchronized(lock) { pairGeneration == gen }) {
+                                _pairOnlyState.value = LanPairOnlyState.TargetApproval(
+                                    peerName = verified.displayName,
+                                    fingerprintShort = formatShortFingerprint(verified.fingerprintHex)
+                                )
+                            } else {
+                                deferred.complete(false)
+                            }
+                            try {
+                                deferred.await()
+                            } finally {
+                                if (pendingPairApproval === deferred) {
+                                    pendingPairApproval = null
+                                }
+                            }
+                        },
+                        onCompleted = { outcome ->
+                            if (synchronized(lock) { pairGeneration != gen }) return@PairOnlyResponderHandler
+                            val enrolledPeer = outcome.peer
+                            if (outcome.succeeded && enrolledPeer != null) {
+                                _pairOnlyState.value = LanPairOnlyState.Success(enrolledPeer.displayName)
+                                onPaired(enrolledPeer)
+                                ownerScope.launch {
+                                    stopPairReadyWindowInternal(resetState = false)
+                                }
+                            } else if (outcome.errorCode == Profile2Constants.ERROR_AUTH_FAILED &&
+                                authority.isActive()
+                            ) {
+                                publishTargetReady(notice = outcome.userMessage)
+                            } else {
+                                _pairOnlyState.value = LanPairOnlyState.Failed(
+                                    message = outcome.userMessage,
+                                    errorCode = outcome.errorCode
+                                )
+                                ownerScope.launch {
+                                    stopPairReadyWindowInternal(resetState = false)
+                                }
+                            }
+                        }
+                    )
+                )
+
+                val isHotspotNet = useOfflineHotspot ||
+                    AndroidHotspotConnections.host != null ||
+                    available.network == null
+                transport.advertiseTrustedListener(
+                    deviceName = cleanName,
+                    presenceId = presenceId,
+                    enableNsd = !isHotspotNet,
+                    isPairReady = true
+                )
+
+                val tickerJob = ownerScope.launch {
+                    while (authority.isActive() && synchronized(lock) { pairGeneration == gen }) {
+                        val cur = _pairOnlyState.value
+                        if (cur is LanPairOnlyState.TargetReady) {
+                            _pairOnlyState.value = cur.copy(secondsRemaining = authority.remainingSeconds())
+                        }
+                        delay(1_000L)
+                    }
+                    if (!authority.isActive() && synchronized(lock) { pairGeneration == gen }) {
+                        val cur = _pairOnlyState.value
+                        if (cur is LanPairOnlyState.TargetReady) {
+                            _pairOnlyState.value = LanPairOnlyState.Failed(
+                                message = "Code expired — get a new code",
+                                errorCode = Profile2Constants.ERROR_EXPIRED
+                            )
+                            stopPairReadyWindowInternal(resetState = false)
+                        }
+                    }
+                }
+
+                synchronized(lock) {
+                    if (pairGeneration != gen) {
+                        tickerJob.cancel()
+                        authority.close()
+                        runCatching { transport.configurePairOnlyResponder(null) }
+                        if (activeReceiver == null) {
+                            runCatching { transport.close() }
+                            runCatching { listener.close() }
+                            runCatching { identity.close() }
+                            runCatching { networkScope.close() }
+                            runCatching { standaloneHost?.close() }
+                            standaloneListenerScope?.cancel()
+                            standaloneTransportScope?.cancel()
+                        }
+                        return@launch
+                    }
+                    pairReadyResources = PairReadyResources(
+                        generation = gen,
+                        presenceId = presenceId,
+                        localDeviceName = cleanName,
+                        windowAuthority = authority,
+                        endpointsSummary = epSummary,
+                        hotspotSsid = hotspotSsid,
+                        hotspotPassphrase = hotspotPass,
+                        isOfflineHotspot = useOfflineHotspot,
+                        tickerJob = tickerJob,
+                        reusedReceiver = activeReceiver,
+                        standaloneNetworkScope = if (activeReceiver == null) networkScope else null,
+                        standaloneIdentity = standaloneIdentity,
+                        standaloneListener = standaloneListener,
+                        standaloneTransport = standaloneTransport,
+                        standaloneListenerScope = standaloneListenerScope,
+                        standaloneTransportScope = standaloneTransportScope,
+                        standaloneHost = standaloneHost
+                    )
+                }
+
+                publishTargetReady()
+            } catch (cancelled: CancellationException) {
+                runCatching { standaloneTransport?.close() }
+                runCatching { standaloneListener?.close() }
+                runCatching { standaloneIdentity?.close() }
+                runCatching { standaloneScope?.close() }
+                runCatching { standaloneHost?.close() }
+                standaloneListenerScope?.cancel()
+                standaloneTransportScope?.cancel()
+            } catch (error: Throwable) {
+                runCatching { standaloneTransport?.close() }
+                runCatching { standaloneListener?.close() }
+                runCatching { standaloneIdentity?.close() }
+                runCatching { standaloneScope?.close() }
+                runCatching { standaloneHost?.close() }
+                standaloneListenerScope?.cancel()
+                standaloneTransportScope?.cancel()
+                if (synchronized(lock) { pairGeneration == gen }) {
+                    _pairOnlyState.value = LanPairOnlyState.Failed(
+                        error.message ?: "Could not start pairing window."
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    @SuppressLint("NewApi")
+    fun stopPairReadyWindow() {
+        stopPairReadyWindowInternal(resetState = true)
+    }
+
+    @SuppressLint("NewApi")
+    private fun stopPairReadyWindowInternal(resetState: Boolean) {
+        pendingPairApproval?.complete(false)
+        pendingPairApproval = null
+        val resources: PairReadyResources?
+        synchronized(lock) {
+            pairGeneration++
+            pairSetupJob?.cancel()
+            pairSetupJob = null
+            resources = pairReadyResources
+            pairReadyResources = null
+        }
+        resources?.let { res ->
+            res.tickerJob?.cancel()
+            runCatching { res.windowAuthority.close() }
+            if (res.reusedReceiver != null) {
+                runCatching { res.reusedReceiver.transport.configurePairOnlyResponder(null) }
+                val isHotspotOnly = AndroidHotspotConnections.host != null ||
+                    (res.reusedReceiver.networkScope.networkState.value as? LanNetworkState.Available)?.network == null
+                runCatching {
+                    res.reusedReceiver.transport.advertiseTrustedListener(
+                        deviceName = res.localDeviceName,
+                        presenceId = java.util.UUID.randomUUID().toString().replace("-", ""),
+                        enableNsd = !isHotspotOnly,
+                        isPairReady = false
+                    )
+                }
+            } else {
+                runCatching { res.standaloneTransport?.configurePairOnlyResponder(null) }
+                runCatching { res.standaloneTransport?.stopTrustedAdvertising() }
+                runCatching { res.standaloneTransport?.close() }
+                runCatching { res.standaloneListener?.close() }
+                runCatching { res.standaloneIdentity?.close() }
+                runCatching { res.standaloneNetworkScope?.close() }
+                runCatching { res.standaloneHost?.close() }
+                res.standaloneListenerScope?.cancel()
+                res.standaloneTransportScope?.cancel()
+                if (res.isOfflineHotspot) {
+                    AndroidHotspotConnections.closeActiveHost()
+                }
+            }
+        }
+        if (resetState) {
+            _pairOnlyState.value = LanPairOnlyState.Idle
+        }
+    }
+
+    fun approvePairOnly() {
+        pendingPairApproval?.complete(true)
+    }
+
+    fun declinePairOnly() {
+        pendingPairApproval?.complete(false)
+    }
+
+    fun resetPairOnlyState() {
+        val isRunning = synchronized(lock) {
+            pairReadyResources != null || pairSetupJob?.isActive == true || pairInitiatorJob?.isActive == true
+        }
+        if (!isRunning) {
+            _pairOnlyState.value = LanPairOnlyState.Idle
+        }
+    }
+
+    @SuppressLint("NewApi")
+    fun pairWithPeerByPin(
+        ownerScope: CoroutineScope,
+        host: String,
+        port: Int,
+        expectedPresenceId: String?,
+        sixDigitPin: String,
+        localDeviceName: String,
+        trustManager: PersistentTrustManager,
+        onSuccess: (TrustedPeerRecord) -> Unit = {}
+    ): Boolean {
+        val readinessError = readinessError()
+        if (readinessError != null) {
+            _pairOnlyState.value = LanPairOnlyState.Failed(readinessError)
+            return false
+        }
+        stopPairReadyWindowInternal(resetState = false)
+        pairInitiatorJob?.cancel()
+        val gen = synchronized(lock) { ++pairGeneration }
+        val cleanName = localDeviceName.trim().ifEmpty { "Glide Device" }
+        _pairOnlyState.value = LanPairOnlyState.Verifying(host)
+
+        pairInitiatorJob = ownerScope.launch {
+            var scope: LanNetworkScope? = null
+            try {
+                scope = networkScopeFactory()
+                if (!allowLoopbackEndpointsForTesting) {
+                    scope.refreshExtraLocalInterfaces()
+                }
+                val available = awaitAvailableNetwork(scope)
+                if (available == null) {
+                    if (synchronized(lock) { pairGeneration == gen }) {
+                        _pairOnlyState.value = LanPairOnlyState.Failed(
+                            "Couldn’t reach this device — connect to the same Wi-Fi or Hotspot."
+                        )
+                    }
+                    return@launch
+                }
+
+                val client = Profile2PairingClient(
+                    connector = PinnedTlsConnector(
+                        networkScope = scope,
+                        allowLoopbackForTesting = allowLoopbackEndpointsForTesting
+                    )
+                )
+                val outcome = client.runPairOnlyWithPinAsync(
+                    host = host.trim(),
+                    port = port,
+                    expectedPresenceId = expectedPresenceId,
+                    sixDigitPin = sixDigitPin,
+                    localDeviceName = cleanName,
+                    trustManager = trustManager,
+                    approvePeer = { verified ->
+                        val deferred = CompletableDeferred<Boolean>()
+                        pendingPairApproval = deferred
+                        if (synchronized(lock) { pairGeneration == gen }) {
+                            _pairOnlyState.value = LanPairOnlyState.InitiatorApproval(
+                                peerName = verified.displayName,
+                                fingerprintShort = formatShortFingerprint(verified.fingerprintHex)
+                            )
+                        } else {
+                            deferred.complete(false)
+                        }
+                        try {
+                            deferred.await()
+                        } finally {
+                            if (pendingPairApproval === deferred) {
+                                pendingPairApproval = null
+                            }
+                        }
+                    },
+                    onVerifying = {
+                        if (synchronized(lock) { pairGeneration == gen }) {
+                            _pairOnlyState.value = LanPairOnlyState.Verifying(host)
+                        }
+                    }
+                )
+                if (synchronized(lock) { pairGeneration == gen }) {
+                    val enrolledPeer = outcome.peer
+                    if (outcome.succeeded && enrolledPeer != null) {
+                        onSuccess(enrolledPeer)
+                        _pairOnlyState.value = LanPairOnlyState.Success(enrolledPeer.displayName)
+                    } else {
+                        _pairOnlyState.value = LanPairOnlyState.Failed(
+                            message = outcome.userMessage,
+                            errorCode = outcome.errorCode
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (synchronized(lock) { pairGeneration == gen }) {
+                    _pairOnlyState.value = LanPairOnlyState.Failed(
+                        "Couldn’t reach this device — check the local network"
+                    )
+                }
+            } finally {
+                runCatching { scope?.close() }
+            }
+        }
+        return true
+    }
+
+    @SuppressLint("NewApi")
+    suspend fun probePairReadyPeers(timeoutMs: Long = 1_100L): List<PairReadyLanPeer> {
+        val candidates = mutableListOf<dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate>()
+        candidates.addAll(probeTrustedReconnectCandidates(timeoutMs))
+        val existingReceiver = synchronized(lock) { receiverResources }
+        existingReceiver?.transport?.nsdDiscoveryAdapter?.getTrustedReconnectCandidates()?.let {
+            candidates.addAll(it)
+        }
+        val deduped = linkedMapOf<String, PairReadyLanPeer>()
+        for (c in candidates) {
+            if (!c.isPairReady) continue
+            val key = c.presenceId.ifBlank { "${c.address}:${c.port}" }
+            if (!deduped.containsKey(key)) {
+                deduped[key] = PairReadyLanPeer(
+                    displayName = c.displayName,
+                    address = c.address,
+                    port = c.port,
+                    presenceId = c.presenceId,
+                    deviceType = c.deviceType
+                )
+            }
+        }
+        return deduped.values.toList()
+    }
+
+    private fun formatShortFingerprint(hex: String): String {
+        val clean = hex.trim().uppercase().take(12)
+        return clean.chunked(4).joinToString("-")
+    }
+
     private fun isCurrentGeneration(generation: Long): Boolean =
         synchronized(lock) { lifecycleGeneration == generation }
 
@@ -1174,13 +1760,26 @@ class ProductionLanController private constructor(
         timeoutMs: Long = 1_100L
     ): List<dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate> {
         if (readinessError() != null) return emptyList()
-        val existing = synchronized(lock) { receiverResources }
-        if (existing != null && existing.networkScope.networkState.value is LanNetworkState.Available) {
-            return existing.transport.subnetPresenceBeacon.probeOnce(timeoutMs = timeoutMs)
+        val existing = synchronized(lock) {
+            receiverResources?.transport?.subnetPresenceBeacon
+                ?: pairReadyResources?.standaloneTransport?.subnetPresenceBeacon
+        }
+        val existingScope = synchronized(lock) {
+            receiverResources?.networkScope
+                ?: pairReadyResources?.standaloneNetworkScope
+        }
+        if (existing != null && existingScope?.networkState?.value is LanNetworkState.Available) {
+            if (!allowLoopbackEndpointsForTesting) {
+                existingScope.refreshExtraLocalInterfaces()
+            }
+            return existing.probeOnce(timeoutMs = timeoutMs)
         }
         val scope = networkScopeFactory()
         return try {
-            val available = awaitAvailableNetwork(scope) ?: return emptyList()
+            if (!allowLoopbackEndpointsForTesting) {
+                scope.refreshExtraLocalInterfaces()
+            }
+            awaitAvailableNetwork(scope) ?: return emptyList()
             val beacon = dev.glide.transport.lan.discovery.LanSubnetPresenceBeacon(
                 networkScope = scope,
                 allowLoopbackForTesting = allowLoopbackEndpointsForTesting

@@ -175,6 +175,9 @@ public sealed class Profile2PairingAndSpake2Tests
         byte[] keyB = detBob.ProcessPeerMessage(pubA1);
         Assert.Equal(64, keyA.Length);
         Assert.Equal(keyA, keyB);
+        Assert.Equal("d372b69329e4ef3e188f2b8f96f91a05e9167989aa959c9151ef6fdf46438bb3", Convert.ToHexStringLower(pubA1));
+        Assert.Equal("92fe1465e17c45c7ef71ee2d1b7d445ac522252c6e5eadaebc8213725815aa5d", Convert.ToHexStringLower(pubB1));
+        Assert.Equal("3431e4b78e32e61ed2168b6444ba50998a38b7f6997e8c2e8fee98463fc1fe858678e94bec17371113415493d204450bd2093c170a47e139ca735c913c14a5bd", Convert.ToHexStringLower(keyA));
 
         // Live session with matching PIN
         using var alice = new GlideSpake2Session(Spake2Role.Alice, myName, theirName);

@@ -105,6 +105,20 @@ class LanTransferTransport(
         trustedIdentity = manager
         localDeviceName = deviceName.trim().ifEmpty { "Glide Device" }
     }
+
+    data class PairOnlyResponderHandler(
+        val activeWindowProvider: () -> dev.glide.core.pairing.PairReadyWindowAuthority?,
+        val isBusyProvider: () -> Boolean,
+        val onVerifying: () -> Unit,
+        val approvePeer: suspend (dev.glide.core.identity.VerifiedPeerIdentity) -> Boolean,
+        val onCompleted: (dev.glide.transport.lan.pairing.Profile2AndroidPairOutcome) -> Unit
+    )
+
+    @Volatile private var pairOnlyResponderHandler: PairOnlyResponderHandler? = null
+
+    fun configurePairOnlyResponder(handler: PairOnlyResponderHandler?) {
+        pairOnlyResponderHandler = handler
+    }
     private val streamBridge = LanStreamBridge()
 
     private data class PendingInvitation(
@@ -312,6 +326,31 @@ class LanTransferTransport(
         val open = dev.glide.core.pairing.Profile2WireCodec.readMessage(input)
             as? dev.glide.core.pairing.Profile2Message.SessionOpen
             ?: run { socket.close(); return }
+        if (open.purpose == dev.glide.core.pairing.Profile2Constants.PURPOSE_PAIR_ONLY) {
+            val handler = pairOnlyResponderHandler
+            val serverSpki = listener?.identity?.spkiSha256.orEmpty()
+            val window = handler?.activeWindowProvider?.invoke()
+            val busy = activeConnections.isNotEmpty() || (handler?.isBusyProvider?.invoke() ?: false)
+            val outcome = try {
+                dev.glide.transport.lan.pairing.Profile2PairingResponder.handleSessionAsync(
+                    socket = socket,
+                    input = input,
+                    output = output,
+                    open = open,
+                    activeWindow = window,
+                    serverTlsSpkiSha256Hex = serverSpki,
+                    isBusy = busy,
+                    localDeviceName = localDeviceName,
+                    trustManager = trustedIdentity,
+                    approvePeer = { verified -> handler?.approvePeer?.invoke(verified) ?: false },
+                    onVerifying = { handler?.onVerifying?.invoke() }
+                )
+            } finally {
+                runCatching { socket.close() }
+            }
+            handler?.onCompleted?.invoke(outcome)
+            return
+        }
         val resume = if (open.purpose == dev.glide.core.pairing.Profile2Constants.PURPOSE_TRUSTED_RESUME) {
             val original = open.originalSessionId
             val role = open.initiatorRole
@@ -443,7 +482,8 @@ class LanTransferTransport(
     fun advertiseTrustedListener(
         deviceName: String,
         presenceId: String,
-        enableNsd: Boolean = true
+        enableNsd: Boolean = true,
+        isPairReady: Boolean = false
     ) {
         val port = listener?.localPort ?: error("LAN listener is not bound")
         check(port in 1..65535)
@@ -454,7 +494,8 @@ class LanTransferTransport(
                 deviceName = deviceName,
                 localPort = port,
                 presenceId = presenceId,
-                supportsTrustedReconnect = true
+                supportsTrustedReconnect = true,
+                isPairReady = isPairReady
             )
         }
         val adapter = nsdDiscoveryAdapter
@@ -464,7 +505,8 @@ class LanTransferTransport(
                     deviceName = deviceName,
                     localPort = port,
                     presenceId = presenceId,
-                    supportsTrustedReconnect = true
+                    supportsTrustedReconnect = true,
+                    isPairReady = isPairReady
                 )
             } catch (error: Throwable) {
                 if (subnetPresenceBeacon.activeResponderPort <= 0) {
@@ -473,6 +515,10 @@ class LanTransferTransport(
                 }
             }
         }
+    }
+
+    fun stopNsdAdvertisingOnly() {
+        nsdDiscoveryAdapter?.stopAdvertising()
     }
 
     override suspend fun stopAdvertising() {

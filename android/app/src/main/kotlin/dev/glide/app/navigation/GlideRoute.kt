@@ -36,6 +36,9 @@ sealed interface GlideRoute : NavKey {
     data object Settings : GlideRoute
 
     @Serializable
+    data object PairDevice : GlideRoute
+
+    @Serializable
     data class QrScanner(
         val batchId: String? = null,
         val purpose: QrScanPurpose = QrScanPurpose.SEND_TO_RECEIVER,

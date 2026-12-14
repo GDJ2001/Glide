@@ -38,6 +38,8 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
     private readonly int _maxCacheEntries;
     private readonly TimeSpan _reconcileDebounceDelay;
     private readonly Func<IPAddress, int, UdpClient>? _interfaceClientFactory;
+    private readonly LanSubnetPresenceBeacon? _presenceBeacon;
+    private int _beaconProbeInFlight;
 
     private readonly Dictionary<string, CachedPeerEntry> _peers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _cacheLock = new();
@@ -80,13 +82,17 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         TimeProvider? timeProvider = null,
         int maxCacheEntries = LanDiscoveryConstants.DefaultMaxCacheEntries,
         TimeSpan? reconcileDebounceDelay = null,
-        Func<IPAddress, int, UdpClient>? interfaceClientFactory = null)
+        Func<IPAddress, int, UdpClient>? interfaceClientFactory = null,
+        LanSubnetPresenceBeacon? presenceBeacon = null,
+        bool? enableSubnetBeacon = null)
     {
         _interfaceAddressProvider = interfaceAddressProvider ?? EnumerateEligibleIpv4Addresses;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _maxCacheEntries = Math.Max(1, maxCacheEntries);
         _reconcileDebounceDelay = reconcileDebounceDelay ?? TimeSpan.FromMilliseconds(LanDiscoveryConstants.DefaultReconcileDebounceMs);
         _interfaceClientFactory = interfaceClientFactory;
+        bool useBeacon = enableSubnetBeacon ?? (presenceBeacon != null || interfaceAddressProvider == null);
+        _presenceBeacon = useBeacon ? (presenceBeacon ?? new LanSubnetPresenceBeacon()) : null;
         _snapshot = new DiscoverySnapshot(
             Revision: 0,
             Peers: Array.Empty<DiscoveredPeer>(),
@@ -555,7 +561,13 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 if (adapter.OperationalStatus != OperationalStatus.Up) continue;
                 if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
 
-                bool isVirtualAdapter =
+                bool isHotspotAdapter =
+                    adapter.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Description.Contains("Hosted Network", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Name.StartsWith("ap", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Name.Contains("hotspot", StringComparison.OrdinalIgnoreCase);
+
+                bool isVirtualAdapter = !isHotspotAdapter && (
                     adapter.Name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Name.Contains("WSL", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Name.Contains("Docker", StringComparison.OrdinalIgnoreCase) ||
@@ -564,7 +576,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                     adapter.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Description.Contains("TAP-", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
-                    adapter.Description.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase);
+                    adapter.Description.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase));
 
                 IPInterfaceProperties ipProps;
                 try
@@ -621,7 +633,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                         {
                             virtualLan.Add(addr);
                         }
-                        else if (gateways.Count > 0)
+                        else if (gateways.Count > 0 || isHotspotAdapter)
                         {
                             primaryLan.Add(addr);
                         }
@@ -695,23 +707,43 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         }
 
         SendAnnouncement();
+        _presenceBeacon?.StartAdvertising(
+            LanDiscoveryConstants.NormalizeDeviceName(deviceName),
+            port,
+            presenceId,
+            pairReady: pairReady,
+            trustedReconnectSupported: trustedReconnectSupported);
     }
 
     public void SetPairReadiness(bool pairReady)
     {
         bool shouldAnnounce = false;
+        string deviceName = string.Empty;
+        int port = 0;
+        string presenceId = string.Empty;
+        bool trustedReconnect = true;
         lock (_advertisementLock)
         {
             if (_advertisedPairReady != pairReady)
             {
                 _advertisedPairReady = pairReady;
                 shouldAnnounce = _isAdvertising;
+                deviceName = _advertisedDeviceName;
+                port = _advertisedPort;
+                presenceId = _advertisedPresenceId;
+                trustedReconnect = _advertisedTrustedReconnect;
             }
         }
 
         if (shouldAnnounce)
         {
             SendAnnouncement();
+            _presenceBeacon?.StartAdvertising(
+                deviceName,
+                port,
+                presenceId,
+                pairReady: pairReady,
+                trustedReconnectSupported: trustedReconnect);
         }
     }
 
@@ -724,6 +756,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             _advertisedPairReady = false;
         }
 
+        _presenceBeacon?.StopAdvertising();
         SendGoodbye();
     }
 
@@ -741,6 +774,47 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         byte[] unicastQuery = BuildPtrQueryPacket(ServiceType, unicastResponse: true);
         SendMulticastPacket(multicastQuery);
         SendMulticastPacket(unicastQuery);
+        TriggerSubnetBeaconProbe();
+    }
+
+    private void TriggerSubnetBeaconProbe()
+    {
+        LanSubnetPresenceBeacon? beacon = _presenceBeacon;
+        if (beacon == null || Volatile.Read(ref _disposed) != 0) return;
+        if (Interlocked.CompareExchange(ref _beaconProbeInFlight, 1, 0) != 0) return;
+
+        CancellationToken token = _serviceCts?.Token ?? CancellationToken.None;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                IReadOnlyList<DiscoveredPeer> peers = await beacon
+                    .ProbeOnceAsync(cancellationToken: token)
+                    .ConfigureAwait(false);
+                foreach (DiscoveredPeer peer in peers)
+                {
+                    if (Volatile.Read(ref _disposed) != 0) break;
+                    lock (_advertisementLock)
+                    {
+                        if (_isAdvertising &&
+                            string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
+                            peer.Port == _advertisedPort)
+                        {
+                            continue;
+                        }
+                    }
+                    UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
+                }
+            }
+            catch
+            {
+                // Best-effort subnet beacon fallback; errors must never disrupt mDNS discovery.
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _beaconProbeInFlight, 0);
+            }
+        }, token);
     }
 
     private void SendMulticastPacket(byte[] packet)
@@ -1720,6 +1794,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
 
         try { listenCts?.Dispose(); } catch { }
         try { serviceCts?.Dispose(); } catch { }
+        try { _presenceBeacon?.Dispose(); } catch { }
         _reconcileGate.Dispose();
     }
 
@@ -1781,6 +1856,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
 
         try { listenCts?.Dispose(); } catch { }
         try { serviceCts?.Dispose(); } catch { }
+        try { _presenceBeacon?.Dispose(); } catch { }
         _reconcileGate.Dispose();
     }
 }

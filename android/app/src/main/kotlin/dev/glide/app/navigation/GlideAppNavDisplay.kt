@@ -268,7 +268,7 @@ fun GlideAppNavDisplay(
                     },
                     pairedDevices = pairedDevices,
                     onPairDevice = {
-                        backStack.add(GlideRoute.QrScanner(purpose = QrScanPurpose.PAIR_ONLY))
+                        backStack.add(GlideRoute.PairDevice)
                     },
                     onSelectPairedDevice = { peer ->
                         backStack.add(
@@ -1383,7 +1383,65 @@ fun GlideAppNavDisplay(
                 dev.glide.app.ui.settings.SettingsScreen(
                     viewModel = viewModel,
                     onPairDevice = {
+                        backStack.add(GlideRoute.PairDevice)
+                    },
+                    onBack = {
+                        if (backStack.size > 1) {
+                            backStack.removeAt(backStack.lastIndex)
+                        }
+                    }
+                )
+            }
+            entry<GlideRoute.PairDevice> {
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val pairSettingsStore = androidx.compose.runtime.remember(customSettingsStore, context) {
+                    customSettingsStore ?: dev.glide.app.di.DatabaseModule.provideSettingsStore(context)
+                }
+                val pairSettings by pairSettingsStore.settingsFlow
+                    .collectAsStateWithLifecycle(initialValue = dev.glide.core.ports.GlideSettings())
+                val pairOnlyState = if (transferRuntime != null) {
+                    val s by transferRuntime.pairOnlyState.collectAsStateWithLifecycle()
+                    s
+                } else {
+                    dev.glide.app.lan.LanPairOnlyState.Idle
+                }
+                val pairReadyPeers = if (transferRuntime != null) {
+                    val p by transferRuntime.pairReadyPeers.collectAsStateWithLifecycle()
+                    p
+                } else {
+                    emptyList()
+                }
+                dev.glide.app.ui.pairing.PairDeviceScreen(
+                    pairOnlyState = pairOnlyState,
+                    pairReadyPeers = pairReadyPeers,
+                    onStartDiscovery = { transferRuntime?.startPairOnlyDiscovery() },
+                    onStopDiscovery = { transferRuntime?.stopPairOnlyDiscovery() },
+                    onStartReadyWindow = { useOfflineHotspot ->
+                        transferRuntime?.startPairReadyWindow(
+                            localDeviceName = pairSettings.deviceName,
+                            useOfflineHotspot = useOfflineHotspot
+                        )
+                    },
+                    onStopReadyWindow = { transferRuntime?.stopPairReadyWindow() },
+                    onPairWithPin = { host, port, presenceId, pin ->
+                        transferRuntime?.pairWithPeerByPin(
+                            host = host,
+                            port = port,
+                            expectedPresenceId = presenceId,
+                            sixDigitPin = pin,
+                            localDeviceName = pairSettings.deviceName
+                        )
+                    },
+                    onApprovePairing = { transferRuntime?.approvePairOnly() },
+                    onDeclinePairing = { transferRuntime?.declinePairOnly() },
+                    onResetState = { transferRuntime?.resetPairOnlyState() },
+                    onOpenQrScanner = {
                         backStack.add(GlideRoute.QrScanner(purpose = QrScanPurpose.PAIR_ONLY))
+                    },
+                    onPairingComplete = {
+                        while (backStack.size > 1) {
+                            backStack.removeAt(backStack.lastIndex)
+                        }
                     },
                     onBack = {
                         if (backStack.size > 1) {
