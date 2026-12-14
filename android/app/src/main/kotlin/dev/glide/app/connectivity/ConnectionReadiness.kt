@@ -46,7 +46,7 @@ internal fun requiredPermissions(kind: ConnectionKind): List<String> = when (kin
 }
 
 internal fun Context.hasPermission(permission: String): Boolean =
-    ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    PermissionPolicy.isPermissionSatisfied(this, permission)
 
 internal fun isLocationRequiredAndDisabled(
     context: Context,

@@ -2,9 +2,7 @@ package dev.glide.app.lan
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
-import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.glide.app.config.LanFeatureConfig
 import dev.glide.app.permission.PermissionPolicy
@@ -134,10 +132,7 @@ class ProductionLanController private constructor(
         networkScopeFactory = { LanNetworkScope(context.applicationContext) },
         identityFactory = { LanLeaseIdentity.create(ttlMillis = RECEIVER_LEASE_TTL_MS, preferAndroidKeyStore = true) },
         permissionChecker = { permission ->
-            ContextCompat.checkSelfPermission(
-                context.applicationContext,
-                permission
-            ) == PackageManager.PERMISSION_GRANTED
+            PermissionPolicy.isPermissionSatisfied(context.applicationContext, permission)
         },
         apiLevelProvider = { Build.VERSION.SDK_INT },
         transportFactory = { networkScope, scope ->

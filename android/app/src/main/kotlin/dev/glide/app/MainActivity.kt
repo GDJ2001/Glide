@@ -116,8 +116,7 @@ class MainActivity : ComponentActivity() {
                     if (shouldStart) {
                         delay(250)
                         val permitted = PermissionPolicy.lanTransferPermissions().all {
-                            ContextCompat.checkSelfPermission(this@MainActivity, it) ==
-                                PackageManager.PERMISSION_GRANTED
+                            PermissionPolicy.isPermissionSatisfied(this@MainActivity, it)
                         }
                         val receiveStateNow = transferRuntime.receiveReadinessState.value
                         if (permitted &&

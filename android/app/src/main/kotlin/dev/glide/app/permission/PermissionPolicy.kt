@@ -1,6 +1,10 @@
 package dev.glide.app.permission
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.pm.PermissionInfo
 import android.os.Build
+import androidx.core.content.ContextCompat
 
 /**
  * Result of evaluating permission status for an action.
@@ -315,5 +319,41 @@ object PermissionPolicy {
         } else {
             PermissionEvaluation.Requestable(permissions = missing)
         }
+    }
+
+    /**
+     * Checks whether [permission] is satisfied on this device.
+     *
+     * On Android 17 (API 37+), if the platform marks [PERMISSION_ACCESS_LOCAL_NETWORK]
+     * as non-dangerous/install-time rather than runtime-dangerous, avoids falsely
+     * gating LAN startup or readiness checks when `checkSelfPermission` does not prompt.
+     */
+    @Suppress("DEPRECATION")
+    fun isPermissionSatisfied(context: Context, permission: String): Boolean {
+        if (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) {
+            return true
+        }
+        if (permission == PERMISSION_ACCESS_LOCAL_NETWORK) {
+            val info = runCatching {
+                context.packageManager.getPermissionInfo(permission, 0)
+            }.getOrNull()
+            if (info != null) {
+                val level = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    info.protection
+                } else {
+                    info.protectionLevel
+                }
+                if (isNonDangerousPermissionLevel(level)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun isNonDangerousPermissionLevel(protectionLevel: Int): Boolean {
+        val base = protectionLevel and PermissionInfo.PROTECTION_MASK_BASE
+        return base != PermissionInfo.PROTECTION_DANGEROUS
     }
 }
