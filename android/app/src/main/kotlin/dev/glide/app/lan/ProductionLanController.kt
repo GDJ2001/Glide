@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -299,8 +300,16 @@ class ProductionLanController private constructor(
         }
 
         val existing = synchronized(lock) { receiverResources }
-        if (existing != null && !existing.identity.isExpiringSoon(marginMs = REUSE_LEASE_MARGIN_MS)) {
+        val existingAlive = existing != null &&
+            existing.listener.isListening &&
+            existing.listenerScope.isActive &&
+            existing.transportScope.isActive &&
+            existing.connectionJob.isActive
+        if (existing != null && existingAlive && !existing.identity.isExpiringSoon(marginMs = REUSE_LEASE_MARGIN_MS)) {
             existing.transport.configureTrustedReceive(trustedReceiveManager, deviceName)
+            if (!allowLoopbackEndpointsForTesting) {
+                existing.networkScope.refreshExtraLocalInterfaces()
+            }
             val available = existing.networkScope.networkState.value as? LanNetworkState.Available
             val isHotspotOnly = dev.glide.transport.lan.network.AndroidHotspotConnections.host != null ||
                 available?.network == null
@@ -347,7 +356,14 @@ class ProductionLanController private constructor(
 
             try {
                 networkScope = networkScopeFactory()
-                val available = awaitAvailableNetwork(networkScope)
+                if (!allowLoopbackEndpointsForTesting) {
+                    networkScope.refreshExtraLocalInterfaces()
+                }
+                val available = if (AndroidHotspotConnections.hasActiveHost()) {
+                    awaitHotspotAvailableNetwork(networkScope, allowLoopback = allowLoopbackEndpointsForTesting)
+                } else {
+                    awaitAvailableNetwork(networkScope)
+                }
                     ?: throw IllegalStateException(
                         "No eligible local Wi-Fi/Ethernet network is available."
                     )
@@ -522,18 +538,34 @@ class ProductionLanController private constructor(
                     }
                 }
 
-                synchronized(lock) {
-                    receiverResources = ReceiverResources(
-                        networkScope = networkScope,
-                        identity = activeIdentity,
-                        listener = activeListener,
-                        authority = authority,
-                        transport = activeTransport,
-                        listenerScope = activeListenerScope,
-                        transportScope = activeTransportScope,
-                        connectionJob = connectionJob,
-                        networkJob = networkJob
-                    )
+                val committed = synchronized(lock) {
+                    if (!isCurrentGeneration(generation)) {
+                        false
+                    } else {
+                        receiverResources = ReceiverResources(
+                            networkScope = networkScope,
+                            identity = activeIdentity,
+                            listener = activeListener,
+                            authority = authority,
+                            transport = activeTransport,
+                            listenerScope = activeListenerScope,
+                            transportScope = activeTransportScope,
+                            connectionJob = connectionJob,
+                            networkJob = networkJob
+                        )
+                        true
+                    }
+                }
+                if (!committed) {
+                    connectionJob.cancel()
+                    networkJob.cancel()
+                    runCatching { activeTransport.close() }
+                    runCatching { activeListener.close() }
+                    runCatching { activeIdentity.close() }
+                    runCatching { networkScope.close() }
+                    activeListenerScope.cancel()
+                    activeTransportScope.cancel()
+                    return@launch
                 }
 
                 _receiverState.value = LanReceiverRuntimeState.Ready(
@@ -619,7 +651,7 @@ class ProductionLanController private constructor(
                     val refreshed = networkScope.refreshExtraLocalInterfaces() as? LanNetworkState.Available
                     if (refreshed != null) availableState = refreshed
                     if (invitation.endpoints.isNotEmpty() && invitation.endpoints.none { ep ->
-                            LanAddressValidator.validateAddress(ep.address, availableState!!.subnets) ==
+                            LanAddressValidator.validateAddress(ep.address, availableState.subnets) ==
                                 LanAddressValidationResult.Valid
                         }) {
                         val deadline = System.currentTimeMillis() + 2_500L
@@ -813,13 +845,25 @@ class ProductionLanController private constructor(
                         }
                     }
                 }
-                synchronized(lock) {
-                    senderResources = SenderResources(
-                        networkScope = networkScope,
-                        transport = activeTransport,
-                        transportScope = activeScope,
-                        connectionJob = connectionJob
-                    )
+                val committed = synchronized(lock) {
+                    if (!isCurrentGeneration(generation)) {
+                        false
+                    } else {
+                        senderResources = SenderResources(
+                            networkScope = networkScope,
+                            transport = activeTransport,
+                            transportScope = activeScope,
+                            connectionJob = connectionJob
+                        )
+                        true
+                    }
+                }
+                if (!committed) {
+                    connectionJob.cancel()
+                    runCatching { activeTransport.close() }
+                    runCatching { networkScope.close() }
+                    activeScope.cancel()
+                    return@launch
                 }
                 activeTransport.initiateConnection(peerId, localDeviceName)
             } catch (cancelled: CancellationException) {
@@ -1091,19 +1135,37 @@ class ProductionLanController private constructor(
                     }
                 }
 
-                synchronized(lock) {
-                    senderHostResources = SenderHostResources(
-                        networkScope = networkScope,
-                        identity = activeIdentity,
-                        listener = activeListener,
-                        authority = authority,
-                        transport = activeTransport,
-                        listenerScope = activeListenerScope,
-                        transportScope = activeTransportScope,
-                        connectionJob = connectionJob,
-                        networkJob = networkJob,
-                        host = createdHost
-                    )
+                val committed = synchronized(lock) {
+                    if (!isCurrentGeneration(generation)) {
+                        false
+                    } else {
+                        senderHostResources = SenderHostResources(
+                            networkScope = networkScope,
+                            identity = activeIdentity,
+                            listener = activeListener,
+                            authority = authority,
+                            transport = activeTransport,
+                            listenerScope = activeListenerScope,
+                            transportScope = activeTransportScope,
+                            connectionJob = connectionJob,
+                            networkJob = networkJob,
+                            host = createdHost
+                        )
+                        true
+                    }
+                }
+                if (!committed) {
+                    bleSignaler?.stopHosting()
+                    connectionJob.cancel()
+                    networkJob.cancel()
+                    runCatching { activeTransport.close() }
+                    runCatching { activeListener.close() }
+                    runCatching { activeIdentity.close() }
+                    runCatching { networkScope.close() }
+                    runCatching { createdHost?.close() }
+                    activeListenerScope.cancel()
+                    activeTransportScope.cancel()
+                    return@launch
                 }
 
                 _senderHostState.value = LanSenderHostState.Ready(
@@ -1253,6 +1315,10 @@ class ProductionLanController private constructor(
         val existingAvailable = existingReceiver?.networkScope?.networkState?.value as? LanNetworkState.Available
         val canReuseReceiver = !useOfflineHotspot &&
             existingReceiver != null &&
+            existingReceiver.listener.isListening &&
+            existingReceiver.listenerScope.isActive &&
+            existingReceiver.transportScope.isActive &&
+            existingReceiver.connectionJob.isActive &&
             !existingReceiver.identity.isExpiringSoon(marginMs = REUSE_LEASE_MARGIN_MS) &&
             existingPort in 1..65535 &&
             existingAvailable != null
@@ -1862,6 +1928,7 @@ class ProductionLanController private constructor(
         }.getOrDefault("")
         return when {
             iface.startsWith("swlan") || iface.startsWith("ap") || iface.startsWith("softap") || iface.startsWith("sap") -> 0
+            dev.glide.transport.lan.network.isSoftApInterfaceCandidate(iface, isWifiStaEnabled = true) && !iface.startsWith("p2p") -> 0
             iface.startsWith("wlan") || iface.startsWith("wifi") || iface.startsWith("p2p") -> 1
             iface.startsWith("eth") -> 2
             else -> 3

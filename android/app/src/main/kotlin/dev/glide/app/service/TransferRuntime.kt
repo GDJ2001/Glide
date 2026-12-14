@@ -205,6 +205,9 @@ class TransferRuntime private constructor(
     private val _isSessionActive = MutableStateFlow(false)
     val isSessionActive: StateFlow<Boolean> = _isSessionActive.asStateFlow()
 
+    private val _isServiceAttached = MutableStateFlow(false)
+    val isServiceAttached: StateFlow<Boolean> = _isServiceAttached.asStateFlow()
+
     private val _activeSessionId = MutableStateFlow<String?>(null)
     val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
 
@@ -252,6 +255,7 @@ class TransferRuntime private constructor(
             pairingSuccessCallback = null
 
             serviceScope = scope
+            _isServiceAttached.value = true
             terminalCallback = onTerminal
             terminalCallbackSessionId = null
             autoSavedSessionId = null
@@ -313,8 +317,15 @@ class TransferRuntime private constructor(
 
             activeCoordinator = null
             _isSessionActive.value = false
+            _isServiceAttached.value = false
             _activeSessionId.value = null
-            if (_pairingState.value is PairingUiState.Connected ||
+            if (coordinatorToStop == null && _pairingState.value is PairingUiState.Connecting) {
+                _pairingState.value = PairingUiState.Failed(
+                    title = "Connection interrupted",
+                    message = "Keep Glide open on both devices and try again.",
+                    primaryActionLabel = "Try again"
+                )
+            } else if (_pairingState.value is PairingUiState.Connected ||
                 _pairingState.value is PairingUiState.Connecting ||
                 _pairingState.value is PairingUiState.Verifying
             ) {
@@ -624,10 +635,14 @@ class TransferRuntime private constructor(
     private fun stopLanSenderHost(): Boolean {
         val controller = lanController ?: return false
         controller.stopSenderHotspotHost()
-        if (!_isSessionActive.value) {
+        resetNonTerminalPairingAfterHostStop()
+        return true
+    }
+
+    internal fun resetNonTerminalPairingAfterHostStop() {
+        if (!_isSessionActive.value && _pairingState.value !is PairingUiState.Failed) {
             _pairingState.value = PairingUiState.Idle
         }
-        return true
     }
 
     private fun startLanSenderPairing(

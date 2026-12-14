@@ -52,6 +52,7 @@ open class LanNetworkScope(
     val networkState: StateFlow<LanNetworkState> = _networkState.asStateFlow()
 
     private var currentGeneration: Long = 0L
+    private val networkTracker = ManagedLocalNetworkTracker<Network>()
     private val activeSockets = Collections.synchronizedSet(mutableSetOf<Socket>())
     private val activeServerSockets = Collections.synchronizedSet(mutableSetOf<ServerSocket>())
 
@@ -70,6 +71,7 @@ open class LanNetworkScope(
         synchronized(this) {
             val current = _networkState.value
             if (current is LanNetworkState.Available && (network == null || current.network == network)) {
+                networkTracker.clear()
                 invalidateAndCloseSockets("Network lost")
                 _networkState.value = LanNetworkState.NoNetwork
             }
@@ -78,6 +80,7 @@ open class LanNetworkScope(
 
     fun onVpnActivatedForTesting(reason: String = "Active VPN detected") {
         synchronized(this) {
+            networkTracker.clear()
             invalidateAndCloseSockets("Active VPN detected on network")
             _networkState.value = LanNetworkState.VpnActive("Active VPN detected; LAN sharing fails closed per security policy")
         }
@@ -85,6 +88,7 @@ open class LanNetworkScope(
 
     fun onNetworkSwitchedForTesting(newSubnets: List<SubnetPrefix>, newAddresses: List<InetAddress>) {
         synchronized(this) {
+            networkTracker.clear()
             invalidateAndCloseSockets("Active network changed")
             currentGeneration++
             _networkState.value = LanNetworkState.Available(
@@ -120,22 +124,39 @@ open class LanNetworkScope(
 
             override fun onLost(network: Network) {
                 synchronized(this@LanNetworkScope) {
+                    val (localAddrs, localSubnets) = collectLocalInterfaceSubnets()
+                    val preserveHotspot = AndroidHotspotConnections.hasActiveHost() || hasActiveSoftApOrP2pIpv4()
                     val current = _networkState.value
-                    if (current is LanNetworkState.Available && current.network == network) {
-                        val (localAddrs, localSubnets) = collectLocalInterfaceSubnets()
-                        if ((AndroidHotspotConnections.hasActiveHost() || hasActiveSoftApOrP2pIpv4()) &&
-                            localSubnets.isNotEmpty()
-                        ) {
-                            // Dual-radio Android 11+: dropping wlan0 must not tear down active Hotspot listeners/sockets.
+                    val removal = networkTracker.remove(
+                        network = network,
+                        extraAddresses = localAddrs,
+                        extraSubnets = localSubnets,
+                        previousPrimary = (current as? LanNetworkState.Available)?.network,
+                        preserveHotspot = preserveHotspot
+                    )
+                    if (current is LanNetworkState.Available) {
+                        if (!removal.shouldInvalidateSockets && removal.subnets.isNotEmpty()) {
+                            // Keep active generation and listeners intact when an auxiliary network drops
+                            // or when wlan0 drops while a direct Hotspot interface stays up.
                             _networkState.value = current.copy(
-                                network = null,
-                                localAddresses = localAddrs,
-                                subnets = localSubnets
+                                network = removal.remainingPrimary,
+                                localAddresses = removal.localAddresses,
+                                subnets = removal.subnets
                             )
                         } else {
                             invalidateAndCloseSockets("Network lost")
-                            _networkState.value = LanNetworkState.NoNetwork
-                            evaluateLocalInterfacesFallback()
+                            if (removal.subnets.isNotEmpty() && removal.remainingPrimary != null) {
+                                currentGeneration++
+                                _networkState.value = LanNetworkState.Available(
+                                    network = removal.remainingPrimary,
+                                    localAddresses = removal.localAddresses,
+                                    subnets = removal.subnets,
+                                    generation = currentGeneration
+                                )
+                            } else {
+                                _networkState.value = LanNetworkState.NoNetwork
+                                evaluateLocalInterfacesFallback()
+                            }
                         }
                     }
                 }
@@ -199,9 +220,11 @@ open class LanNetworkScope(
                 val isEligibleLocalLink = isLocalHotspotInterfaceName(ni.name.orEmpty())
                 for (ia in ni.interfaceAddresses) {
                     val addr = ia.address ?: continue
+                    val hostIp = addr.hostAddress
                     if (!isEligibleLocalLink &&
-                        addr.hostAddress !in AndroidHotspotConnections.host?.addresses.orEmpty() &&
-                        addr.hostAddress !in AndroidHotspotConnections.clientAddresses
+                        (hostIp == null ||
+                            (hostIp !in AndroidHotspotConnections.host?.addresses.orEmpty() &&
+                                hostIp !in AndroidHotspotConnections.clientAddresses))
                     ) continue
                     if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
                     val prefixLen = ia.networkPrefixLength.toInt().let {
@@ -227,8 +250,9 @@ open class LanNetworkScope(
                 for (ia in ni.interfaceAddresses) {
                     val addr = ia.address ?: continue
                     if (addr.isLoopbackAddress) continue
+                    val hostIp = addr.hostAddress
                     if ((isSoftApOrP2p && (addr.isSiteLocalAddress || addr.isLinkLocalAddress)) ||
-                        addr.hostAddress in hostAddrs
+                        (hostIp != null && hostIp in hostAddrs)
                     ) {
                         found = true
                         break
@@ -313,6 +337,7 @@ open class LanNetworkScope(
             (capabilities != null && !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
         if (hasVpn) {
             if (!isLocalHotspotBypass) {
+                networkTracker.clear()
                 invalidateAndCloseSockets("Active VPN detected on network")
                 _networkState.value = LanNetworkState.VpnActive("Active VPN detected; LAN sharing fails closed per security policy")
                 return
@@ -329,36 +354,40 @@ open class LanNetworkScope(
             return
         }
 
-        if (preferred != null && preferred != network) return
-
         val (extraAddrs, extraSubnets) = collectLocalInterfaceSubnets()
 
-        // Extract subnets and local addresses (merging active network + USB RNDIS / Hotspot local interfaces)
-        val subnets = (linkProperties.linkAddresses.map {
+        // Track concurrent managed local networks (e.g. wlan0 + Android 17 p2p0 LOCAL_NETWORK)
+        // alongside USB RNDIS / Hotspot local interfaces without ping-ponging generation.
+        val linkAddrs = linkProperties.linkAddresses.map { it.address }
+        val linkSubnets = linkProperties.linkAddresses.map {
             SubnetPrefix(it.address, it.prefixLength)
-        } + extraSubnets).distinct()
-        val localAddresses = (linkProperties.linkAddresses.map { it.address } + extraAddrs).distinct()
+        }
+        val previous = _networkState.value
+        val eval = networkTracker.upsert(
+            network = network,
+            addresses = linkAddrs,
+            subnets = linkSubnets,
+            extraAddresses = extraAddrs,
+            extraSubnets = extraSubnets,
+            previousPrimary = (previous as? LanNetworkState.Available)?.network,
+            previousSubnets = (previous as? LanNetworkState.Available)?.subnets.orEmpty(),
+            preferred = preferred
+        )
 
-        if (subnets.isEmpty()) {
+        if (eval.subnets.isEmpty()) {
             _networkState.value = LanNetworkState.NoNetwork
             return
         }
 
-        val previous = _networkState.value
-        val upgradedFromUnmanaged = previous is LanNetworkState.Available &&
-            previous.network == null &&
-            subnets.any { s -> previous.subnets.any { prev -> prev == s } }
-        val isSameNetwork = (previous is LanNetworkState.Available && previous.network == network) ||
-            upgradedFromUnmanaged
-        if (!isSameNetwork) {
+        if (!eval.isSameOrAdditive) {
             invalidateAndCloseSockets("Active network changed")
             currentGeneration++
         }
 
         _networkState.value = LanNetworkState.Available(
-            network = network,
-            localAddresses = localAddresses,
-            subnets = subnets,
+            network = eval.primary,
+            localAddresses = eval.localAddresses,
+            subnets = eval.subnets,
             generation = currentGeneration
         )
     }
@@ -389,7 +418,9 @@ open class LanNetworkScope(
         val socket = Socket()
         try {
             val inetAddress = InetAddress.getByName(targetAddress)
-            val selectedNetwork = state.network
+            val selectedNetwork = synchronized(this) {
+                networkTracker.findNetworkForTarget(inetAddress, AndroidHotspotConnections.preferredNetwork)
+            } ?: state.network
             val activeLink = selectedNetwork?.let { connectivityManager?.getLinkProperties(it) }
             if (selectedNetwork != null && (activeLink == null || activeLink.linkAddresses.any {
                     SubnetPrefix(it.address, it.prefixLength).matches(inetAddress)
@@ -524,6 +555,7 @@ open class LanNetworkScope(
         if (_networkState.value is LanNetworkState.Closed) return
 
         _networkState.value = LanNetworkState.Closed
+        networkTracker.clear()
         invalidateAndCloseSockets("LanNetworkScope closed")
 
         if (isRegistered && networkCallback != null) {
@@ -555,6 +587,11 @@ fun isSoftApInterfaceCandidate(rawName: String, isWifiStaEnabled: Boolean): Bool
     if (name.isEmpty()) return false
     if (EXCLUDED_INTERFACE_PREFIXES.any { name.startsWith(it) }) return false
     if (SOFT_AP_EXPLICIT_PREFIXES.any { name.startsWith(it) }) return true
+    if (name.startsWith("wlan_ap")) return true
+    if (name.startsWith("wlan")) {
+        val index = name.removePrefix("wlan").toIntOrNull()
+        if (index != null && index >= 2) return true
+    }
     return !isWifiStaEnabled && (name.startsWith("wlan") || name.startsWith("wifi"))
 }
 
@@ -563,4 +600,101 @@ fun isLocalHotspotInterfaceName(rawName: String): Boolean {
     if (name.isEmpty()) return false
     if (EXCLUDED_INTERFACE_PREFIXES.any { name.startsWith(it) }) return false
     return LOCAL_HOTSPOT_INTERFACE_PREFIXES.any { name.startsWith(it) }
+}
+
+/**
+ * Tracks concurrent managed local networks (for example `wlan0` and Android 17 `p2p0`
+ * `LOCAL_NETWORK` entries) so additive callbacks merge subnets without socket invalidation or
+ * generation ping-pong.
+ */
+internal class ManagedLocalNetworkTracker<N> {
+    data class Evaluation<N>(
+        val primary: N,
+        val localAddresses: List<InetAddress>,
+        val subnets: List<SubnetPrefix>,
+        val isSameOrAdditive: Boolean
+    )
+
+    data class Removal<N>(
+        val remainingPrimary: N?,
+        val localAddresses: List<InetAddress>,
+        val subnets: List<SubnetPrefix>,
+        val shouldInvalidateSockets: Boolean
+    )
+
+    private val networks = LinkedHashMap<N, Pair<List<InetAddress>, List<SubnetPrefix>>>()
+
+    fun upsert(
+        network: N,
+        addresses: List<InetAddress>,
+        subnets: List<SubnetPrefix>,
+        extraAddresses: List<InetAddress>,
+        extraSubnets: List<SubnetPrefix>,
+        previousPrimary: N?,
+        previousSubnets: List<SubnetPrefix>,
+        preferred: N?
+    ): Evaluation<N> {
+        networks[network] = addresses to subnets
+        val effectiveEntries = if (preferred != null && networks.containsKey(preferred)) {
+            listOf(networks.getValue(preferred))
+        } else {
+            networks.values.toList()
+        }
+        val mergedAddresses = (effectiveEntries.flatMap { it.first } + extraAddresses).distinct()
+        val mergedSubnets = (effectiveEntries.flatMap { it.second } + extraSubnets).distinct()
+        val primary = preferred?.takeIf { networks.containsKey(it) }
+            ?: previousPrimary?.takeIf { networks.containsKey(it) }
+            ?: network
+        val isSameOrAdditive = (previousPrimary != null && networks.containsKey(previousPrimary)) ||
+            (previousPrimary == null && previousSubnets.isNotEmpty() &&
+                mergedSubnets.any { s -> previousSubnets.any { prev -> prev == s } })
+        return Evaluation(
+            primary = primary,
+            localAddresses = mergedAddresses,
+            subnets = mergedSubnets,
+            isSameOrAdditive = isSameOrAdditive
+        )
+    }
+
+    fun remove(
+        network: N,
+        extraAddresses: List<InetAddress>,
+        extraSubnets: List<SubnetPrefix>,
+        previousPrimary: N?,
+        preserveHotspot: Boolean
+    ): Removal<N> {
+        networks.remove(network)
+        val mergedAddresses = (networks.values.flatMap { it.first } + extraAddresses).distinct()
+        val mergedSubnets = (networks.values.flatMap { it.second } + extraSubnets).distinct()
+        val remainingPrimary = previousPrimary?.takeIf { it != network && networks.containsKey(it) }
+            ?: networks.keys.firstOrNull()
+        val droppedPrimary = previousPrimary == network
+        val shouldInvalidate = if (droppedPrimary) {
+            !(preserveHotspot && mergedSubnets.isNotEmpty())
+        } else {
+            networks.isEmpty() && !(preserveHotspot && mergedSubnets.isNotEmpty())
+        }
+        return Removal(
+            remainingPrimary = remainingPrimary,
+            localAddresses = mergedAddresses,
+            subnets = mergedSubnets,
+            shouldInvalidateSockets = shouldInvalidate
+        )
+    }
+
+    fun findNetworkForTarget(target: InetAddress, preferred: N?): N? {
+        if (preferred != null) {
+            val preferredSubnets = networks[preferred]?.second
+            if (preferredSubnets != null && preferredSubnets.any { it.matches(target) }) {
+                return preferred
+            }
+        }
+        return networks.entries.firstOrNull { (_, pair) ->
+            pair.second.any { it.matches(target) }
+        }?.key
+    }
+
+    fun clear() {
+        networks.clear()
+    }
 }

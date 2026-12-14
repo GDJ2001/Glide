@@ -60,6 +60,7 @@ class TransferService : Service() {
     private var notificationObserverJob: kotlinx.coroutines.Job? = null
     @Volatile private var foreground = false
     @Volatile private var idleReceiver = false
+    @Volatile private var latestStartId = 0
     @Volatile private var notificationSettings = dev.glide.core.ports.GlideSettings()
     private var releaseHotspotHostLease: (() -> Unit)? = null
     private var releaseHotspotClientLease: (() -> Unit)? = null
@@ -100,10 +101,14 @@ class TransferService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val action = intent?.action ?: ACTION_START
         val startRequestKey = startRequestKey(action, intent)
         if (startRequestKey != null && !claimStartRequest(startRequestKey)) {
             return START_NOT_STICKY
+        }
+        if (action in ACTIVE_FOREGROUND_ACTIONS) {
+            idleReceiver = false
         }
 
         when (action) {
@@ -304,7 +309,7 @@ class TransferService : Service() {
             }
 
             ACTION_STOP_IDLE_LAN_RECEIVER -> {
-                stopIdleSharing()
+                stopIdleSharing(startId)
             }
 
             ACTION_CANCEL -> {
@@ -342,11 +347,11 @@ class TransferService : Service() {
         }
     }
 
-    private fun stopIdleSharing() {
-        if (!idleReceiver || foreground || runtime().isSessionActive.value) return
+    private fun stopIdleSharing(stopStartId: Int? = null) {
+        if (!idleReceiver || foreground || runtime().isSessionActive.value || isBusyWithForegroundTransferOrPairing()) return
         runtime().dispatch(TransferRuntimeCommand.StopLanReceiver)
         runtime().dispatch(TransferRuntimeCommand.StopReceiveAvailability)
-        handleTerminalTeardown()
+        handleTerminalTeardown(stopStartId = stopStartId, allowIdleKeepAlive = false)
     }
 
     /**
@@ -533,7 +538,7 @@ class TransferService : Service() {
         }
     }
 
-    private fun handleTerminalTeardown() {
+    private fun handleTerminalTeardown(stopStartId: Int? = null, allowIdleKeepAlive: Boolean = true) {
         releaseTransferPerformanceLocks()
         releaseHotspotHostLease?.invoke()
         releaseHotspotHostLease = null
@@ -547,13 +552,17 @@ class TransferService : Service() {
         try {
             transferNotificationManager.reset()
         } catch (_: Throwable) {}
+        foreground = false
         val keepPausedListener = runtime().transferState.value is TransferUiState.Paused &&
             runtime().trustState.value.trustedPeers.isNotEmpty()
+        val keepIdleListener = allowIdleKeepAlive &&
+            (keepPausedListener || foregroundUiActive) &&
+            runtime().trustState.value.trustedPeers.isNotEmpty() &&
+            !isBusyWithForegroundTransferOrPairing()
         try {
-            foreground = false
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
-            if (keepPausedListener) {
+            if (keepIdleListener) {
                 idleReceiver = true
                 resolveDeviceNameAsync(null) { localDeviceName ->
                     if (!isBusyWithForegroundTransferOrPairing()) {
@@ -568,7 +577,7 @@ class TransferService : Service() {
                 return
             }
             idleReceiver = false
-            stopSelf()
+            stopSelfResult(stopStartId ?: latestStartId)
         } catch (_: Throwable) {
             // Handled when running in unit test environment without attached Service context
         }
@@ -717,6 +726,11 @@ class TransferService : Service() {
             else context.startService(intent)
         }
         @Volatile private var isRunning = false
+        @Volatile private var foregroundUiActive = false
+
+        fun setForegroundUiActive(active: Boolean) {
+            foregroundUiActive = active
+        }
         const val ACTION_START = "dev.glide.app.action.START_TRANSFER"
         const val ACTION_START_NEARBY_SENDER =
             "dev.glide.app.action.START_NEARBY_SENDER"
@@ -742,6 +756,16 @@ class TransferService : Service() {
         const val ACTION_CANCEL = "dev.glide.app.action.CANCEL_TRANSFER"
         const val ACTION_ACCEPT = "dev.glide.app.action.ACCEPT_OFFER"
         const val ACTION_REJECT = "dev.glide.app.action.REJECT_OFFER"
+
+        private val ACTIVE_FOREGROUND_ACTIONS = setOf(
+            ACTION_START,
+            ACTION_START_NEARBY_SENDER,
+            ACTION_START_LAN_SENDER,
+            ACTION_START_LAN_SENDER_HOST,
+            ACTION_START_TRUSTED_SENDER,
+            ACTION_START_RETAINED_RESUME,
+            ACTION_START_LAN_RECEIVER_PAIRING
+        )
 
         const val EXTRA_SESSION_ID = "dev.glide.app.extra.SESSION_ID"
         const val EXTRA_OPEN_HISTORY_SESSION_ID = "dev.glide.app.extra.OPEN_HISTORY_SESSION_ID"

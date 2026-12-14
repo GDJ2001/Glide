@@ -393,6 +393,8 @@ class TransferCoordinator(
     private val activeJobs: MutableList<Job> = Collections.synchronizedList(mutableListOf<Job>())
     private val terminalCleanupLock = Any()
     private var terminalCleanupBarrier: CompletableDeferred<Unit>? = null
+    @Volatile
+    private var resumeBatchFinalizing: Boolean = false
 
     private fun launchTracked(
         context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
@@ -1357,12 +1359,15 @@ class TransferCoordinator(
             val result = ProtocolCodec.decodeBody<BatchResultBody>(envelope)
             check(result.batchId == manifest.batchId && result.status == "completed" &&
                 result.verifiedCount == manifest.items.size && result.totalVerifiedBytes.toLong() == total)
-            purgeAcceptedResumeBatch?.invoke(manifest.sessionId)
         } else {
             check(ProtocolCodec.decodeBody<BatchEndBody>(envelope).batchId == manifest.batchId)
-            sendHandshakeControl(MessageTypes.BATCH_RESULT, ProtocolCodec.encodeBody(
-                BatchResultBody(manifest.batchId, "completed", manifest.items.size, total.toString())))
+        }
+        resumeBatchFinalizing = true
+        try {
             purgeAcceptedResumeBatch?.invoke(manifest.sessionId)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
         }
         try {
             if (sessionHistoryRecorded) {
@@ -1376,15 +1381,65 @@ class TransferCoordinator(
         } catch (_: Exception) {
             // History persistence must not fail a verified resumed batch completion.
         }
+        var terminalBarrier: CompletableDeferred<Unit>? = null
+        var batchResultEnvelope: Envelope? = null
+        var transitionedToTerminal = false
         mutex.withLock {
-            if (!_state.value.isTerminal) _state.value = _state.value.copy(phase = SessionPhase.Completed)
+            val current = _state.value
+            if (!current.isTerminal) {
+                transitionedToTerminal = true
+                terminalBarrier = CompletableDeferred<Unit>().also { barrier ->
+                    synchronized(terminalCleanupLock) {
+                        terminalCleanupBarrier = barrier
+                    }
+                }
+                if (!sender) {
+                    val resultEnvelope = Envelope(
+                        v = ProtocolCodec.PROTOCOL_MAJOR_VERSION,
+                        type = MessageTypes.BATCH_RESULT,
+                        sessionId = current.sessionId,
+                        messageId = MessageId(UUID.randomUUID().toString()),
+                        seq = current.nextOutboundSeq,
+                        body = ProtocolCodec.encodeBody(
+                            BatchResultBody(manifest.batchId, "completed", manifest.items.size, total.toString())
+                        ),
+                        extensions = null
+                    )
+                    batchResultEnvelope = resultEnvelope
+                    _state.value = current.copy(
+                        phase = SessionPhase.Completed,
+                        nextOutboundSeq = current.nextOutboundSeq + 1,
+                        lastActivityMonotonicMs = clock()
+                    )
+                } else {
+                    _state.value = current.copy(
+                        phase = SessionPhase.Completed,
+                        lastActivityMonotonicMs = clock()
+                    )
+                }
+            }
         }
-        kotlinx.coroutines.delay(100)
+        if (!transitionedToTerminal) return
         try {
-            transport.disconnect(peerId)
-        } catch (error: kotlinx.coroutines.CancellationException) {
-            throw error
-        } catch (_: Exception) {
+            if (!sender) {
+                try {
+                    transport.sendControl(peerId, ProtocolCodec.encode(checkNotNull(batchResultEnvelope)))
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Local items are already verified and committed; peer socket may already be closing.
+                }
+            }
+            closePreparedSources()
+            kotlinx.coroutines.delay(100)
+            try {
+                transport.disconnect(peerId)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+            }
+        } finally {
+            terminalBarrier?.complete(Unit)
         }
     }
 
@@ -2877,25 +2932,39 @@ class TransferCoordinator(
         }
     }
 
+    private fun isLockstepBatchEnvelope(envelope: Envelope): Boolean {
+        val phase = _state.value.phase
+        val activeTransferPhases = setOf(
+            SessionPhase.PreparingItem,
+            SessionPhase.TransferringItem,
+            SessionPhase.VerifyingItem,
+            SessionPhase.AwaitingReceipt
+        )
+        return when (role) {
+            DeviceRole.Receiver -> (phase == SessionPhase.Offering && envelope.type == MessageTypes.OFFER_PAGE) ||
+                (phase in activeTransferPhases && envelope.type in setOf(
+                    MessageTypes.ITEM_START,
+                    MessageTypes.ITEM_END,
+                    MessageTypes.BATCH_END,
+                    MessageTypes.RESUME_STREAM_START
+                ))
+            DeviceRole.Sender -> phase in activeTransferPhases && envelope.type in setOf(
+                MessageTypes.ITEM_READY,
+                MessageTypes.ITEM_RESULT,
+                MessageTypes.BATCH_RESULT,
+                MessageTypes.RESUME_STREAM_READY,
+                MessageTypes.RESUME_RESULT
+            )
+        }
+    }
+
     private suspend fun observeControlMessages() {
         transport.observeControl().collect { msg ->
             if (msg.peerId != peerId) return@collect
 
             val now = clock()
 
-            // 1. Rate limiting check (Threat T08: Token bucket <=20 msg/s sustained, burst 40)
-            val rateResult = rateLimiter?.tryAcquire(nowMs = now)
-            if (rateResult is RateLimitResult.Throttled) {
-                dispatch(
-                    ReducerEvent.TransportFailure(
-                        TransferFailure.LimitExceeded(rateResult.reason),
-                        now
-                    )
-                )
-                return@collect
-            }
-
-            // 2. Decode envelope (Fail closed on malformed message)
+            // 1. Decode envelope (Fail closed on malformed message)
             val envelope = try {
                 ProtocolCodec.decode(msg.payload)
             } catch (e: Exception) {
@@ -2908,8 +2977,28 @@ class TransferCoordinator(
                 return@collect
             }
 
-            // LAN-003: For receiver without predetermined session ID, bind first authenticated HELLO once
             val currentSessionId = boundSessionId
+            val lockstep = currentSessionId != null &&
+                envelope.sessionId == currentSessionId &&
+                isLockstepBatchEnvelope(envelope)
+
+            // 2. Rate limiting check (Threat T08: Token bucket <=20 msg/s sustained, burst 40).
+            // In-order lockstep batch envelopes are paced by the local receiver and are exempt on delivery,
+            // while buffered/duplicate replays of those types remain subject to the token bucket.
+            if (!lockstep) {
+                val rateResult = rateLimiter?.tryAcquire(nowMs = now)
+                if (rateResult is RateLimitResult.Throttled) {
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            TransferFailure.LimitExceeded(rateResult.reason),
+                            now
+                        )
+                    )
+                    return@collect
+                }
+            }
+
+            // LAN-003: For receiver without predetermined session ID, bind first authenticated HELLO once
             if (currentSessionId == null) {
                 if (role == DeviceRole.Receiver && envelope.type == MessageTypes.HELLO) {
                     boundSessionId = envelope.sessionId
@@ -2937,6 +3026,18 @@ class TransferCoordinator(
                     }
                 }
                 is SequencerResult.Buffered -> {
+                    if (lockstep) {
+                        val rateResult = rateLimiter?.tryAcquire(nowMs = now)
+                        if (rateResult is RateLimitResult.Throttled) {
+                            dispatch(
+                                ReducerEvent.TransportFailure(
+                                    TransferFailure.LimitExceeded(rateResult.reason),
+                                    now
+                                )
+                            )
+                            return@collect
+                        }
+                    }
                     // Out-of-order envelope buffered waiting for missing sequence numbers
                     activeJobs += scope.launch {
                         kotlinx.coroutines.delay(sequencer.gapTimeoutMs + 50)
@@ -2949,6 +3050,18 @@ class TransferCoordinator(
                     }
                 }
                 is SequencerResult.DuplicateIgnored -> {
+                    if (lockstep) {
+                        val rateResult = rateLimiter?.tryAcquire(nowMs = now)
+                        if (rateResult is RateLimitResult.Throttled) {
+                            dispatch(
+                                ReducerEvent.TransportFailure(
+                                    TransferFailure.LimitExceeded(rateResult.reason),
+                                    now
+                                )
+                            )
+                            return@collect
+                        }
+                    }
                     // Exact duplicate safely ignored (T03 idempotent replay protection)
                 }
                 is SequencerResult.Violation -> {
@@ -3775,12 +3888,12 @@ class TransferCoordinator(
             val now = clock()
             when (event) {
                 is ConnectionEvent.Disconnected -> {
-                    if (event.peerId == peerId && !_state.value.isTerminal) {
+                    if (event.peerId == peerId && !_state.value.isTerminal && !resumeBatchFinalizing) {
                         dispatch(ReducerEvent.TransportFailure(TransferFailure.PeerLost("Peer disconnected"), now))
                     }
                 }
                 is ConnectionEvent.Failed -> {
-                    if (event.peerId == peerId && !_state.value.isTerminal) {
+                    if (event.peerId == peerId && !_state.value.isTerminal && !resumeBatchFinalizing) {
                         dispatch(ReducerEvent.TransportFailure(TransferFailure.TransferInterrupted("Connection failed: ${event.reason}"), now))
                     }
                 }

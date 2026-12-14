@@ -19,6 +19,8 @@ import dev.glide.core.domain.StagingHandle
 import dev.glide.core.domain.TransferBatch
 import dev.glide.core.domain.TransferFailure
 import dev.glide.core.domain.TransferItem
+import dev.glide.core.fakes.FakeReceiveStore
+import dev.glide.core.fakes.FakeSourceAccess
 import dev.glide.core.ports.AdvertisingEvent
 import dev.glide.core.ports.BulkProgress
 import dev.glide.core.ports.ConnectionEvent
@@ -29,6 +31,7 @@ import dev.glide.core.ports.InputStreamProvider
 import dev.glide.core.ports.ReceiveStore
 import dev.glide.core.ports.SourceAccess
 import dev.glide.core.ports.SourceMetadata
+import dev.glide.core.ports.StreamExpectation
 import dev.glide.core.ports.TransferTransport
 import dev.glide.core.protocol.Envelope
 import dev.glide.core.protocol.MessageTypes
@@ -39,8 +42,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -354,5 +359,147 @@ class ProtocolFuzzAndAbuseTest {
         assertTrue("Failure must be ProtocolOrder", state.failure is TransferFailure.ProtocolOrder)
 
         coordinator.stop()
+    }
+
+    private class PairedLoopbackTransport(
+        val localPeerId: PeerId
+    ) : TransferTransport {
+        lateinit var remote: PairedLoopbackTransport
+        val controlChannel = Channel<ControlMessage>(Channel.UNLIMITED)
+        val incomingStreamChannel = Channel<IncomingStream>(Channel.UNLIMITED)
+        val bulkProgressChannel = Channel<BulkProgress>(Channel.UNLIMITED)
+        val connectionEventsChannel = Channel<ConnectionEvent>(Channel.UNLIMITED)
+        val preparedStreams = mutableMapOf<BulkRef, InputStream>()
+        var streamCounter = 0
+
+        override suspend fun startDiscovery(serviceId: String): Flow<DiscoveryEvent> = emptyFlow()
+        override suspend fun stopDiscovery() {}
+        override suspend fun startAdvertising(serviceId: String, localDeviceName: String): Flow<AdvertisingEvent> = emptyFlow()
+        override suspend fun stopAdvertising() {}
+        override suspend fun initiateConnection(peerId: PeerId, localDeviceName: String) {}
+        override suspend fun acceptConnection(peerId: PeerId) {}
+        override suspend fun rejectConnection(peerId: PeerId) {}
+        override fun observeConnectionEvents(): Flow<ConnectionEvent> = connectionEventsChannel.receiveAsFlow()
+
+        override suspend fun sendControl(peerId: PeerId, payload: ByteArray) {
+            remote.controlChannel.send(ControlMessage(localPeerId, payload))
+        }
+
+        override fun observeControl(): Flow<ControlMessage> = controlChannel.receiveAsFlow()
+
+        override suspend fun prepareStream(streamSource: InputStreamProvider): BulkRef {
+            streamCounter++
+            val bulkRef = BulkRef("loopback-$streamCounter")
+            preparedStreams[bulkRef] = streamSource.openStream()
+            return bulkRef
+        }
+
+        override suspend fun markItemReady(bulkRef: BulkRef) {}
+        override suspend fun registerExpectedStream(expectation: StreamExpectation) {}
+
+        override suspend fun sendStream(peerId: PeerId, bulkRef: BulkRef): Flow<BulkProgress> = flow {
+            val stream = preparedStreams.remove(bulkRef)
+                ?: throw IllegalStateException("No prepared stream for bulkRef ${bulkRef.value}")
+            val rawBytes = stream.readAllBytes()
+            remote.incomingStreamChannel.send(IncomingStream(localPeerId, bulkRef, ByteArrayInputStream(rawBytes)))
+            val total = rawBytes.size.toLong()
+            emit(BulkProgress(bulkRef, total, false))
+            remote.bulkProgressChannel.send(BulkProgress(bulkRef, total, false))
+            emit(BulkProgress(bulkRef, total, true))
+            remote.bulkProgressChannel.send(BulkProgress(bulkRef, total, true))
+        }
+
+        override suspend fun sendStream(
+            peerId: PeerId,
+            bulkRef: BulkRef,
+            streamSource: InputStreamProvider
+        ): Flow<BulkProgress> {
+            preparedStreams.getOrPut(bulkRef) { streamSource.openStream() }
+            return sendStream(peerId, bulkRef)
+        }
+
+        override fun observeIncomingStream(): Flow<IncomingStream> = incomingStreamChannel.receiveAsFlow()
+        override fun observeBulkProgress(): Flow<BulkProgress> = bulkProgressChannel.receiveAsFlow()
+        override suspend fun cancelPayload(bulkRef: BulkRef) {}
+        override suspend fun disconnect(peerId: PeerId) {}
+    }
+
+    @Test
+    fun lockstepSmallFileBatch_120Items_completesWithDefaultRateLimiter() = runBlocking {
+        withTimeout(30_000) {
+            val senderPeer = PeerId("sender-peer")
+            val receiverPeer = PeerId("receiver-peer")
+            val senderTransport = PairedLoopbackTransport(senderPeer)
+            val receiverTransport = PairedLoopbackTransport(receiverPeer)
+            senderTransport.remote = receiverTransport
+            receiverTransport.remote = senderTransport
+
+            val sourceAccess = FakeSourceAccess()
+            val receiveStore = FakeReceiveStore(availableSpaceBytes = 10_000_000L)
+
+            val itemCount = 120
+            val items = ArrayList<TransferItem>(itemCount)
+            val sourceMap = HashMap<ItemId, SourceHandle>(itemCount)
+            val data = ByteArray(14) { 0x55 }
+            for (i in 0 until itemCount) {
+                val itemId = ItemId(UUID.randomUUID().toString())
+                val handle = SourceHandle("content://media/item_$i.txt")
+                items.add(TransferItem(itemId, "item_$i.txt", "application/octet-stream", data.size.toLong()))
+                sourceMap[itemId] = handle
+                sourceAccess.registerSource(handle, SourceMetadata("item_$i.txt", "application/octet-stream", data.size.toLong()), data)
+            }
+
+            val sessionId = SessionId(UUID.randomUUID().toString())
+            val batch = TransferBatch(id = BatchId(UUID.randomUUID().toString()), items = items)
+
+            val senderCoordinator = TransferCoordinator(
+                sessionId = sessionId,
+                role = DeviceRole.Sender,
+                peerId = receiverPeer,
+                localDisplayName = "Sender",
+                transport = senderTransport,
+                sourceAccess = sourceAccess,
+                receiveStore = receiveStore,
+                scope = this,
+                senderBatch = batch,
+                sourceMap = sourceMap,
+                rateLimiter = ProtocolRateLimiter()
+            )
+            val receiverCoordinator = TransferCoordinator(
+                sessionId = sessionId,
+                role = DeviceRole.Receiver,
+                peerId = senderPeer,
+                localDisplayName = "Receiver",
+                transport = receiverTransport,
+                sourceAccess = sourceAccess,
+                receiveStore = receiveStore,
+                scope = this,
+                rateLimiter = ProtocolRateLimiter()
+            )
+
+            receiverCoordinator.start()
+            senderCoordinator.start()
+
+            while (receiverCoordinator.state.value.phase != SessionPhase.AwaitingConsent) {
+                kotlinx.coroutines.delay(5)
+            }
+            receiverCoordinator.acceptOffer()
+
+            while (senderCoordinator.state.value.phase != SessionPhase.Completed ||
+                receiverCoordinator.state.value.phase != SessionPhase.Completed
+            ) {
+                if (senderCoordinator.state.value.isTerminal && receiverCoordinator.state.value.isTerminal) {
+                    break
+                }
+                kotlinx.coroutines.delay(10)
+            }
+
+            assertEquals(SessionPhase.Completed, senderCoordinator.state.value.phase)
+            assertEquals(SessionPhase.Completed, receiverCoordinator.state.value.phase)
+            assertEquals(itemCount, receiverCoordinator.committedFiles.size)
+
+            senderCoordinator.stop()
+            receiverCoordinator.stop()
+        }
     }
 }

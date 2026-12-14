@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,10 +86,20 @@ fun PairDeviceScreen(
     onOpenQrScanner: () -> Unit,
     onPairingComplete: () -> Unit,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    needsLocalNetworkPermission: Boolean = false,
+    onRequestLocalNetworkPermission: () -> Unit = {}
 ) {
+    LaunchedEffect(needsLocalNetworkPermission) {
+        if (!needsLocalNetworkPermission) {
+            onStartDiscovery()
+        }
+    }
+
     DisposableEffect(Unit) {
-        onStartDiscovery()
+        if (!needsLocalNetworkPermission) {
+            onStartDiscovery()
+        }
         onDispose {
             onStopDiscovery()
             onStopReadyWindow()
@@ -336,7 +347,41 @@ fun PairDeviceScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
 
-                    if (pairReadyPeers.isEmpty()) {
+                    if (needsLocalNetworkPermission) {
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Local network permission needed",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Allow local network access so Glide can find nearby phones and PCs over Wi-Fi or Hotspot.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Button(
+                                    onClick = onRequestLocalNetworkPermission,
+                                    shape = PrimaryButtonShape,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Text("Allow local network")
+                                }
+                            }
+                        }
+                    } else if (pairReadyPeers.isEmpty()) {
                         Card(
                             shape = MaterialTheme.shapes.medium,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),

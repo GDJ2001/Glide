@@ -186,18 +186,30 @@ public sealed class DesktopResumeStoreTests : IDisposable
     [Fact]
     public async Task ComputeMerkleRootHex_MatchesAndroidParity()
     {
-        // Verify Merkle root computation matches known vectors
-        var hashes = new List<string>
-        {
-            Convert.ToHexStringLower(SHA256.HashData(new byte[] { 1, 2, 3, 4 })),
-            Convert.ToHexStringLower(SHA256.HashData(new byte[] { 5, 6, 7, 8 })),
-            Convert.ToHexStringLower(SHA256.HashData(new byte[] { 9, 10, 11, 12 }))
-        };
+        // Verify Merkle root computation matches Android ContentDigestTree.computeRoot exact digests.
+        byte[] h0 = SHA256.HashData(new byte[] { 1, 2, 3, 4 });
+        byte[] h1 = SHA256.HashData(new byte[] { 5, 6, 7, 8 });
+        byte[] h2 = SHA256.HashData(new byte[] { 9, 10, 11, 12 });
+        byte[] h2Mutated = SHA256.HashData(new byte[] { 9, 10, 11, 13 });
 
-        var root = DesktopResumeStore.ComputeMerkleRootHex(hashes);
+        string h0Hex = Convert.ToHexStringLower(h0);
+        string h1Hex = Convert.ToHexStringLower(h1);
+        string h2Hex = Convert.ToHexStringLower(h2);
+        string h2MutatedHex = Convert.ToHexStringLower(h2Mutated);
 
-        Assert.NotNull(root);
-        Assert.Equal(64, root.Length);
+        string expectedZeroPair = Convert.ToHexStringLower(SHA256.HashData(new byte[64]));
+        string expectedTwo = Convert.ToHexStringLower(SHA256.HashData([.. h0, .. h1]));
+        byte[] pair01 = SHA256.HashData([.. h0, .. h1]);
+        string expectedThree = Convert.ToHexStringLower(SHA256.HashData([.. pair01, .. h2]));
+
+        string actualTwo = DesktopResumeStore.ComputeMerkleRootHex([h0Hex, h1Hex]);
+        string actualThree = DesktopResumeStore.ComputeMerkleRootHex([h0Hex, h1Hex, h2Hex]);
+        string actualMutated = DesktopResumeStore.ComputeMerkleRootHex([h0Hex, h1Hex, h2MutatedHex]);
+
+        Assert.NotEqual(expectedZeroPair, actualTwo);
+        Assert.Equal(expectedTwo, actualTwo);
+        Assert.Equal(expectedThree, actualThree);
+        Assert.NotEqual(actualThree, actualMutated);
     }
 
     [Fact]

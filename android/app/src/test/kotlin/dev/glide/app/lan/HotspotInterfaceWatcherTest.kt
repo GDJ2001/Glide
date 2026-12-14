@@ -61,6 +61,13 @@ class HotspotInterfaceWatcherTest {
                 wifiApEnabled = true
             )
         )
+        assertTrue(
+            HotspotInterfaceWatcher.isExternalSoftApInterfaceName(
+                rawName = "wlan2",
+                isWifiStaEnabled = true,
+                wifiApEnabled = false
+            )
+        )
     }
 
     @Test

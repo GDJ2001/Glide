@@ -695,13 +695,23 @@ public static partial class Program
                                 invitationCts.Token);
                         Console.WriteLine($"[{DateTime.UtcNow:O}] [DAEMON] Incoming connection established.");
 
-                        await DispatchAcceptedConnectionAsync(
+                        DesktopTransferResult result = await DispatchAcceptedConnectionAsync(
                             connection, engine, stagingStore, invitationAuthority,
                             trustManager, trustInitialization.LocalFingerprintHex,
                             isDaemon: true,
                             authorizedPeerFingerprintHex: trustedPeer.FingerprintHex,
                             destinationRoot: headlessPolicy.DestinationRoot,
                             cancellationToken: cts.Token);
+                        if (result.Success)
+                        {
+                            Console.WriteLine($"[{DateTime.UtcNow:O}] [DAEMON] {result.Message}");
+                        }
+                        else
+                        {
+                            Console.ForegroundColor = ConsoleColor.Red;
+                            Console.WriteLine($"[{DateTime.UtcNow:O}] [DAEMON ERROR] {result.Message}");
+                            Console.ResetColor();
+                        }
 
                         // A connection attempt consumes or invalidates the current authorization.
                         invitationAuthority.RevokeActive();

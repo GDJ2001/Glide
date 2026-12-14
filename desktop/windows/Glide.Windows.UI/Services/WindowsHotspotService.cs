@@ -58,29 +58,116 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
 
             string script = """
                 $ErrorActionPreference = 'Stop'
-                [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-                [Windows.Devices.WiFiDirect.WiFiDirectConnectionListener, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-                [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-                $publisher = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
-                $listener = New-Object Windows.Devices.WiFiDirect.WiFiDirectConnectionListener
-                $publisher.Advertisement.IsAutonomousGroupOwnerEnabled = $true
-                $publisher.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
-                $publisher.Advertisement.LegacySettings.IsEnabled = $true
-                $publisher.Advertisement.LegacySettings.Ssid = $env:GLIDE_HS_SSID
-                $publisher.Advertisement.LegacySettings.Passphrase.Password = $env:GLIDE_HS_PSK
-                $publisher.Start()
-                Start-Sleep -Milliseconds 350
-                if ($publisher.Status -eq 'Aborted') {
-                    throw 'Wi-Fi Direct Access Point aborted by Windows adapter. Turn on Wi-Fi or Windows Mobile Hotspot.'
-                }
-                [Console]::Out.WriteLine('READY')
-                [Console]::Out.Flush()
+                $readyLine = $null
+                $publisher = $null
+                $tetherMgr = $null
+                $startedTether = $false
                 try {
+                    try {
+                        [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+                        [Windows.Devices.WiFiDirect.WiFiDirectConnectionListener, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+                        [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+                        $publisher = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
+                        $listener = New-Object Windows.Devices.WiFiDirect.WiFiDirectConnectionListener
+                        $publisher.Advertisement.IsAutonomousGroupOwnerEnabled = $true
+                        $publisher.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
+                        $publisher.Advertisement.LegacySettings.IsEnabled = $true
+                        $publisher.Advertisement.LegacySettings.Ssid = $env:GLIDE_HS_SSID
+                        $publisher.Advertisement.LegacySettings.Passphrase.Password = $env:GLIDE_HS_PSK
+                        $publisher.Start()
+                        Start-Sleep -Milliseconds 350
+                        if ($publisher.Status -ne 'Aborted') {
+                            $bSsid = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_SSID))
+                            $bPsk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_PSK))
+                            $readyLine = "READY|WFD|$bSsid|$bPsk"
+                        } else {
+                            try { $publisher.Stop() } catch {}
+                            $publisher = $null
+                        }
+                    } catch {
+                        if ($null -ne $publisher) { try { $publisher.Stop() } catch {} }
+                        $publisher = $null
+                    }
+
+                    if ($null -eq $readyLine) {
+                        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+                        $asTaskOp = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+                        $asTaskAct = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and -not $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+                        [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime] | Out-Null
+                        [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                        [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                        $opResType = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
+
+                        $candidates = New-Object System.Collections.Generic.List[object]
+                        $seenIds = New-Object 'System.Collections.Generic.HashSet[string]'
+                        $inet = $null
+                        try { $inet = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile() } catch {}
+                        if ($null -ne $inet) {
+                            $candidates.Add($inet)
+                            if ($null -ne $inet.NetworkAdapter) { $null = $seenIds.Add($inet.NetworkAdapter.NetworkAdapterId.ToString()) }
+                        }
+                        $allProfiles = @([Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles())
+                        foreach ($p in ($allProfiles | Where-Object { try { $_.GetNetworkConnectivityLevel() -ne 'None' } catch { $false } })) {
+                            $nid = if ($null -ne $p.NetworkAdapter) { $p.NetworkAdapter.NetworkAdapterId.ToString() } else { $p.ProfileName }
+                            if ($seenIds.Add($nid)) { $candidates.Add($p) }
+                        }
+                        foreach ($p in $allProfiles) {
+                            $nid = if ($null -ne $p.NetworkAdapter) { $p.NetworkAdapter.NetworkAdapterId.ToString() } else { $p.ProfileName }
+                            if ($seenIds.Add($nid)) { $candidates.Add($p) }
+                        }
+
+                        foreach ($cp in $candidates) {
+                            try {
+                                $cap = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::GetTetheringCapabilityFromConnectionProfile($cp)
+                                if ($cap -eq 'Enabled') {
+                                    $tetherMgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($cp)
+                                    break
+                                }
+                            } catch {}
+                        }
+                        if ($null -eq $tetherMgr) {
+                            throw 'Windows Mobile Hotspot / Wi-Fi Direct Access Point is unavailable on this adapter. Turn on Wi-Fi or Windows Mobile Hotspot.'
+                        }
+
+                        $cfg = $tetherMgr.GetCurrentAccessPointConfiguration()
+                        $actualSsid = $cfg.Ssid
+                        $actualPsk = $cfg.Passphrase
+                        if ([string]::IsNullOrWhiteSpace($actualSsid) -or [string]::IsNullOrEmpty($actualPsk) -or $actualPsk.Length -lt 8) {
+                            $cfg.Ssid = $env:GLIDE_HS_SSID
+                            $cfg.Passphrase = $env:GLIDE_HS_PSK
+                            $cfgOp = $tetherMgr.ConfigureAccessPointAsync($cfg)
+                            $asTaskAct.Invoke($null, @($cfgOp)).GetAwaiter().GetResult() | Out-Null
+                            $actualSsid = $env:GLIDE_HS_SSID
+                            $actualPsk = $env:GLIDE_HS_PSK
+                        }
+
+                        if ($tetherMgr.TetheringOperationalState -ne 'On') {
+                            $startOp = $tetherMgr.StartTetheringAsync()
+                            $res = $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($startOp)).GetAwaiter().GetResult()
+                            if ($res.Status -ne 'Success') {
+                                throw ("Windows Mobile Hotspot start failed: " + $res.Status + " " + $res.AdditionalErrorMessage)
+                            }
+                            $startedTether = $true
+                        }
+
+                        $bSsid = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actualSsid))
+                        $bPsk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actualPsk))
+                        $readyLine = "READY|TETHER|$bSsid|$bPsk"
+                    }
+
+                    [Console]::Out.WriteLine($readyLine)
+                    [Console]::Out.Flush()
                     while ($null -ne ($line = [Console]::In.ReadLine())) {
                         if ($line -eq 'QUIT') { break }
                     }
                 } finally {
-                    try { $publisher.Stop() } catch {}
+                    if ($null -ne $publisher) { try { $publisher.Stop() } catch {} }
+                    if ($startedTether -and $null -ne $tetherMgr) {
+                        try {
+                            $stopOp = $tetherMgr.StopTetheringAsync()
+                            $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($stopOp)).GetAwaiter().GetResult() | Out-Null
+                        } catch {}
+                    }
                 }
                 """;
 
@@ -112,7 +199,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
             _hostProcess = process;
 
             using var readyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            readyCts.CancelAfter(TimeSpan.FromSeconds(10));
+            readyCts.CancelAfter(TimeSpan.FromSeconds(15));
 
             string? readyLine;
             try
@@ -128,7 +215,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
                     : err);
             }
 
-            if (!string.Equals(readyLine?.Trim(), "READY", StringComparison.Ordinal))
+            if (!TryParseReadyLine(readyLine, ssid, passphrase, out string actualSsid, out string actualPassphrase, out _))
             {
                 string err = await ReadErrorSafelyAsync(process).ConfigureAwait(false);
                 await StopHostProcessLockedAsync().ConfigureAwait(false);
@@ -139,8 +226,8 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
 
             string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
             var info = new DesktopHotspotHostInfo(
-                Ssid: ssid,
-                Passphrase: passphrase,
+                Ssid: actualSsid,
+                Passphrase: actualPassphrase,
                 Security: HotspotInvitationCodec.SecurityWpa2,
                 IsExternalSystemHotspot: false,
                 LocalIpAddress: ip);
@@ -234,7 +321,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
                 }
                 catch { }
 
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
                 try { await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
                 catch { }
 
@@ -248,6 +335,54 @@ public sealed class WindowsHotspotService : IDesktopHotspotService
         finally
         {
             proc.Dispose();
+        }
+    }
+
+    public static bool TryParseReadyLine(
+        string? line,
+        string defaultSsid,
+        string defaultPassphrase,
+        out string ssid,
+        out string passphrase,
+        out string mode)
+    {
+        ssid = defaultSsid;
+        passphrase = defaultPassphrase;
+        mode = "WFD";
+
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        string trimmed = line.Trim();
+        if (string.Equals(trimmed, "READY", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string[] parts = trimmed.Split('|');
+        if (parts.Length != 4 || !string.Equals(parts[0], "READY", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(parts[1]))
+        {
+            return false;
+        }
+
+        try
+        {
+            string decodedSsid = Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+            string decodedPassphrase = Encoding.UTF8.GetString(Convert.FromBase64String(parts[3]));
+            if (string.IsNullOrWhiteSpace(decodedSsid))
+            {
+                return false;
+            }
+            ssid = decodedSsid;
+            passphrase = decodedPassphrase;
+            mode = parts[1];
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
         }
     }
 

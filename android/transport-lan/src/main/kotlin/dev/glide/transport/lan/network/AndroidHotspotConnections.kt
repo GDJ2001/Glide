@@ -59,6 +59,22 @@ object AndroidHotspotConnections {
     private var claimedClient: Client? = null
     private var generation = 0L
 
+    internal enum class HotspotHostStrategy {
+        LOCAL_ONLY_THEN_P2P,
+        P2P_THEN_LOCAL_ONLY,
+        LOCAL_ONLY_ONLY
+    }
+
+    internal fun selectHotspotHostStrategy(
+        sdkInt: Int,
+        wifiEnabled: Boolean,
+        staApConcurrencySupported: Boolean
+    ): HotspotHostStrategy = when {
+        !wifiEnabled -> HotspotHostStrategy.LOCAL_ONLY_ONLY
+        sdkInt >= Build.VERSION_CODES.R && staApConcurrencySupported -> HotspotHostStrategy.LOCAL_ONLY_THEN_P2P
+        else -> HotspotHostStrategy.P2P_THEN_LOCAL_ONLY
+    }
+
     internal fun isDirectP2pSsid(ssid: String): Boolean = ssid.startsWith("DIRECT-")
 
     fun isStaApConcurrencySupported(context: Context): Boolean =
@@ -113,8 +129,9 @@ object AndroidHotspotConnections {
                     ni.inetAddresses.asSequence()
                         .filterIsInstance<Inet4Address>()
                         .filter { addr ->
+                            val hostIp = addr.hostAddress
                             !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
-                                (addr.hostAddress in activeHostAddrs ||
+                                ((hostIp != null && hostIp in activeHostAddrs) ||
                                     (isSoftAp && addr.isSiteLocalAddress) ||
                                     isWellKnownHotspotSubnet(addr))
                         }
@@ -252,13 +269,27 @@ object AndroidHotspotConnections {
                 val wifiEnabled = isWifiEnabled(appContext)
                 reservation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val order = p2pBandOrder()
-                    // Prefer 2.4 GHz P2P GO when Wi-Fi STA is ON (avoids Android 10 WPA3-SAE transition
-                    // mismatch on WifiNetworkSpecifier and runs without disturbing wlan0); otherwise SoftAP.
-                    (if (wifiEnabled) {
-                        createP2pHost(appContext, order[0]) ?: createP2pHost(appContext, order[1])
-                    } else null)
-                        ?: createLocalOnlyHost(appContext)
-                        ?: attachExternalSystemSoftAp(appContext)
+                    when (
+                        selectHotspotHostStrategy(
+                            sdkInt = Build.VERSION.SDK_INT,
+                            wifiEnabled = wifiEnabled,
+                            staApConcurrencySupported = isStaApConcurrencySupported(appContext)
+                        )
+                    ) {
+                        HotspotHostStrategy.LOCAL_ONLY_THEN_P2P ->
+                            createLocalOnlyHost(appContext)
+                                ?: createP2pHost(appContext, order[0])
+                                ?: createP2pHost(appContext, order[1])
+                                ?: attachExternalSystemSoftAp(appContext)
+                        HotspotHostStrategy.P2P_THEN_LOCAL_ONLY ->
+                            createP2pHost(appContext, order[0])
+                                ?: createP2pHost(appContext, order[1])
+                                ?: createLocalOnlyHost(appContext)
+                                ?: attachExternalSystemSoftAp(appContext)
+                        HotspotHostStrategy.LOCAL_ONLY_ONLY ->
+                            createLocalOnlyHost(appContext)
+                                ?: attachExternalSystemSoftAp(appContext)
+                    }
                 } else {
                     createLegacyAwareHost(appContext, wasWifiEnabled = wifiEnabled)
                 }

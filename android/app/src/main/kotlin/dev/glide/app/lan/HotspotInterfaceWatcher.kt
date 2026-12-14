@@ -43,10 +43,11 @@ internal object HotspotInterfaceWatcher {
                     return@any false
                 }
                 ni.inetAddresses.asSequence().any { addr ->
+                    val hostIp = addr.hostAddress
                     addr is Inet4Address &&
                         !addr.isLoopbackAddress &&
                         addr.isSiteLocalAddress &&
-                        addr.hostAddress !in clientAddrs
+                        (hostIp == null || hostIp !in clientAddrs)
                 }
             }
         }.getOrDefault(false)

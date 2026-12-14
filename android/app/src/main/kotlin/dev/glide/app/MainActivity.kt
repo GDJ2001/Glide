@@ -101,8 +101,9 @@ class MainActivity : ComponentActivity() {
                     },
                     transferRuntime.receiveReadinessState,
                     transferRuntime.lanSenderHostState,
-                    transferRuntime.pairOnlyState
-                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState, pairOnlyState ->
+                    transferRuntime.pairOnlyState,
+                    transferRuntime.isServiceAttached
+                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState, pairOnlyState, _ ->
                     shouldAutoStartTrustedLanReceiver(
                         hasTrustedPeers = peers.isNotEmpty(),
                         lanReceiverState = receiver,
@@ -294,6 +295,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStart() {
+        TransferService.setForegroundUiActive(true)
         if (transferRuntime.lanReceiverState.value is LanReceiverRuntimeState.Error &&
             !transferRuntime.isSessionActive.value
         ) {
@@ -303,6 +305,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        TransferService.setForegroundUiActive(false)
         super.onStop()
         TransferService.stopIdleLanReceiver(this)
     }

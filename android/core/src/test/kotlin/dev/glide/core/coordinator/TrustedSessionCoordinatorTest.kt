@@ -167,6 +167,126 @@ class TrustedSessionCoordinatorTest {
     }
 
     @Test
+    fun resumedBatchCompletion_survivesImmediatePeerDisconnectDuringFinalization() = runBlocking {
+        withTimeout(10_000L) {
+            val session = SessionId(UUID.randomUUID().toString())
+            val original = SessionId(UUID.randomUUID().toString())
+            val senderPeer = PeerId("resume-race-sender")
+            val receiverPeer = PeerId("resume-race-receiver")
+            val senderIdentity = TestPersistentIdentityStore()
+            val receiverIdentity = TestPersistentIdentityStore()
+            fun enrolled(identity: TestPersistentIdentityStore) = TrustedPeerRecord(
+                identity.getFingerprint(),
+                with(PeerIdentityVerifier) { identity.getOrCreatePublicKeyDer().toHex() },
+                "Test peer", 1, 1
+            )
+            val senderTrust = newTrustManager(listOf(enrolled(receiverIdentity)), senderIdentity)
+            val receiverTrust = newTrustManager(listOf(enrolled(senderIdentity)), receiverIdentity)
+            val senderWire = TrustedControlTransport(senderPeer, session, "ab".repeat(32))
+            val receiverWire = TrustedControlTransport(receiverPeer, session, "ab".repeat(32)).apply {
+                remote = senderWire
+            }
+            senderWire.remote = receiverWire
+            senderWire.deliverStreams = true
+            val payload = "parttail".encodeToByteArray()
+            fun sha(bytes: ByteArray) = dev.glide.core.domain.Sha256Digest.fromByteArray(
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            )
+            val payloadDigest = sha(payload)
+            val chunkDigests = payload.asIterable().chunked(4).map { sha(it.toByteArray()).value }
+            val root = sha("race root".encodeToByteArray())
+            val items = listOf(
+                ResumeBatchManifest.Item(
+                    ItemId(UUID.randomUUID().toString()),
+                    "remaining.bin",
+                    null,
+                    payload.size.toLong(),
+                    4,
+                    root,
+                    payloadDigest
+                )
+            )
+            val manifest = ResumeBatchManifest(
+                original,
+                BatchId(UUID.randomUUID().toString()),
+                dev.glide.core.domain.Sha256Digest(senderIdentity.getFingerprint()),
+                dev.glide.core.domain.Sha256Digest(receiverIdentity.getFingerprint()),
+                items
+            )
+            val sourceHandle = SourceHandle("race-source")
+            val source = FakeSourceAccess().apply {
+                registerSource(
+                    sourceHandle,
+                    SourceMetadata("remaining.bin", "application/octet-stream", payload.size.toLong()),
+                    payload
+                )
+            }
+            var senderPurged = false
+            var receiverPurged = false
+            val sender = TransferCoordinator(
+                session, DeviceRole.Sender, receiverPeer, transport = senderWire,
+                sourceAccess = source, receiveStore = FakeReceiveStore(), scope = this,
+                persistentTrustManager = senderTrust, expectedPeerFingerprintHex = receiverIdentity.getFingerprint(),
+                resumeReconnectPlan = ResumeReconnectPlan.Sender(original, items.first().id, receiverIdentity.getFingerprint()),
+                loadSenderResumeAuthority = { _, id, _ ->
+                    ResumeAuthorityLookup.Ready(
+                        ResumeSenderReadySource(
+                            ResumeRequestAuthority.SenderSourceAuthority(original, id, 4, payload.size.toLong(), root.value),
+                            sourceHandle,
+                            payloadDigest.value,
+                            chunkDigests
+                        )
+                    )
+                },
+                resumeBatch = ResumeBatchReconnect(manifest, 0, true),
+                purgeAcceptedResumeBatch = { origId ->
+                    senderWire.connectionEvents.trySend(ConnectionEvent.Disconnected(receiverPeer))
+                    delay(50)
+                    senderPurged = origId == original
+                },
+                enableTrueResumeCapability = true
+            )
+            val receiver = TransferCoordinator(
+                session, DeviceRole.Receiver, senderPeer, transport = receiverWire,
+                sourceAccess = FakeSourceAccess(), receiveStore = FakeReceiveStore(), scope = this,
+                persistentTrustManager = receiverTrust, expectedPeerFingerprintHex = senderIdentity.getFingerprint(),
+                resumeReconnectPlan = ResumeReconnectPlan.Receiver(original, items.first().id, senderIdentity.getFingerprint()),
+                loadReceiverResumeAuthority = { _, id, _ ->
+                    ResumeAuthorityLookup.Ready(
+                        ResumeRequestAuthority.ReceiverJournal(
+                            original, id, 1, 4, 4, payload.size.toLong(), root.value
+                        )
+                    )
+                },
+                recordReceiverResumeChunk = { _, _, _, _ -> true },
+                finalizeReceiverResumeItem = { _, _, _, _ -> CommittedFileHandle("retained-item") },
+                recordResumeBatchCommit = { _, _, _, _ -> },
+                resumeBatch = ResumeBatchReconnect(manifest, 0, false),
+                purgeAcceptedResumeBatch = { origId ->
+                    receiverWire.connectionEvents.trySend(ConnectionEvent.Disconnected(senderPeer))
+                    delay(50)
+                    receiverPurged = origId == original
+                },
+                enableTrueResumeCapability = true
+            )
+            try {
+                receiver.start()
+                sender.start()
+                while (!receiver.state.value.isTerminal || !sender.state.value.isTerminal) delay(10)
+                receiver.awaitTerminalCleanup()
+                sender.awaitTerminalCleanup()
+                assertEquals(receiver.state.value.failure?.message, SessionPhase.Completed, receiver.state.value.phase)
+                assertEquals(sender.state.value.failure?.message, SessionPhase.Completed, sender.state.value.phase)
+                assertTrue(senderPurged)
+                assertTrue(receiverPurged)
+            } finally {
+                sender.stop()
+                receiver.stop()
+            }
+        }
+    }
+
+    @Test
     fun abruptDisconnectDuringResumableTransfer_transitionsToInterruptedNotFailed() = runBlocking {
         withTimeout(10_000L) {
             val session = SessionId(UUID.randomUUID().toString())
@@ -1579,6 +1699,7 @@ class TrustedSessionCoordinatorTest {
                 Channel.UNLIMITED
             )
         val incomingStreams = Channel<IncomingStream>(Channel.BUFFERED)
+        val connectionEvents = Channel<ConnectionEvent>(Channel.UNLIMITED)
         var deliverStreams = false
         val sentControls =
             mutableListOf<Envelope>()
@@ -1623,7 +1744,7 @@ class TrustedSessionCoordinatorTest {
 
         override fun observeConnectionEvents():
             Flow<ConnectionEvent> =
-            emptyFlow()
+            connectionEvents.receiveAsFlow()
 
         override suspend fun sendControl(
             peerId: PeerId,

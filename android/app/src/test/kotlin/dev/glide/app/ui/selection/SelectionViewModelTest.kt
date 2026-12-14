@@ -355,6 +355,52 @@ class SelectionViewModelTest {
         assertEquals("Folder/nested.txt", folderItem!!.relativePath)
     }
 
+    @Test
+    fun clearIfHandedOffBatchConsumed_clearsBatchReadyAfterStoreCleared() = runTest(testDispatcher) {
+        val fakeSourceAccess = FakeSourceAccess(
+            files = mapOf("content://f/1" to SourceMetadata("f1.bin", "application/octet-stream", 100L))
+        )
+        val viewModel = SelectionViewModel(customSourceAccess = fakeSourceAccess)
+        viewModel.onUriStringsSelected(listOf("content://f/1"), fakeSourceAccess)
+        advanceUntilIdle()
+
+        val prepared = viewModel.prepareBatchForTransfer()
+        assertNotNull(prepared)
+        SelectedTransferStore.clear(prepared!!.first.id)
+
+        viewModel.clearIfHandedOffBatchConsumed()
+        assertEquals(SelectionUiState.Idle, viewModel.uiState.value)
+    }
+
+    @Test
+    fun clearIfHandedOffBatchConsumed_preservesBatchReadyWhileStoreRetainsBatch() = runTest(testDispatcher) {
+        val fakeSourceAccess = FakeSourceAccess(
+            files = mapOf("content://f/1" to SourceMetadata("f1.bin", "application/octet-stream", 100L))
+        )
+        val viewModel = SelectionViewModel(customSourceAccess = fakeSourceAccess)
+        viewModel.onUriStringsSelected(listOf("content://f/1"), fakeSourceAccess)
+        advanceUntilIdle()
+
+        val prepared = viewModel.prepareBatchForTransfer()
+        assertNotNull(prepared)
+
+        viewModel.clearIfHandedOffBatchConsumed()
+        assertTrue(viewModel.uiState.value is SelectionUiState.BatchReady)
+    }
+
+    @Test
+    fun clearIfHandedOffBatchConsumed_preservesBatchReadyBeforeHandoff() = runTest(testDispatcher) {
+        val fakeSourceAccess = FakeSourceAccess(
+            files = mapOf("content://f/1" to SourceMetadata("f1.bin", "application/octet-stream", 100L))
+        )
+        val viewModel = SelectionViewModel(customSourceAccess = fakeSourceAccess)
+        viewModel.onUriStringsSelected(listOf("content://f/1"), fakeSourceAccess)
+        advanceUntilIdle()
+
+        viewModel.clearIfHandedOffBatchConsumed()
+        assertTrue(viewModel.uiState.value is SelectionUiState.BatchReady)
+    }
+
     private class FakeSafTreeQueryAdapter(
         private val treeDocId: String = "primary:Documents/MyFolder",
         private val rootNode: SafDocumentNode = SafDocumentNode("primary:Documents/MyFolder", "MyFolder", "vnd.android.document/directory", 0L, true),

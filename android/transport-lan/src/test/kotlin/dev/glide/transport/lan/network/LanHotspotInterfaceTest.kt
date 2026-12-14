@@ -42,6 +42,9 @@ class LanHotspotInterfaceTest {
         assertTrue(isSoftApInterfaceCandidate("softap0", isWifiStaEnabled = true))
         assertTrue(isSoftApInterfaceCandidate("swlan0", isWifiStaEnabled = true))
         assertTrue(isSoftApInterfaceCandidate("p2p-wlan0-0", isWifiStaEnabled = true))
+        assertTrue(isSoftApInterfaceCandidate("wlan2", isWifiStaEnabled = true))
+        assertTrue(isSoftApInterfaceCandidate("wlan_ap0", isWifiStaEnabled = true))
+        assertFalse(isSoftApInterfaceCandidate("wlan1", isWifiStaEnabled = true))
 
         assertFalse(isSoftApInterfaceCandidate("rmnet_data0", isWifiStaEnabled = false))
         assertFalse(isSoftApInterfaceCandidate("tun0", isWifiStaEnabled = false))
@@ -172,5 +175,49 @@ class LanHotspotInterfaceTest {
         assertTrue(AndroidHotspotConnections.isDirectP2pSsid("DIRECT-GL-123456"))
         assertFalse(AndroidHotspotConnections.isDirectP2pSsid("AndroidShare_1637"))
         assertFalse(AndroidHotspotConnections.isDirectP2pSsid(""))
+    }
+
+    @Test
+    fun hotspotHostStrategyPrefersLocalOnlyOnAndroid11PlusStaApDevices() {
+        assertEquals(
+            AndroidHotspotConnections.HotspotHostStrategy.LOCAL_ONLY_THEN_P2P,
+            AndroidHotspotConnections.selectHotspotHostStrategy(
+                sdkInt = 37,
+                wifiEnabled = true,
+                staApConcurrencySupported = true
+            )
+        )
+        assertEquals(
+            AndroidHotspotConnections.HotspotHostStrategy.LOCAL_ONLY_THEN_P2P,
+            AndroidHotspotConnections.selectHotspotHostStrategy(
+                sdkInt = 30,
+                wifiEnabled = true,
+                staApConcurrencySupported = true
+            )
+        )
+        assertEquals(
+            AndroidHotspotConnections.HotspotHostStrategy.P2P_THEN_LOCAL_ONLY,
+            AndroidHotspotConnections.selectHotspotHostStrategy(
+                sdkInt = 30,
+                wifiEnabled = true,
+                staApConcurrencySupported = false
+            )
+        )
+        assertEquals(
+            AndroidHotspotConnections.HotspotHostStrategy.P2P_THEN_LOCAL_ONLY,
+            AndroidHotspotConnections.selectHotspotHostStrategy(
+                sdkInt = 29,
+                wifiEnabled = true,
+                staApConcurrencySupported = true
+            )
+        )
+        assertEquals(
+            AndroidHotspotConnections.HotspotHostStrategy.LOCAL_ONLY_ONLY,
+            AndroidHotspotConnections.selectHotspotHostStrategy(
+                sdkInt = 37,
+                wifiEnabled = false,
+                staApConcurrencySupported = true
+            )
+        )
     }
 }

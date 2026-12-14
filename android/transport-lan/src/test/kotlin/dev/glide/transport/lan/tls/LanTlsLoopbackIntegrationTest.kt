@@ -1,5 +1,9 @@
 package dev.glide.transport.lan.tls
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -190,6 +194,36 @@ class LanTlsLoopbackIntegrationTest {
             } finally {
                 try { sslSocket.close() } catch (_: Exception) {}
                 try { rawSocket.close() } catch (_: Exception) {}
+            }
+        } finally {
+            listener.close()
+            identity.close()
+        }
+    }
+
+    @Test
+    fun cancellingListenerScopeImmediatelyClosesServerSocket() {
+        val identity = LanLeaseIdentity.create(preferAndroidKeyStore = false)
+        val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val listener = LanListener(
+            identity = identity,
+            bindAddress = loopbackAddress,
+            port = 0,
+            allowLoopbackForTesting = true,
+            coroutineScope = listenerScope
+        )
+        val boundPort = listener.localPort
+
+        try {
+            assertTrue(listener.isListening)
+            listenerScope.cancel()
+            assertFalse(listener.isListening)
+
+            val probeSocket = java.net.Socket()
+            assertThrows(IOException::class.java) {
+                probeSocket.use {
+                    it.connect(java.net.InetSocketAddress(loopbackAddress, boundPort), 500)
+                }
             }
         } finally {
             listener.close()

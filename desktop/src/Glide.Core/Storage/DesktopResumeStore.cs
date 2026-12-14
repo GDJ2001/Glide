@@ -2351,11 +2351,13 @@ public sealed partial class DesktopResumeStore
                 }
 
                 level[index]
+                    .AsSpan()
                     .CopyTo(
-                        combined[..32]);
+                        combined.AsSpan(0, 32));
                 level[index + 1]
+                    .AsSpan()
                     .CopyTo(
-                        combined[32..]);
+                        combined.AsSpan(32, 32));
                 next.Add(
                     SHA256.HashData(
                         combined));

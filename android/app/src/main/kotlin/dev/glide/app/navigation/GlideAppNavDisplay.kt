@@ -1415,11 +1415,28 @@ fun GlideAppNavDisplay(
             }
             entry<GlideRoute.PairDevice> {
                 val context = androidx.compose.ui.platform.LocalContext.current
+                val setup = rememberConnectionSetup()
                 val pairSettingsStore = androidx.compose.runtime.remember(customSettingsStore, context) {
                     customSettingsStore ?: dev.glide.app.di.DatabaseModule.provideSettingsStore(context)
                 }
                 val pairSettings by pairSettingsStore.settingsFlow
                     .collectAsStateWithLifecycle(initialValue = dev.glide.core.ports.GlideSettings())
+                var hasLocalNetworkPermission by androidx.compose.runtime.remember(context) {
+                    androidx.compose.runtime.mutableStateOf(
+                        dev.glide.app.connectivity.requiredPermissions(
+                            dev.glide.app.connectivity.ConnectionKind.Lan
+                        ).all { perm ->
+                            dev.glide.app.permission.PermissionPolicy.isPermissionSatisfied(context, perm)
+                        }
+                    )
+                }
+                androidx.compose.runtime.LaunchedEffect(setup.pending, setup.blocker) {
+                    hasLocalNetworkPermission = dev.glide.app.connectivity.requiredPermissions(
+                        dev.glide.app.connectivity.ConnectionKind.Lan
+                    ).all { perm ->
+                        dev.glide.app.permission.PermissionPolicy.isPermissionSatisfied(context, perm)
+                    }
+                }
                 val pairOnlyState = if (transferRuntime != null) {
                     val s by transferRuntime.pairOnlyState.collectAsStateWithLifecycle()
                     s
@@ -1432,26 +1449,50 @@ fun GlideAppNavDisplay(
                 } else {
                     emptyList()
                 }
+                ConnectionSetupRecovery(setup)
                 dev.glide.app.ui.pairing.PairDeviceScreen(
                     pairOnlyState = pairOnlyState,
                     pairReadyPeers = pairReadyPeers,
-                    onStartDiscovery = { transferRuntime?.startPairOnlyDiscovery() },
+                    needsLocalNetworkPermission = !hasLocalNetworkPermission,
+                    onRequestLocalNetworkPermission = {
+                        setup.start(dev.glide.app.connectivity.ConnectionKind.Lan) {
+                            hasLocalNetworkPermission = true
+                            transferRuntime?.startPairOnlyDiscovery()
+                        }
+                    },
+                    onStartDiscovery = {
+                        if (hasLocalNetworkPermission) {
+                            transferRuntime?.startPairOnlyDiscovery()
+                        }
+                    },
                     onStopDiscovery = { transferRuntime?.stopPairOnlyDiscovery() },
                     onStartReadyWindow = { useOfflineHotspot ->
-                        transferRuntime?.startPairReadyWindow(
-                            localDeviceName = pairSettings.deviceName,
-                            useOfflineHotspot = useOfflineHotspot
-                        )
+                        val kind = if (useOfflineHotspot) {
+                            dev.glide.app.connectivity.ConnectionKind.Hotspot
+                        } else {
+                            dev.glide.app.connectivity.ConnectionKind.Lan
+                        }
+                        setup.start(kind) {
+                            hasLocalNetworkPermission = true
+                            transferRuntime?.startPairOnlyDiscovery()
+                            transferRuntime?.startPairReadyWindow(
+                                localDeviceName = pairSettings.deviceName,
+                                useOfflineHotspot = useOfflineHotspot
+                            )
+                        }
                     },
                     onStopReadyWindow = { transferRuntime?.stopPairReadyWindow() },
                     onPairWithPin = { host, port, presenceId, pin ->
-                        transferRuntime?.pairWithPeerByPin(
-                            host = host,
-                            port = port,
-                            expectedPresenceId = presenceId,
-                            sixDigitPin = pin,
-                            localDeviceName = pairSettings.deviceName
-                        )
+                        setup.start(dev.glide.app.connectivity.ConnectionKind.Lan) {
+                            hasLocalNetworkPermission = true
+                            transferRuntime?.pairWithPeerByPin(
+                                host = host,
+                                port = port,
+                                expectedPresenceId = presenceId,
+                                sixDigitPin = pin,
+                                localDeviceName = pairSettings.deviceName
+                            )
+                        }
                     },
                     onApprovePairing = { transferRuntime?.approvePairOnly() },
                     onDeclinePairing = { transferRuntime?.declinePairOnly() },

@@ -9,7 +9,9 @@ import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.lan.network.SubnetPrefix
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -58,6 +60,9 @@ class LanListener(
 
     private var isClosed = false
 
+    val isListening: Boolean
+        get() = !isClosed && !serverSocket.isClosed && coroutineScope.isActive
+
     init {
         serverSocket.reuseAddress = true
         LanSocketTuning.applyPreBindServerOptions(serverSocket)
@@ -73,19 +78,30 @@ class LanListener(
         networkScope?.registerServerSocket(serverSocket)
 
         startAcceptLoop()
+        coroutineScope.launch(Dispatchers.Unconfined) {
+            try {
+                awaitCancellation()
+            } finally {
+                close()
+            }
+        }
     }
 
     private fun startAcceptLoop() {
         coroutineScope.launch {
-            while (isActive && !isClosed) {
-                val clientSocket: Socket = try {
-                    serverSocket.accept()
-                } catch (e: Exception) {
-                    if (isClosed || !isActive) break
-                    continue
-                }
+            try {
+                while (isActive && !isClosed) {
+                    val clientSocket: Socket = try {
+                        serverSocket.accept()
+                    } catch (e: Exception) {
+                        if (isClosed || !isActive) break
+                        continue
+                    }
 
-                handleInboundConnection(clientSocket)
+                    handleInboundConnection(clientSocket)
+                }
+            } finally {
+                close()
             }
         }
     }
@@ -129,58 +145,74 @@ class LanListener(
             try { rawSocket.close() } catch (_: Exception) {}
             return
         }
+        if (isClosed || !coroutineScope.isActive) {
+            runCatching { rawSocket.close() }
+            networkScope?.unregisterSocket(rawSocket)
+            preAuthSemaphore.release()
+            return
+        }
         networkScope?.registerAcceptedSocket(rawSocket)
 
         // 5. Perform TLS handshake on IO dispatcher
-        coroutineScope.launch {
-            var sslSocket: SSLSocket? = null
-            try {
-                LanSocketTuning.applyHighThroughputOptions(rawSocket)
-                rawSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        var handshakeLaunched = false
+        try {
+            val job = coroutineScope.launch {
+                var sslSocket: SSLSocket? = null
+                try {
+                    LanSocketTuning.applyHighThroughputOptions(rawSocket)
+                    rawSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
-                sslSocket = sslContext.socketFactory.createSocket(
-                    rawSocket,
-                    null,
-                    rawSocket.port,
-                    true // closing the TLS stream must close its underlying socket
-                ) as SSLSocket
+                    sslSocket = sslContext.socketFactory.createSocket(
+                        rawSocket,
+                        null,
+                        rawSocket.port,
+                        true // closing the TLS stream must close its underlying socket
+                    ) as SSLSocket
 
-                runCatching { sslSocket.tcpNoDelay = true }
+                    runCatching { sslSocket.tcpNoDelay = true }
 
-                sslSocket.useClientMode = false
-                sslSocket.enabledProtocols = arrayOf(PinnedTlsConnector.PROTOCOL_TLS_V1_3)
+                    sslSocket.useClientMode = false
+                    sslSocket.enabledProtocols = arrayOf(PinnedTlsConnector.PROTOCOL_TLS_V1_3)
 
-                LanTlsProvider.configureAlpn(sslSocket, arrayOf(PinnedTlsConnector.ALPN_GLIDE_LAN_V1))
-                sslSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+                    LanTlsProvider.configureAlpn(sslSocket, arrayOf(PinnedTlsConnector.ALPN_GLIDE_LAN_V1))
+                    sslSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
-                sslSocket.startHandshake()
+                    sslSocket.startHandshake()
 
-                // Verify ALPN & protocol
-                val negotiatedProtocol = sslSocket.session.protocol
-                val negotiatedAlpn = if (LanTlsProvider.supportsAlpn(sslSocket)) {
-                    LanTlsProvider.negotiatedAlpn(sslSocket)
-                } else {
-                    PinnedTlsConnector.ALPN_GLIDE_LAN_V1
+                    // Verify ALPN & protocol
+                    val negotiatedProtocol = sslSocket.session.protocol
+                    val negotiatedAlpn = if (LanTlsProvider.supportsAlpn(sslSocket)) {
+                        LanTlsProvider.negotiatedAlpn(sslSocket)
+                    } else {
+                        PinnedTlsConnector.ALPN_GLIDE_LAN_V1
+                    }
+
+                    if (negotiatedProtocol != PinnedTlsConnector.PROTOCOL_TLS_V1_3 ||
+                        negotiatedAlpn != PinnedTlsConnector.ALPN_GLIDE_LAN_V1
+                    ) {
+                        throw IOException("Incompatible handshake: protocol=$negotiatedProtocol, alpn=$negotiatedAlpn")
+                    }
+
+                    rawSocket.soTimeout = 0
+                    sslSocket.soTimeout = 0
+
+                    // Handshake succeeded; emit to channel
+                    _incomingSockets.send(sslSocket)
+                } catch (e: Exception) {
+                    rateLimiter.recordFailure(remoteAddress)
+                    try { sslSocket?.close() } catch (_: Exception) {}
+                    try { rawSocket.close() } catch (_: Exception) {}
+                    networkScope?.unregisterSocket(rawSocket)
+                } finally {
+                    preAuthSemaphore.release()
                 }
-
-                if (negotiatedProtocol != PinnedTlsConnector.PROTOCOL_TLS_V1_3 ||
-                    negotiatedAlpn != PinnedTlsConnector.ALPN_GLIDE_LAN_V1
-                ) {
-                    throw IOException("Incompatible handshake: protocol=$negotiatedProtocol, alpn=$negotiatedAlpn")
-                }
-
-                rawSocket.soTimeout = 0
-                sslSocket.soTimeout = 0
-
-                // Handshake succeeded; emit to channel
-                _incomingSockets.send(sslSocket)
-            } catch (e: Exception) {
-                rateLimiter.recordFailure(remoteAddress)
-                try { sslSocket?.close() } catch (_: Exception) {}
-                try { rawSocket.close() } catch (_: Exception) {}
+            }
+            handshakeLaunched = !job.isCancelled
+        } finally {
+            if (!handshakeLaunched) {
+                runCatching { rawSocket.close() }
                 networkScope?.unregisterSocket(rawSocket)
-            } finally {
-                preAuthSemaphore.release()
+                runCatching { preAuthSemaphore.release() }
             }
         }
     }

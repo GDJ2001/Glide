@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,7 +46,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.glide.app.R
 import dev.glide.app.ui.components.GlideIconAction
@@ -138,6 +142,46 @@ fun HomeScreen(
             }
         }
 
+        // Tabletop posture fold avoidance: ensure hinge is not occluding action buttons
+        if (postureInfo.isTabletop && postureInfo.hasActiveHinge) {
+            Spacer(modifier = Modifier.avoidHinge(postureInfo.hinge, additionalPadding = 8.dp))
+        }
+
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val useRow = shouldUseSideBySideHomeActions(maxWidth, LocalDensity.current.fontScale)
+            if (useRow) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HomeAction(
+                        title = "Send files",
+                        icon = Icons.AutoMirrored.Filled.Send,
+                        onClick = onNavigateToSend,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        primary = true
+                    )
+                    HomeAction(
+                        title = "Receive files",
+                        icon = Icons.Default.Download,
+                        onClick = onNavigateToReceive,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HomeAction("Send files", Icons.AutoMirrored.Filled.Send, onNavigateToSend, Modifier.fillMaxWidth(), primary = true)
+                    HomeAction("Receive files", Icons.Default.Download, onNavigateToReceive, Modifier.fillMaxWidth())
+                }
+            }
+        }
+
         // Active Transfer Banner (if a transfer is currently active)
         if (activeSessionId != null) {
             Card(
@@ -189,26 +233,6 @@ fun HomeScreen(
             )
         }
 
-        // Tabletop posture fold avoidance: ensure hinge is not occluding action buttons
-        if (postureInfo.isTabletop && postureInfo.hasActiveHinge) {
-            Spacer(modifier = Modifier.avoidHinge(postureInfo.hinge, additionalPadding = 8.dp))
-        }
-
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val useRow = maxWidth >= 300.dp * LocalDensity.current.fontScale
-            if (useRow) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HomeAction("Send files", Icons.AutoMirrored.Filled.Send, onNavigateToSend, Modifier.weight(1f), primary = true)
-                    HomeAction("Receive files", Icons.Default.Download, onNavigateToReceive, Modifier.weight(1f))
-                }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HomeAction("Send files", Icons.AutoMirrored.Filled.Send, onNavigateToSend, Modifier.fillMaxWidth(), primary = true)
-                    HomeAction("Receive files", Icons.Default.Download, onNavigateToReceive, Modifier.fillMaxWidth())
-                }
-            }
-        }
-
         GlideBluetoothShare()
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -245,6 +269,9 @@ fun HomeScreen(
     }
 }
 
+internal fun shouldUseSideBySideHomeActions(maxWidth: Dp, fontScale: Float): Boolean =
+    maxWidth >= 220.dp && fontScale < 1.6f
+
 @Composable
 private fun HomeAction(
     title: String,
@@ -266,12 +293,20 @@ private fun HomeAction(
         )
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(10.dp),
+            Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)
         ) {
             Icon(icon, contentDescription = null)
-            Text(title, style = MaterialTheme.typography.labelLarge)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

@@ -42,6 +42,7 @@ class SelectionViewModel(
 
     private var activeJob: Job? = null
     private var priorBatch: SelectionUiState.BatchReady? = null
+    private var handedOffBatchId: BatchId? = null
     private var cachedSourceAccess: SourceAccess? = customSourceAccess
 
     fun toggleInstalledApp(app: InstalledAppsRepository.App, repository: InstalledAppsRepository) {
@@ -67,6 +68,7 @@ class SelectionViewModel(
 
     fun addInstalledApps(apps: List<InstalledAppsRepository.App>, repository: InstalledAppsRepository) {
         if (activeJob?.isActive == true) return
+        handedOffBatchId = null
         priorBatch = _uiState.value as? SelectionUiState.BatchReady
         val selected = priorBatch?.items.orEmpty()
         val packages = selected.mapNotNull { it.installedPackageName }.toSet()
@@ -171,6 +173,7 @@ class SelectionViewModel(
      */
     fun onTreeUriStringSelected(treeUriString: String, crawler: SafTreeCrawler) {
         if (activeJob?.isActive == true) return
+        handedOffBatchId = null
         priorBatch = _uiState.value as? SelectionUiState.BatchReady
         activeJob = viewModelScope.launch {
             val currentItems = priorBatch?.items.orEmpty()
@@ -239,6 +242,7 @@ class SelectionViewModel(
         if (uriStrings.isEmpty()) return
 
         if (activeJob?.isActive == true) return
+        handedOffBatchId = null
         priorBatch = _uiState.value as? SelectionUiState.BatchReady
         activeJob = viewModelScope.launch {
             val currentItems = priorBatch?.items.orEmpty()
@@ -372,6 +376,7 @@ class SelectionViewModel(
      */
     fun removeFile(itemId: ItemId) {
         val currentBatch = _uiState.value as? SelectionUiState.BatchReady ?: return
+        handedOffBatchId = null
         val remaining = currentBatch.items.filterNot { it.id == itemId }
         _uiState.value = if (remaining.isEmpty()) {
             SelectionUiState.Idle
@@ -400,6 +405,7 @@ class SelectionViewModel(
         )
         val sourceMap = mapOf(itemId to ready.handle)
         SelectedTransferStore.store(batch, sourceMap)
+        handedOffBatchId = batch.id
         return batch to sourceMap
     }
 
@@ -415,7 +421,20 @@ class SelectionViewModel(
         val batch = batchReady.toTransferBatch()
         val sourceMap = batchReady.validItems.associate { it.id to it.handle }
         SelectedTransferStore.store(batch, sourceMap)
+        handedOffBatchId = batch.id
         return batch to sourceMap
+    }
+
+    /**
+     * Clears retained selection when its handed-off transfer batch has already been consumed/cleared
+     * (e.g. after returning from a completed or cancelled transfer).
+     */
+    fun clearIfHandedOffBatchConsumed() {
+        val batchId = handedOffBatchId ?: return
+        if (SelectedTransferStore.get(batchId) == null) {
+            handedOffBatchId = null
+            clear()
+        }
     }
 
     /**
@@ -424,6 +443,7 @@ class SelectionViewModel(
     fun clear() {
         activeJob?.cancel()
         priorBatch = null
+        handedOffBatchId = null
         (cachedSourceAccess as? AndroidSourceAccess)?.cleanupAllStaged()
         _uiState.value = SelectionUiState.Idle
     }

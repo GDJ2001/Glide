@@ -4,7 +4,9 @@ import android.content.pm.PermissionInfo
 import dev.glide.app.MainActivity
 import dev.glide.app.permission.PermissionPolicy
 import dev.glide.app.shouldAutoStartTrustedLanReceiver
+import dev.glide.app.service.TransferRuntime
 import dev.glide.app.ui.pairing.PairingUiState
+import dev.glide.core.domain.PeerId
 import dev.glide.core.identity.PeerIdentityVerifier
 import dev.glide.core.identity.PersistentIdentityStore
 import dev.glide.core.identity.PersistentTrustManager
@@ -22,11 +24,19 @@ import dev.glide.transport.lan.network.SubnetPrefix
 import dev.glide.transport.lan.pairing.InvitationAuthority
 import dev.glide.transport.lan.tls.LanLeaseIdentity
 import dev.glide.transport.lan.tls.LanListener
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -166,5 +176,73 @@ class HotspotAndPairDeviceBehaviorTest {
                 isPairOnlyActive = true
             )
         )
+    }
+
+    @Test
+    fun startPairReadyWindow_doesNotReuseCancelledReceiverListener() = runBlocking {
+        val controller = ProductionLanController.forTesting(
+            networkScopeFactory = {
+                LanNetworkScope(null, null).apply {
+                    updateNetworkStateForTesting(
+                        LanNetworkState.Available(
+                            network = null,
+                            localAddresses = listOf(InetAddress.getByName("127.0.0.1")),
+                            subnets = listOf(SubnetPrefix(InetAddress.getByName("127.0.0.0"), 8)),
+                            generation = 1L
+                        )
+                    )
+                }
+            }
+        )
+        val trustManager = PersistentTrustManager(InMemoryIdentityStore(), EmptyPeerStore()).apply { initialize() }
+        val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val pairScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        try {
+            assertTrue(controller.startReceiver(receiverScope, "Receiver Host") { _, _ -> })
+            val ready = withTimeout(5_000L) {
+                controller.receiverState.first { it is LanReceiverRuntimeState.Ready }
+            } as LanReceiverRuntimeState.Ready
+            val deadPort = ready.invitation.endpoints.first().port
+
+            receiverScope.cancel()
+            delay(50L)
+
+            assertTrue(controller.startPairReadyWindow(pairScope, "Pair Host", trustManager))
+            val pairReady = withTimeout(5_000L) {
+                controller.pairOnlyState.first { it is LanPairOnlyState.TargetReady }
+            } as LanPairOnlyState.TargetReady
+            val activePort = pairReady.endpointsSummary.substringAfter(":").trim().toInt()
+            assertNotEquals(deadPort, activePort)
+
+            val probe = java.net.Socket()
+            probe.use {
+                it.connect(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), activePort), 1_000)
+            }
+        } finally {
+            controller.stopAll()
+            receiverScope.cancel()
+            pairScope.cancel()
+        }
+    }
+
+    @Test
+    fun detachServiceScope_transitionsConnectingWithoutCoordinatorToFailed() {
+        val runtime = TransferRuntime.forTesting()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            runtime.attachServiceScope(scope)
+            runtime.prepareForNewTransfer(
+                PairingUiState.Connecting(
+                    peerId = PeerId("saved-peer"),
+                    peerName = "Glide device"
+                )
+            )
+            runtime.detachServiceScope()
+            assertFalse(runtime.isServiceAttached.value)
+            assertTrue(runtime.pairingState.value is PairingUiState.Failed)
+        } finally {
+            scope.cancel()
+        }
     }
 }

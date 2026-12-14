@@ -1,5 +1,6 @@
 package dev.glide.app.service
 
+import dev.glide.app.ui.pairing.PairingUiState
 import dev.glide.app.ui.transfer.TransferUiState
 import dev.glide.app.ui.transfer.TransferViewModel
 import dev.glide.core.coordinator.TransferCoordinator
@@ -33,6 +34,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -385,5 +387,31 @@ class TransferRuntimeTest {
         assertTrue(runtime.discoveryState.value is dev.glide.app.ui.discovery.DiscoveryUiState.Blocked)
 
         runtime.detachServiceScope()
+    }
+
+    @Test
+    fun stopLanSenderHost_preservesPairingFailureState() = runTest(dispatcher) {
+        val runtime = TransferRuntime.forTesting()
+        runtime.prepareForNewTransfer(
+            PairingUiState.Failed(
+                title = "Device identity changed",
+                message = "This saved device could not be verified. Pair it again.",
+                primaryActionLabel = "Try again"
+            )
+        )
+
+        runtime.resetNonTerminalPairingAfterHostStop()
+        val failed = runtime.pairingState.value as? PairingUiState.Failed
+        assertNotNull(failed)
+        assertEquals("Device identity changed", failed?.title)
+
+        runtime.prepareForNewTransfer(
+            PairingUiState.Connecting(
+                peerId = PeerId("saved-peer"),
+                peerName = "Glide device"
+            )
+        )
+        runtime.resetNonTerminalPairingAfterHostStop()
+        assertTrue(runtime.pairingState.value is PairingUiState.Idle)
     }
 }

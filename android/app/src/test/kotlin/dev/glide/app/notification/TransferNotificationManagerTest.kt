@@ -407,4 +407,73 @@ class TransferNotificationManagerTest {
         assertFalse(redactedContent.text.contains("3 files"))
         assertTrue(redactedContent.text.contains("transferred successfully"))
     }
+
+    @Test
+    fun rapidTransferringVerifyingCycles_remainThrottledWithinOneSecond() = runTest {
+        var currentTime = 1000L
+        val postedNotifications = mutableListOf<Notification>()
+        val dummyNotification = Notification()
+
+        val manager = TransferNotificationManager(
+            timeProvider = { currentTime },
+            notifyAction = { postedNotifications.add(dummyNotification) }
+        )
+        val settings = GlideSettings()
+
+        // Initial Transition -> Transferring (posted immediately)
+        manager.dispatchUpdate(
+            state = TransferUiState.Transferring(
+                sessionId = "s1",
+                role = DeviceRole.Receiver,
+                peerName = "Peer",
+                itemName = "file_1.txt",
+                transferredBytes = 10L,
+                totalBytes = 1000L,
+                progressFraction = 0.01f,
+                itemIndex = 1,
+                itemCount = 100
+            ),
+            settings = settings,
+            scope = this
+        )
+        assertEquals(1, postedNotifications.size)
+
+        // Rapid Transferring <-> Verifying bursts within 1 second (small-file batch)
+        for (i in 1..20) {
+            currentTime = 1000L + (i * 40L)
+            val state = if (i % 2 == 1) {
+                TransferUiState.Verifying(
+                    sessionId = "s1",
+                    role = DeviceRole.Receiver,
+                    peerName = "Peer",
+                    itemName = "file_$i.txt",
+                    itemIndex = i,
+                    itemCount = 100,
+                    totalBytes = 1000L
+                )
+            } else {
+                TransferUiState.Transferring(
+                    sessionId = "s1",
+                    role = DeviceRole.Receiver,
+                    peerName = "Peer",
+                    itemName = "file_$i.txt",
+                    transferredBytes = (i * 10L),
+                    totalBytes = 1000L,
+                    progressFraction = (i * 0.01f),
+                    itemIndex = i,
+                    itemCount = 100
+                )
+            }
+            manager.dispatchUpdate(state = state, settings = settings, scope = this)
+        }
+
+        // No extra immediate notifications during rapid Transferring <-> Verifying churn
+        assertEquals(1, postedNotifications.size)
+
+        currentTime = 2000L
+        advanceUntilIdle()
+
+        // Exactly 1 trailing update delivered after throttle window
+        assertEquals(2, postedNotifications.size)
+    }
 }

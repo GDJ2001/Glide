@@ -339,13 +339,19 @@ class TransferNotificationManager(
         return builder.build()
     }
 
+    private fun throttlePhaseKey(state: TransferUiState): String = when (state) {
+        is TransferUiState.Transferring,
+        is TransferUiState.Verifying -> "ActiveTransfer"
+        else -> state::class.simpleName ?: "Unknown"
+    }
+
     /**
      * Dispatches a notification update with rate-limiting (<= 1 Hz).
      *
      * Rules:
      * - Terminal states post immediately and cancel pending jobs.
      * - Phase transitions post immediately and reset throttle timer.
-     * - Progress ticks within the same phase are throttled to at most once per 1,000 ms.
+     * - Progress ticks within the same active transfer phase group are throttled to at most once per 1,000 ms.
      * - Trailing progress updates are guaranteed via a scheduled coroutine delay.
      */
     fun dispatchUpdate(
@@ -354,7 +360,7 @@ class TransferNotificationManager(
         scope: CoroutineScope
     ) {
         val now = timeProvider()
-        val currentPhase = state::class.simpleName
+        val currentPhase = throttlePhaseKey(state)
 
         val isTerminal = state is TransferUiState.Completed ||
             state is TransferUiState.Failed ||
@@ -387,7 +393,7 @@ class TransferNotificationManager(
                         val notification = context?.let { buildNotification(it, pendingState, pendingSettings) } ?: Notification()
                         notifyAction(notification)
                         lastPostTimestampMs = timeProvider()
-                        lastPostedPhase = pendingState::class.simpleName
+                        lastPostedPhase = throttlePhaseKey(pendingState)
                     }
                     pendingTrailingJob = null
                 }

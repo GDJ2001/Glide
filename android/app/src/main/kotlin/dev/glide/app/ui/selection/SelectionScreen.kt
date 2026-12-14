@@ -239,6 +239,7 @@ fun SelectionScreen(
     var lastIngestedUrisKey by rememberSaveable { mutableStateOf("") }
     val initialUrisKey = remember(initialUris) { initialUris.joinToString("|") { it.toString() } }
     LaunchedEffect(initialUrisKey) {
+        viewModel.clearIfHandedOffBatchConsumed()
         if (initialUris.isNotEmpty() && initialUrisKey != lastIngestedUrisKey) {
             lastIngestedUrisKey = initialUrisKey
             viewModel.onUrisSelected(initialUris, context)

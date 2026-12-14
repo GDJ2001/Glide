@@ -264,4 +264,103 @@ class LanNetworkChaosTest {
         assertTrue("Port must be freed and available for re-binding: ${lastError?.message}", bound)
         serverIdentity.close()
     }
+
+    @Test
+    fun concurrentWlanAndP2pNetworks_preserveGenerationAndRoutePerSubnet() {
+        val tracker = ManagedLocalNetworkTracker<String>()
+        val wlanIp = InetAddress.getByName("192.168.0.207")
+        val wlanSubnet = SubnetPrefix(wlanIp, 24)
+        val p2pIp = InetAddress.getByName("192.168.49.1")
+        val p2pSubnet = SubnetPrefix(p2pIp, 24)
+
+        val initial = tracker.upsert(
+            network = "wlan0",
+            addresses = listOf(wlanIp),
+            subnets = listOf(wlanSubnet),
+            extraAddresses = emptyList(),
+            extraSubnets = emptyList(),
+            previousPrimary = null,
+            previousSubnets = emptyList(),
+            preferred = null
+        )
+        assertEquals("wlan0", initial.primary)
+        assertFalse(initial.isSameOrAdditive)
+
+        val concurrentP2p = tracker.upsert(
+            network = "p2p0",
+            addresses = listOf(p2pIp),
+            subnets = listOf(p2pSubnet),
+            extraAddresses = emptyList(),
+            extraSubnets = emptyList(),
+            previousPrimary = initial.primary,
+            previousSubnets = initial.subnets,
+            preferred = null
+        )
+        assertTrue(concurrentP2p.isSameOrAdditive)
+        assertEquals("wlan0", concurrentP2p.primary)
+        assertEquals(setOf(wlanIp, p2pIp), concurrentP2p.localAddresses.toSet())
+        assertEquals(setOf(wlanSubnet, p2pSubnet), concurrentP2p.subnets.toSet())
+
+        val wlanRssiUpdate = tracker.upsert(
+            network = "wlan0",
+            addresses = listOf(wlanIp),
+            subnets = listOf(wlanSubnet),
+            extraAddresses = emptyList(),
+            extraSubnets = emptyList(),
+            previousPrimary = concurrentP2p.primary,
+            previousSubnets = concurrentP2p.subnets,
+            preferred = null
+        )
+        assertTrue(wlanRssiUpdate.isSameOrAdditive)
+        assertEquals("wlan0", wlanRssiUpdate.primary)
+        assertEquals("p2p0", tracker.findNetworkForTarget(InetAddress.getByName("192.168.49.55"), null))
+        assertEquals("wlan0", tracker.findNetworkForTarget(InetAddress.getByName("192.168.0.224"), null))
+    }
+
+    @Test
+    fun removingAuxiliaryP2pNetwork_removesHotspotAddressWithoutInvalidatingWlan() {
+        val tracker = ManagedLocalNetworkTracker<String>()
+        val wlanIp = InetAddress.getByName("192.168.0.207")
+        val wlanSubnet = SubnetPrefix(wlanIp, 24)
+        val p2pIp = InetAddress.getByName("192.168.49.1")
+        val p2pSubnet = SubnetPrefix(p2pIp, 24)
+
+        val first = tracker.upsert("wlan0", listOf(wlanIp), listOf(wlanSubnet), emptyList(), emptyList(), null, emptyList(), null)
+        val merged = tracker.upsert("p2p0", listOf(p2pIp), listOf(p2pSubnet), emptyList(), emptyList(), first.primary, first.subnets, null)
+
+        val removal = tracker.remove(
+            network = "p2p0",
+            extraAddresses = emptyList(),
+            extraSubnets = emptyList(),
+            previousPrimary = merged.primary,
+            preserveHotspot = false
+        )
+        assertFalse(removal.shouldInvalidateSockets)
+        assertEquals("wlan0", removal.remainingPrimary)
+        assertEquals(listOf(wlanIp), removal.localAddresses)
+        assertEquals(listOf(wlanSubnet), removal.subnets)
+    }
+
+    @Test
+    fun removingPrimaryWlan_withActiveHotspotPreservesP2p_withoutHotspotInvalidates() {
+        val wlanIp = InetAddress.getByName("192.168.0.207")
+        val wlanSubnet = SubnetPrefix(wlanIp, 24)
+        val p2pIp = InetAddress.getByName("192.168.49.1")
+        val p2pSubnet = SubnetPrefix(p2pIp, 24)
+
+        val trackerPreserve = ManagedLocalNetworkTracker<String>()
+        val first1 = trackerPreserve.upsert("wlan0", listOf(wlanIp), listOf(wlanSubnet), emptyList(), emptyList(), null, emptyList(), null)
+        val merged1 = trackerPreserve.upsert("p2p0", listOf(p2pIp), listOf(p2pSubnet), emptyList(), emptyList(), first1.primary, first1.subnets, null)
+        val preservedRemoval = trackerPreserve.remove("wlan0", emptyList(), emptyList(), merged1.primary, preserveHotspot = true)
+        assertFalse(preservedRemoval.shouldInvalidateSockets)
+        assertEquals("p2p0", preservedRemoval.remainingPrimary)
+        assertEquals(listOf(p2pIp), preservedRemoval.localAddresses)
+
+        val trackerDrop = ManagedLocalNetworkTracker<String>()
+        val first2 = trackerDrop.upsert("wlan0", listOf(wlanIp), listOf(wlanSubnet), emptyList(), emptyList(), null, emptyList(), null)
+        val merged2 = trackerDrop.upsert("p2p0", listOf(p2pIp), listOf(p2pSubnet), emptyList(), emptyList(), first2.primary, first2.subnets, null)
+        val dropRemoval = trackerDrop.remove("wlan0", emptyList(), emptyList(), merged2.primary, preserveHotspot = false)
+        assertTrue(dropRemoval.shouldInvalidateSockets)
+        assertEquals("p2p0", dropRemoval.remainingPrimary)
+    }
 }
