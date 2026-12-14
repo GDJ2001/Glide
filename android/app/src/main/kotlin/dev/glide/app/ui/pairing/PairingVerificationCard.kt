@@ -76,6 +76,7 @@ fun PairingVerificationCard(
     onConfirmMatch: (PeerId) -> Unit,
     onRejectMatch: (PeerId) -> Unit,
     onScanNewCode: () -> Unit = {},
+    onSendViaHotspot: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val breathingAlpha by dev.glide.app.ui.motion.rememberTonalBreathingAlpha(
@@ -567,6 +568,18 @@ fun PairingVerificationCard(
                                 .heightIn(min = 48.dp)
                         ) {
                             Text(state.secondaryActionLabel)
+                        }
+                    }
+
+                    if (onSendViaHotspot != null) {
+                        OutlinedButton(
+                            onClick = onSendViaHotspot,
+                            shape = PrimaryButtonShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text("Send via Hotspot")
                         }
                     }
                 }

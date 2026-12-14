@@ -454,9 +454,7 @@ fun GlideAppNavDisplay(
                             transferRuntime.dispatch(dev.glide.app.service.TransferRuntimeCommand.StartLanPeerDiscovery)
                             val hotspotOn = dev.glide.app.connectivity.isPhoneHotspotActive(context)
                             isDiscoveryHotspotActive = hotspotOn
-                            if (hotspotOn) {
-                                viewModel.setBlocked(dev.glide.app.ui.discovery.BlockedReason.WifiDisabled)
-                            } else {
+                            if (!hotspotOn) {
                                 val pairingNow = transferRuntime.pairingState.value
                                 val pairingBusy = transferRuntime.isSessionActive.value ||
                                     pairingNow is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
@@ -512,8 +510,6 @@ fun GlideAppNavDisplay(
                                     viewModel.setBlocked(blocker)
                                 }
                             }
-                        } else if (hotspotOn) {
-                            viewModel.setBlocked(dev.glide.app.ui.discovery.BlockedReason.WifiDisabled)
                         }
                     }
                 }
@@ -1224,6 +1220,12 @@ fun GlideAppNavDisplay(
                             restartQrScanAfterPairingFailure(backStack, route)
                         }
                     },
+                    onSendViaHotspot = if (route.pairedPeerFingerprintHex != null && route.batchId != null) {
+                        {
+                            backStack.removeAt(backStack.lastIndex)
+                            backStack.add(GlideRoute.Discovery(batchId = route.batchId))
+                        }
+                    } else null,
                     onApproveTrust = { viewModel.approvePendingTrust() },
                     onRejectTrust = { viewModel.rejectPendingTrust() },
                     onOpenFile = { viewModel.openReceivedFile(context) },

@@ -185,7 +185,11 @@ fun DiscoveryScreen(
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "Opens a direct hotspot on this phone so the receiver connects straight to you.",
+                            text = if (isHotspotActive) {
+                                "Mobile Hotspot active — paired PCs or phones on this hotspot appear above, or share a direct hotspot invite."
+                            } else {
+                                "Opens a direct hotspot on this phone so the receiver connects straight to you."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )

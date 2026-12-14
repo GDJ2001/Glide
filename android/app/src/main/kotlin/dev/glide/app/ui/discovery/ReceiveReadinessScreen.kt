@@ -284,9 +284,9 @@ fun ReceiveReadinessScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text("Hotspot active · Ready to receive", style = MaterialTheme.typography.titleLarge)
+                            Text("Mobile Hotspot active · Ready to receive", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "Have the sender join this hotspot and scan your QR code.",
+                                "Paired PCs and phones on this hotspot can send directly, or scan/copy your QR link below.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )

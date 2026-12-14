@@ -67,6 +67,7 @@ fun TransferScreen(
     onConfirmMatch: (PeerId) -> Unit = {},
     onRejectMatch: (PeerId) -> Unit = {},
     onScanNewCode: () -> Unit = {},
+    onSendViaHotspot: (() -> Unit)? = null,
     onRetryTransfer: () -> Unit = {},
     onShareFile: () -> Unit = {},
     onOpenItem: (VerifiedItemUiState) -> Unit = { onOpenFile() },
@@ -132,7 +133,8 @@ fun TransferScreen(
                 state = pairingState,
                 onConfirmMatch = onConfirmMatch,
                 onRejectMatch = onRejectMatch,
-                onScanNewCode = onScanNewCode
+                onScanNewCode = onScanNewCode,
+                onSendViaHotspot = onSendViaHotspot
             )
         } else {
             // Main Transfer Phase State Presentation
