@@ -328,6 +328,11 @@ public static class InvitationCodec
             throw new InvitationException("Invitation URI must not be empty or blank");
         }
 
+        if (uri.StartsWith(HotspotInvitationCodec.Prefix, StringComparison.Ordinal))
+        {
+            return new ParsedGlideInvitation.HotspotV1(HotspotInvitationCodec.Decode(uri));
+        }
+
         if (uri.StartsWith(UriPrefixV2, StringComparison.Ordinal))
         {
             return new ParsedGlideInvitation.PairOnlyV2(DecodePairV2(uri));

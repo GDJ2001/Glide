@@ -138,6 +138,10 @@ public partial class MainWindow : Window
     {
         _windowSource?.RemoveHook(WindowMessage);
         _windowSource = null;
+        if (DataContext is IDisposable disposable)
+        {
+            try { disposable.Dispose(); } catch { }
+        }
         base.OnClosed(e);
     }
 

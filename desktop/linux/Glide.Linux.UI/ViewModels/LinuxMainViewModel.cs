@@ -122,6 +122,12 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     private DesktopListenerOwnership? _listenerOwner;
     private readonly DesktopInvitationManager _invitationManager;
     private readonly DesktopPairingCoordinator _pairing;
+    private readonly IDesktopHotspotService _hotspotService = new LinuxHotspotService();
+    private bool _isPcHotspotActive;
+    private bool _isPcHotspotBusy;
+    private string _pcHotspotSsid = "";
+    private string _pcHotspotPassphrase = "";
+    private string _pcHotspotStatusText = "Start an offline Wi-Fi hotspot so phones or another laptop can connect without a router or Ethernet.";
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly DesktopStateStore _stateStore;
     private readonly DesktopPersistentTrustManager? _trustManager;
@@ -640,6 +646,69 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public RelayCommand OpenPairByAddressRecoveryCommand { get; }
     public RelayCommand OpenSettingsRecoveryCommand { get; }
     public AsyncRelayCommand ExportDiagnosticsCommand { get; }
+    public AsyncRelayCommand TogglePcHotspotCommand { get; }
+
+    public bool IsPcHotspotActive
+    {
+        get => _isPcHotspotActive;
+        private set
+        {
+            if (SetProperty(ref _isPcHotspotActive, value))
+            {
+                OnPropertyChanged(nameof(PcHotspotButtonText));
+                OnPropertyChanged(nameof(HasPcHotspotCredentials));
+            }
+        }
+    }
+
+    public bool IsPcHotspotBusy
+    {
+        get => _isPcHotspotBusy;
+        private set => SetProperty(ref _isPcHotspotBusy, value);
+    }
+
+    public string PcHotspotSsid
+    {
+        get => _pcHotspotSsid;
+        private set => SetProperty(ref _pcHotspotSsid, value);
+    }
+
+    public string PcHotspotPassphrase
+    {
+        get => _pcHotspotPassphrase;
+        private set
+        {
+            if (SetProperty(ref _pcHotspotPassphrase, value))
+            {
+                OnPropertyChanged(nameof(HasPcHotspotCredentials));
+            }
+        }
+    }
+
+    public string PcHotspotStatusText
+    {
+        get => _pcHotspotStatusText;
+        private set => SetProperty(ref _pcHotspotStatusText, value);
+    }
+
+    public string PcHotspotButtonText => IsPcHotspotActive ? "Stop PC Hotspot" : "Start PC Hotspot";
+    public bool HasPcHotspotCredentials => IsPcHotspotActive && !string.IsNullOrWhiteSpace(PcHotspotPassphrase);
+
+    public string BuildPcHotspotClipboardPayload()
+    {
+        var inv = _invitationManager.ActiveInvitation;
+        if (!string.IsNullOrWhiteSpace(PcHotspotSsid) &&
+            !string.IsNullOrWhiteSpace(PcHotspotPassphrase) &&
+            inv != null)
+        {
+            return HotspotInvitationCodec.Encode(new HotspotInvitation(
+                PcHotspotSsid,
+                PcHotspotPassphrase,
+                inv,
+                _hostedSendRequest != null ? HotspotInvitationCodec.RoleSender : HotspotInvitationCodec.RoleReceiver));
+        }
+        return $"SSID: {PcHotspotSsid}\nPassword: {PcHotspotPassphrase}";
+    }
 
     public LinuxMainViewModel(
         DesktopStateStore? store = null,
@@ -777,6 +846,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         });
         OpenSettingsRecoveryCommand = new RelayCommand(() => ActivePage = LinuxPage.Settings);
         ExportDiagnosticsCommand = new AsyncRelayCommand(ExecuteExportDiagnosticsAsync);
+        TogglePcHotspotCommand = new AsyncRelayCommand(ExecuteTogglePcHotspotAsync);
 
         RemoveStagedItemCommand = new RelayCommand(p =>
         {
@@ -1278,7 +1348,26 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         LanInvitation invitation;
         try
         {
-            invitation = InvitationCodec.Decode(InvitationInput.Trim());
+            string trimmed = InvitationInput.Trim();
+            if (trimmed.StartsWith(HotspotInvitationCodec.Prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                HotspotInvitation hotspot = HotspotInvitationCodec.Decode(trimmed);
+                StatusMessage = $"Connecting to hotspot {hotspot.Ssid}...";
+                DesktopHotspotJoinResult joinResult = await _hotspotService.JoinHotspotAsync(
+                    hotspot.Ssid, hotspot.Passphrase, hotspot.Security, _lifetimeCts.Token);
+                if (!joinResult.Succeeded)
+                {
+                    StatusMessage = joinResult.Message;
+                    return;
+                }
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+                invitation = hotspot.Pairing;
+            }
+            else
+            {
+                invitation = InvitationCodec.Decode(trimmed);
+            }
         }
         catch (Exception ex)
         {
@@ -1462,6 +1551,56 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 ConnectionDetailsText = "";
                 StatusMessage = $"Failed to start listener: {ex.Message}";
             }
+        }
+    }
+
+    private async Task ExecuteTogglePcHotspotAsync()
+    {
+        if (IsPcHotspotBusy) return;
+        IsPcHotspotBusy = true;
+        try
+        {
+            if (IsPcHotspotActive)
+            {
+                await _hotspotService.StopHostAsync();
+                IsPcHotspotActive = false;
+                PcHotspotSsid = "";
+                PcHotspotPassphrase = "";
+                PcHotspotStatusText = "PC Hotspot stopped.";
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+                if (IsListening) RefreshInvitation(announceReady: false);
+                return;
+            }
+
+            PcHotspotStatusText = "Starting offline PC Wi-Fi Hotspot...";
+            DesktopHotspotHostInfo info = await _hotspotService.StartHostAsync(_lifetimeCts.Token);
+            PcHotspotSsid = info.Ssid;
+            PcHotspotPassphrase = info.Passphrase;
+            IsPcHotspotActive = true;
+            PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
+                ? $"Hotspot '{info.Ssid}' active. Waiting for client connection."
+                : $"Hotspot '{info.Ssid}' active on {info.LocalIpAddress}.";
+            _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+            RefreshNetworkReadiness();
+            if (!IsListening)
+            {
+                await ExecuteToggleListenerAsync();
+            }
+            else
+            {
+                RefreshInvitation(announceReady: false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            IsPcHotspotActive = false;
+            PcHotspotStatusText = $"Could not start PC Hotspot: {ex.Message}";
+            StatusMessage = PcHotspotStatusText;
+        }
+        finally
+        {
+            IsPcHotspotBusy = false;
         }
     }
 
@@ -1947,6 +2086,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             // Ignore
         }
         _mdnsDiscovery.Dispose();
+        _hotspotService.Dispose();
         _diagnosticSink.Dispose();
         _lifetimeCts.Dispose();
     }

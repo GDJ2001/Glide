@@ -60,6 +60,25 @@
         </StackPanel>
       </Border>
 
+      <Border Classes="card">
+        <StackPanel Spacing="12">
+          <TextBlock Text="PC Hotspot (No Router / No RJ45)" Classes="h3" />
+          <TextBlock Text="{Binding PcHotspotStatusText}" Classes="secondary" TextWrapping="Wrap" />
+          <StackPanel Spacing="4" IsVisible="{Binding HasPcHotspotCredentials}">
+            <TextBlock Text="{Binding PcHotspotSsid, StringFormat='{}Wi-Fi Network: {0}'}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding PcHotspotPassphrase, StringFormat='{}Password: {0}'}"
+                       FontFamily="{DynamicResource FontFamilyMonospace}" FontWeight="SemiBold" />
+          </StackPanel>
+          <WrapPanel>
+            <Button Content="{Binding PcHotspotButtonText}" Command="{Binding TogglePcHotspotCommand}"
+                    Classes="secondary" Margin="0,0,8,0"
+                    AutomationProperties.Name="Toggle offline PC Wi-Fi hotspot" />
+            <Button x:Name="CopyHotspotLinkButton" Content="Copy hotspot link" Classes="secondary"
+                    IsVisible="{Binding IsPcHotspotActive}" />
+          </WrapPanel>
+        </StackPanel>
+      </Border>
+
     </StackPanel>
   </ScrollViewer>
 

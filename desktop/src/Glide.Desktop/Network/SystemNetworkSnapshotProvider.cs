@@ -82,7 +82,8 @@ public sealed class SystemNetworkSnapshotProvider : IDesktopNetworkSnapshotProvi
                     InterfaceType: adapter.NetworkInterfaceType,
                     OperationalStatus: adapter.OperationalStatus,
                     UnicastAddresses: unicast,
-                    GatewayAddresses: gateways));
+                    GatewayAddresses: gateways,
+                    Description: adapter.Description ?? string.Empty));
             }
 
             return list;

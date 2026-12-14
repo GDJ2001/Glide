@@ -13,6 +13,9 @@ public partial class ReceivePage : UserControl
 
         var copyLinkBtn = this.FindControl<Button>("CopyLinkButton");
         if (copyLinkBtn != null) copyLinkBtn.Click += OnCopyLinkClicked;
+
+        var copyHotspotBtn = this.FindControl<Button>("CopyHotspotLinkButton");
+        if (copyHotspotBtn != null) copyHotspotBtn.Click += OnCopyHotspotClicked;
     }
 
     private async void OnCopyLinkClicked(object? sender, RoutedEventArgs e)
@@ -23,5 +26,15 @@ public partial class ReceivePage : UserControl
 
         await topLevel.Clipboard.SetTextAsync(vm.CurrentInvitationUri);
         vm.StatusMessage = "One-time receiving link copied to clipboard. It expires after two minutes.";
+    }
+
+    private async void OnCopyHotspotClicked(object? sender, RoutedEventArgs e)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel?.Clipboard == null) return;
+        if (DataContext is not LinuxMainViewModel vm || !vm.IsPcHotspotActive) return;
+
+        await topLevel.Clipboard.SetTextAsync(vm.BuildPcHotspotClipboardPayload());
+        vm.StatusMessage = "Hotspot credentials copied to clipboard.";
     }
 }

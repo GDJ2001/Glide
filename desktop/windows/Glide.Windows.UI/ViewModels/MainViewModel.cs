@@ -11,12 +11,14 @@ using Glide.Core.Pairing;
 using Glide.Core.Security;
 using Glide.Core.Storage;
 using Glide.Desktop;
+using Glide.Desktop.Network;
 using Glide.Desktop.Pairing;
 using Glide.Desktop.Services;
 using Glide.Transport.Framing;
 using Glide.Transport.Discovery;
 using Glide.Transport.Sockets;
 using Glide.Windows.UI.Common;
+using Glide.Windows.UI.Services;
 using Microsoft.Win32;
 
 namespace Glide.Windows.UI.ViewModels;
@@ -24,7 +26,7 @@ namespace Glide.Windows.UI.ViewModels;
 public enum SendMethodChoice { None, QuickQr, Nearby, Trusted }
 public enum PairDirectionChoice { UseInvitation, ShowThisPcQr }
 
-public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
+public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction, IDisposable
 {
     private string _currentTab = "Send";
     private readonly WindowsUiPreferencesStore _uiPreferences = new();
@@ -67,6 +69,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     private readonly MdnsDiscoveryService _mdnsService = new();
     private readonly DesktopInvitationManager _pairInvitationManager = new();
     private readonly DesktopPairingCoordinator _pairing;
+    private readonly IDesktopHotspotService _hotspotService = new WindowsHotspotService();
+    private bool _isPcHotspotActive;
+    private bool _isPcHotspotBusy;
+    private string _pcHotspotSsid = "";
+    private string _pcHotspotPassphrase = "";
+    private string _pcHotspotStatusText = "Start an offline Wi-Fi hotspot so phones or another laptop can connect without a router or Ethernet.";
+    private int _disposed;
     private string _pairPin = "";
     private string _pairAddress = "";
     private string _pairOnlyLink = "";
@@ -182,6 +191,60 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     public RelayCommand PairRecoveryCommand { get; }
     public RelayCommand ApprovePairCommand { get; }
     public RelayCommand DeclinePairCommand { get; }
+    public RelayCommand TogglePcHotspotCommand { get; }
+    public RelayCommand CopyPcHotspotCredentialsCommand { get; }
+
+    public bool IsPcHotspotActive
+    {
+        get => _isPcHotspotActive;
+        private set
+        {
+            if (SetProperty(ref _isPcHotspotActive, value))
+            {
+                OnPropertyChanged(nameof(PcHotspotButtonText));
+                OnPropertyChanged(nameof(HasPcHotspotCredentials));
+            }
+        }
+    }
+
+    public bool IsPcHotspotBusy
+    {
+        get => _isPcHotspotBusy;
+        private set
+        {
+            if (SetProperty(ref _isPcHotspotBusy, value))
+            {
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+
+    public string PcHotspotSsid
+    {
+        get => _pcHotspotSsid;
+        private set => SetProperty(ref _pcHotspotSsid, value);
+    }
+
+    public string PcHotspotPassphrase
+    {
+        get => _pcHotspotPassphrase;
+        private set
+        {
+            if (SetProperty(ref _pcHotspotPassphrase, value))
+            {
+                OnPropertyChanged(nameof(HasPcHotspotCredentials));
+            }
+        }
+    }
+
+    public string PcHotspotStatusText
+    {
+        get => _pcHotspotStatusText;
+        private set => SetProperty(ref _pcHotspotStatusText, value);
+    }
+
+    public string PcHotspotButtonText => IsPcHotspotActive ? "Stop PC Hotspot" : "Start PC Hotspot";
+    public bool HasPcHotspotCredentials => IsPcHotspotActive && !string.IsNullOrWhiteSpace(PcHotspotPassphrase);
 
     public MainViewModel()
     {
@@ -306,6 +369,22 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             OnPropertyChanged(nameof(HasPairDiagnostic));
         });
         _pairing.PeerPaired += _ => RefreshTrustedDevices();
+        TogglePcHotspotCommand = new RelayCommand(() => _ = TogglePcHotspotAsync(), () => !IsPcHotspotBusy);
+        CopyPcHotspotCredentialsCommand = new RelayCommand(() =>
+        {
+            if (!IsPcHotspotActive) return;
+            string payload = !string.IsNullOrWhiteSpace(PcHotspotSsid) &&
+                             !string.IsNullOrWhiteSpace(PcHotspotPassphrase) &&
+                             _activeInvitation != null
+                ? HotspotInvitationCodec.Encode(new HotspotInvitation(
+                    PcHotspotSsid,
+                    PcHotspotPassphrase,
+                    _activeInvitation,
+                    _hostedSendRequest != null ? HotspotInvitationCodec.RoleSender : HotspotInvitationCodec.RoleReceiver))
+                : $"SSID: {PcHotspotSsid}\nPassword: {PcHotspotPassphrase}";
+            Clipboard.SetText(payload);
+            StatusMessage = "Hotspot credentials copied to clipboard.";
+        }, () => IsPcHotspotActive);
         _pairInvitationManager.SnapshotProvider.NetworkAddressChanged += (_, _) =>
         {
             _mdnsService.NotifyNetworkInterfacesChanged();
@@ -1094,11 +1173,11 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     {
         try
         {
-            var ips = Dns.GetHostAddresses(Dns.GetHostName())
-                .Where(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                .Select(ip => ip.ToString())
-                .ToList();
-            LocalIpText = ips.Count > 0 ? string.Join(", ", ips) : "127.0.0.1";
+            var readiness = DesktopInvitationManager.EvaluateReadiness(
+                SystemNetworkSnapshotProvider.Instance.GetSnapshot());
+            LocalIpText = readiness.CandidateAddresses.Count > 0
+                ? string.Join(", ", readiness.CandidateAddresses)
+                : "127.0.0.1";
         }
         catch
         {
@@ -1117,6 +1196,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             }
 
             string candidate = Clipboard.GetText().Trim();
+            if (candidate.StartsWith(HotspotInvitationCodec.Prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = HotspotInvitationCodec.Decode(candidate);
+                invitationUri = candidate;
+                return true;
+            }
             if (!candidate.StartsWith("glide://pair/", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -1233,6 +1318,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
     {
         try
         {
+            if (invitationUri.StartsWith(HotspotInvitationCodec.Prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                HotspotInvitation hotspot = HotspotInvitationCodec.Decode(invitationUri);
+                _ = ExecuteJoinHotspotInvitationAsync(hotspot);
+                return false;
+            }
+
             LanInvitation invitation = InvitationCodec.Decode(invitationUri);
             if (invitation.IsExpired())
             {
@@ -2327,61 +2419,10 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
             DateTimeOffset.UtcNow
                 .ToUnixTimeSeconds() + 120;
 
-        var preferredLanIps = new List<string>();
-        try
-        {
-            var candidateInterfaces = System.Net.NetworkInformation.NetworkInterface
-                .GetAllNetworkInterfaces()
-                .Where(ni =>
-                    ni.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
-                    ni.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback &&
-                    ni.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Tunnel &&
-                    !ni.Name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Name.Contains("WSL", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("TAP-", StringComparison.OrdinalIgnoreCase))
-                .Select(ni =>
-                {
-                    var props = ni.GetIPProperties();
-                    bool isUsbPeerLink =
-                        ni.Description.Contains("Android", StringComparison.OrdinalIgnoreCase) ||
-                        ni.Description.Contains("RNDIS", StringComparison.OrdinalIgnoreCase) ||
-                        ni.Description.Contains("UsbNcm", StringComparison.OrdinalIgnoreCase);
-                    bool hasGateway = props.GatewayAddresses.Any(g =>
-                        g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
-                        !IPAddress.Any.Equals(g.Address));
-                    var ipv4s = props.UnicastAddresses
-                        .Where(ua =>
-                            ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
-                            !IPAddress.IsLoopback(ua.Address))
-                        .Select(ua => ua.Address.ToString())
-                        .Where(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal))
-                        .ToList();
-                    return new { Interface = ni, IsUsbPeerLink = isUsbPeerLink, HasGateway = hasGateway, Ips = ipv4s };
-                })
-                .Where(x => x.Ips.Count > 0)
-                .OrderByDescending(x => x.IsUsbPeerLink)
-                .ThenByDescending(x => x.HasGateway)
-                .ThenBy(x => x.Interface.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211 ? 0 : 1)
-                .ToList();
-
-            foreach (var item in candidateInterfaces)
-            {
-                foreach (var ip in item.Ips)
-                {
-                    if (!preferredLanIps.Contains(ip, StringComparer.Ordinal))
-                    {
-                        preferredLanIps.Add(ip);
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Fallback to Dns.GetHostAddresses below
-        }
+        List<string> preferredLanIps = DesktopInvitationManager
+            .EvaluateReadiness(SystemNetworkSnapshotProvider.Instance.GetSnapshot())
+            .CandidateAddresses
+            .ToList();
 
         if (preferredLanIps.Count == 0)
         {
@@ -2515,6 +2556,105 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction
         {
             StatusMessage = $"Could not open folder: {ex.Message}";
         }
+    }
+
+    private async Task TogglePcHotspotAsync()
+    {
+        if (IsPcHotspotBusy) return;
+        IsPcHotspotBusy = true;
+        try
+        {
+            if (IsPcHotspotActive)
+            {
+                await _hotspotService.StopHostAsync();
+                IsPcHotspotActive = false;
+                PcHotspotSsid = "";
+                PcHotspotPassphrase = "";
+                PcHotspotStatusText = "PC Hotspot stopped.";
+                _mdnsService.NotifyNetworkInterfacesChanged();
+                RefreshNetworkInfo();
+                if (IsListening) RefreshReceiverInvitation();
+                return;
+            }
+
+            PcHotspotStatusText = "Starting offline PC Wi-Fi Hotspot...";
+            DesktopHotspotHostInfo info = await _hotspotService.StartHostAsync();
+            PcHotspotSsid = info.Ssid;
+            PcHotspotPassphrase = info.Passphrase;
+            IsPcHotspotActive = true;
+            PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
+                ? $"Hotspot '{info.Ssid}' active. Waiting for client connection."
+                : $"Hotspot '{info.Ssid}' active on {info.LocalIpAddress}.";
+            _mdnsService.NotifyNetworkInterfacesChanged();
+            RefreshNetworkInfo();
+            if (!IsListening)
+            {
+                await ToggleListenerAsync();
+            }
+            else
+            {
+                RefreshReceiverInvitation();
+            }
+        }
+        catch (Exception ex)
+        {
+            IsPcHotspotActive = false;
+            PcHotspotStatusText = $"Could not start PC Hotspot: {ex.Message}";
+            StatusMessage = PcHotspotStatusText;
+        }
+        finally
+        {
+            IsPcHotspotBusy = false;
+        }
+    }
+
+    private async Task ExecuteJoinHotspotInvitationAsync(HotspotInvitation hotspot)
+    {
+        IsPairModalVisible = false;
+        PairInputUri = "";
+        StatusMessage = $"Connecting to hotspot {hotspot.Ssid}...";
+        DesktopHotspotJoinResult joinResult = await _hotspotService.JoinHotspotAsync(
+            hotspot.Ssid, hotspot.Passphrase, hotspot.Security);
+        if (!joinResult.Succeeded)
+        {
+            StatusMessage = joinResult.Message;
+            MessageBox.Show(
+                $"{joinResult.Message}\n\nNetwork SSID: {hotspot.Ssid}\nPassword: {hotspot.Passphrase}",
+                "Hotspot connection",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        _mdnsService.NotifyNetworkInterfacesChanged();
+        RefreshNetworkInfo();
+        _pairedInvitation = hotspot.Pairing;
+        if (string.Equals(hotspot.HostRole, HotspotInvitationCodec.RoleSender, StringComparison.Ordinal))
+        {
+            await ExecuteReceiveFromInvitationSafelyAsync(hotspot.Pairing);
+        }
+        else if (SelectedFiles.Count > 0)
+        {
+            CurrentTab = "Send";
+            SelectSendMethod(SendMethodChoice.Nearby);
+            NotifySendState();
+            StatusMessage = $"Joined {hotspot.Ssid}. Click Send to transfer files.";
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _activeTransferCts?.Cancel();
+        _activeTransferCts?.Dispose();
+        _invitationRotationCts?.Cancel();
+        _invitationRotationCts?.Dispose();
+        _prewarmCts?.Cancel();
+        _prewarmCts?.Dispose();
+        _pairing.Dispose();
+        _mdnsService.Dispose();
+        _listener?.Dispose();
+        _hotspotService.Dispose();
     }
 
 }

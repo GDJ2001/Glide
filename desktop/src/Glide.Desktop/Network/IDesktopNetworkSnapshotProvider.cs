@@ -25,7 +25,8 @@ public sealed record DesktopNetworkInterface(
     NetworkInterfaceType InterfaceType,
     OperationalStatus OperationalStatus,
     IReadOnlyList<DesktopUnicastAddress> UnicastAddresses,
-    IReadOnlyList<IPAddress> GatewayAddresses);
+    IReadOnlyList<IPAddress> GatewayAddresses,
+    string Description = "");
 
 public sealed record DesktopUnicastAddress(
     IPAddress Address,

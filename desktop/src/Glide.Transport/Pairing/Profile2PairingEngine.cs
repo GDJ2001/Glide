@@ -320,18 +320,40 @@ public static class Profile2PairingEngine
 
         TimeSpan authDeadline = machineAuthTimeout ?? DefaultMachineAuthTimeout;
         TimeSpan approvalDeadline = humanApprovalTimeout ?? DefaultHumanApprovalTimeout;
-        LanEndpoint endpoint = invitation.Endpoints[0];
+        IReadOnlyList<LanEndpoint> orderedEndpoints = LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints);
+        LanEndpoint endpoint = orderedEndpoints[0];
         TlsSocketConnection? connection = null;
         try
         {
             var client = new TlsSocketClient();
-            connection = await client.ConnectAsync(
-                endpoint.Address,
-                endpoint.Port,
-                expectedSpkiSha256: invitation.SpkiSha256,
-                cancellationToken,
-                tcpConnectTimeout,
-                tlsHandshakeTimeout).ConfigureAwait(false);
+            Exception? lastConnectException = null;
+            foreach (LanEndpoint candidateEndpoint in orderedEndpoints)
+            {
+                try
+                {
+                    connection = await client.ConnectAsync(
+                        candidateEndpoint.Address,
+                        candidateEndpoint.Port,
+                        expectedSpkiSha256: invitation.SpkiSha256,
+                        cancellationToken,
+                        tcpConnectTimeout,
+                        tlsHandshakeTimeout).ConfigureAwait(false);
+                    endpoint = candidateEndpoint;
+                    break;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastConnectException = ex;
+                }
+            }
+            if (connection == null)
+            {
+                throw lastConnectException ?? new InvalidOperationException("Unable to reach device.");
+            }
 
             Stream stream = connection.TransportStream;
             await LanSessionPreambleInspector.WriteGld2PreambleAsync(stream, cancellationToken).ConfigureAwait(false);

@@ -170,7 +170,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
             IReadOnlyList<LanEndpoint> endpointsToTry = !string.IsNullOrWhiteSpace(request.Host)
                 ? new[] { new LanEndpoint(request.Host, request.Port > 0 ? request.Port : invitation.Endpoints.FirstOrDefault()?.Port ?? 42424) }
-                : invitation.Endpoints;
+                : LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints);
 
             long connectStart = Stopwatch.GetTimestamp();
             foreach (LanEndpoint endpoint in endpointsToTry)
@@ -313,7 +313,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             var timingContext = new DesktopAttemptTimingContext { PairingMode = "qr-v1" };
             long connectStart = Stopwatch.GetTimestamp();
 
-            foreach (LanEndpoint endpoint in invitation.Endpoints)
+            foreach (LanEndpoint endpoint in LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints))
             {
                 string host = endpoint.Address;
                 int port = endpoint.Port;

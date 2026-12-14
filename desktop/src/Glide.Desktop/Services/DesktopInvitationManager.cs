@@ -59,6 +59,8 @@ public sealed class DesktopInvitationManager
                 !IPAddress.IsLoopback(g) &&
                 !g.Equals(IPAddress.Any));
 
+            bool isHotspotAdapter = IsHotspotAdapter(iface);
+            bool isHypervisorVirtual = !isHotspotAdapter && IsHypervisorVirtualAdapter(iface);
             bool hasVirtualBoxNatGateway = iface.GatewayAddresses.Any(IsVirtualBoxNatGateway);
 
             foreach (var unicast in iface.UnicastAddresses)
@@ -75,23 +77,25 @@ public sealed class DesktopInvitationManager
 
                 if (IsVirtualBoxNatSubnet(ip) && hasVirtualBoxNatGateway)
                 {
-                    natCandidates.Add(new CandidateEndpoint(ip, hasIpv4Gateway, iface.InterfaceType));
+                    natCandidates.Add(new CandidateEndpoint(ip, hasIpv4Gateway, iface.InterfaceType, isHotspotAdapter, isHypervisorVirtual));
                 }
                 else
                 {
-                    validLanCandidates.Add(new CandidateEndpoint(ip, hasIpv4Gateway, iface.InterfaceType));
+                    validLanCandidates.Add(new CandidateEndpoint(ip, hasIpv4Gateway, iface.InterfaceType, isHotspotAdapter, isHypervisorVirtual));
                 }
             }
         }
 
-        // If LAN candidates coexist with NAT candidates, omit NAT and prefer LAN with gateway
+        // If LAN candidates coexist with NAT candidates, omit NAT and prefer real/Hotspot LAN over virtual switches
         if (validLanCandidates.Count > 0)
         {
             var orderedAddresses = validLanCandidates
-                .OrderBy(c => c.HasGateway ? 0 : 1)
-                .ThenBy(c => c.InterfaceType == NetworkInterfaceType.Wireless80211 ? 0 :
-                             c.InterfaceType == NetworkInterfaceType.Ethernet ? 1 : 2)
-                .Select(c => c.Address.ToString())
+                .OrderBy(static c => c.IsHypervisorVirtual ? 1 : 0)
+                .ThenBy(static c => (c.HasGateway || c.IsHotspotAdapter) ? 0 : 1)
+                .ThenBy(static c => c.IsHotspotAdapter ? 0 :
+                                    c.InterfaceType == NetworkInterfaceType.Wireless80211 ? 1 :
+                                    c.InterfaceType == NetworkInterfaceType.Ethernet ? 2 : 3)
+                .Select(static c => c.Address.ToString())
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
 
@@ -265,8 +269,27 @@ public sealed class DesktopInvitationManager
         return ip.TryWriteBytes(bytes, out _) && bytes[0] == 10 && bytes[1] == 0 && bytes[2] == 2 && bytes[3] == 2;
     }
 
+    private static bool IsHotspotAdapter(DesktopNetworkInterface iface) =>
+        iface.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("Hosted Network", StringComparison.OrdinalIgnoreCase) ||
+        iface.Name.StartsWith("ap", StringComparison.OrdinalIgnoreCase) ||
+        iface.Name.Contains("hotspot", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsHypervisorVirtualAdapter(DesktopNetworkInterface iface) =>
+        iface.Name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) ||
+        iface.Name.Contains("WSL", StringComparison.OrdinalIgnoreCase) ||
+        iface.Name.Contains("Docker", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("TAP-", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+        iface.Description.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase);
+
     private sealed record CandidateEndpoint(
         IPAddress Address,
         bool HasGateway,
-        NetworkInterfaceType InterfaceType);
+        NetworkInterfaceType InterfaceType,
+        bool IsHotspotAdapter,
+        bool IsHypervisorVirtual);
 }

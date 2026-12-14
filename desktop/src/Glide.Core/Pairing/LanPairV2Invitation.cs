@@ -191,4 +191,5 @@ public abstract record ParsedGlideInvitation
 
     public sealed record TransferV1(LanInvitation Invitation) : ParsedGlideInvitation;
     public sealed record PairOnlyV2(LanPairV2Invitation Invitation) : ParsedGlideInvitation;
+    public sealed record HotspotV1(HotspotInvitation Invitation) : ParsedGlideInvitation;
 }

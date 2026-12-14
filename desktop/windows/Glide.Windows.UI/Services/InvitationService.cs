@@ -1,7 +1,7 @@
-using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using Glide.Core.Pairing;
+using Glide.Desktop.Network;
+using Glide.Desktop.Services;
 using Glide.Transport.Sockets;
 
 namespace Glide.Windows.UI.Services;
@@ -44,12 +44,10 @@ public sealed class InvitationService
         string spkiSha256 = Convert.ToHexString(spkiHashBytes).ToLowerInvariant();
         long expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 120;
 
-        var localIps = Dns.GetHostAddresses(Dns.GetHostName())
-            .Where(ip => ip.AddressFamily == AddressFamily.InterNetwork)
-            .Select(ip => ip.ToString())
-            .ToList();
+        var readiness = DesktopInvitationManager.EvaluateReadiness(
+            SystemNetworkSnapshotProvider.Instance.GetSnapshot());
 
-        var endpoints = localIps
+        var endpoints = readiness.CandidateAddresses
             .Select(ip => new LanEndpoint(ip, listeningPort))
             .Take(LanInvitation.MaxEndpoints)
             .ToList();
