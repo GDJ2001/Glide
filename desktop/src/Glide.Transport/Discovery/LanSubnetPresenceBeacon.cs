@@ -175,17 +175,45 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<DiscoveredPeer>> ProbeOnceAsync(
+    public Task<IReadOnlyList<DiscoveredPeer>> ProbeOnceAsync(
+        TimeSpan? timeout = null,
+        int? targetPortOverride = null,
+        CancellationToken cancellationToken = default) =>
+        ProbeInternalAsync(
+            localInterfaceFilter: null,
+            timeout: timeout,
+            targetPortOverride: targetPortOverride,
+            cancellationToken: cancellationToken);
+
+    public Task<IReadOnlyList<DiscoveredPeer>> ProbeSubnetAsync(
+        IPAddress localInterfaceAddress,
         TimeSpan? timeout = null,
         int? targetPortOverride = null,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(localInterfaceAddress);
+        return ProbeInternalAsync(
+            localInterfaceFilter: localInterfaceAddress,
+            timeout: timeout,
+            targetPortOverride: targetPortOverride,
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<DiscoveredPeer>> ProbeInternalAsync(
+        IPAddress? localInterfaceFilter,
+        TimeSpan? timeout,
+        int? targetPortOverride,
+        CancellationToken cancellationToken)
+    {
         if (Volatile.Read(ref _disposed)) return Array.Empty<DiscoveredPeer>();
 
-        List<LocalSubnetInfo> localSubnets = CollectLocalSubnets();
-        HashSet<IPAddress> ownAddresses = localSubnets.Select(static s => s.Address).ToHashSet();
-        List<IPAddress> targets = CollectProbeTargets(localSubnets, ownAddresses);
-        if (targets.Count == 0)
+        List<LocalSubnetInfo> allSubnets = CollectLocalSubnets();
+        HashSet<IPAddress> ownAddresses = allSubnets.Select(static s => s.Address).ToHashSet();
+        List<LocalSubnetInfo> localSubnets = localInterfaceFilter == null
+            ? allSubnets
+            : allSubnets.Where(s => s.Address.Equals(localInterfaceFilter) || s.Matches(localInterfaceFilter)).ToList();
+
+        if (localSubnets.Count == 0)
         {
             return Array.Empty<DiscoveredPeer>();
         }
@@ -196,34 +224,157 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
             return Array.Empty<DiscoveredPeer>();
         }
 
-        TimeSpan effectiveTimeout = timeout ?? DefaultProbeTimeout;
-        var discovered = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<IPAddress> arpNeighbors = _allowLoopbackForTesting
+            ? Array.Empty<IPAddress>()
+            : ReadOsArpNeighbors();
 
-        using var probeClient = new UdpClient(AddressFamily.InterNetwork);
-        probeClient.EnableBroadcast = true;
-        probeClient.Client.Bind(new IPEndPoint(
-            _allowLoopbackForTesting ? IPAddress.Loopback : IPAddress.Any,
-            0));
+        var socketEntries = new List<(UdpClient Client, List<IPAddress> Targets)>();
+        Task<UdpReceiveResult>?[]? activeReceives = null;
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-        long startedMs = Environment.TickCount64;
-        long deadlineMs = startedMs + Math.Max(150L, (long)effectiveTimeout.TotalMilliseconds);
-        long nextSendMs = 0;
-
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            long nowMs = Environment.TickCount64;
-            if (nowMs >= deadlineMs) break;
-
-            if (nowMs >= nextSendMs)
+            if (_allowLoopbackForTesting)
             {
-                foreach (IPAddress target in targets)
+                var loopbackTargets = new List<IPAddress> { IPAddress.Loopback };
+                var client = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
+                client.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                socketEntries.Add((client, loopbackTargets));
+            }
+            else
+            {
+                foreach (LocalSubnetInfo subnet in localSubnets)
                 {
+                    List<IPAddress> subnetTargets = CollectProbeTargetsForSubnet(subnet, ownAddresses, arpNeighbors);
+                    if (subnetTargets.Count == 0) continue;
+
+                    UdpClient? boundClient = null;
                     try
                     {
-                        await probeClient.SendAsync(
-                            QueryBytes,
-                            new IPEndPoint(target, targetPort),
-                            cancellationToken).ConfigureAwait(false);
+                        boundClient = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
+                        boundClient.Client.Bind(new IPEndPoint(subnet.Address, 0));
+                        socketEntries.Add((boundClient, subnetTargets));
+                        boundClient = null;
+                    }
+                    catch
+                    {
+                        boundClient?.Dispose();
+                    }
+                }
+
+                if (socketEntries.Count == 0)
+                {
+                    List<IPAddress> mergedTargets = CollectProbeTargets(localSubnets, ownAddresses, arpNeighbors);
+                    if (mergedTargets.Count > 0)
+                    {
+                        var fallbackClient = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
+                        fallbackClient.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+                        socketEntries.Add((fallbackClient, mergedTargets));
+                    }
+                }
+            }
+
+            if (socketEntries.Count == 0)
+            {
+                return Array.Empty<DiscoveredPeer>();
+            }
+
+            TimeSpan effectiveTimeout = timeout ?? DefaultProbeTimeout;
+            var discovered = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+
+            long startedMs = Environment.TickCount64;
+            long deadlineMs = startedMs + Math.Max(150L, (long)effectiveTimeout.TotalMilliseconds);
+            long nextSendMs = 0;
+
+            activeReceives = new Task<UdpReceiveResult>?[socketEntries.Count];
+
+            while (!probeCts.IsCancellationRequested)
+            {
+                long nowMs = Environment.TickCount64;
+                if (nowMs >= deadlineMs) break;
+
+                if (nowMs >= nextSendMs)
+                {
+                    foreach ((UdpClient client, List<IPAddress> targets) in socketEntries)
+                    {
+                        foreach (IPAddress target in targets)
+                        {
+                            try
+                            {
+                                await client.SendAsync(
+                                    QueryBytes,
+                                    new IPEndPoint(target, targetPort),
+                                    probeCts.Token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                // Individual interface / broadcast target may be unreachable.
+                            }
+                        }
+                    }
+
+                    nextSendMs = nowMs + (long)RetryInterval.TotalMilliseconds;
+                }
+
+                long remainingMs = deadlineMs - Environment.TickCount64;
+                if (remainingMs <= 0) break;
+
+                long waitSliceMs = discovered.Count > 0 &&
+                    Environment.TickCount64 - startedMs >= (long)EarlyCollectMin.TotalMilliseconds
+                    ? Math.Min(100L, remainingMs)
+                    : Math.Min(150L, remainingMs);
+
+                var tasksToWait = new List<Task>(socketEntries.Count + 1);
+                for (int i = 0; i < socketEntries.Count; i++)
+                {
+                    activeReceives[i] ??= socketEntries[i].Client.ReceiveAsync(probeCts.Token).AsTask();
+                    tasksToWait.Add(activeReceives[i]!);
+                }
+                Task delayTask = Task.Delay(TimeSpan.FromMilliseconds(waitSliceMs), probeCts.Token);
+                tasksToWait.Add(delayTask);
+
+                Task completed;
+                try
+                {
+                    completed = await Task.WhenAny(tasksToWait).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (ReferenceEquals(completed, delayTask))
+                {
+                    if (discovered.Count > 0 &&
+                        Environment.TickCount64 - startedMs >= (long)EarlyCollectMin.TotalMilliseconds)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                for (int i = 0; i < activeReceives.Length; i++)
+                {
+                    Task<UdpReceiveResult>? rxTask = activeReceives[i];
+                    if (rxTask == null || !rxTask.IsCompleted) continue;
+
+                    activeReceives[i] = null;
+                    try
+                    {
+                        UdpReceiveResult result = await rxTask.ConfigureAwait(false);
+                        if (IsValidPeerAddress(result.RemoteEndPoint.Address, ownAddresses, localSubnets) &&
+                            TryDecodeResponse(
+                                result.Buffer,
+                                result.RemoteEndPoint.Address,
+                                out DiscoveredPeer? peer) &&
+                            peer != null)
+                        {
+                            discovered[$"{peer.Host}:{peer.Port}"] = peer;
+                        }
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -231,56 +382,31 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
                     }
                     catch
                     {
-                        // Individual interface / broadcast target may be unreachable.
+                        // Ignore malformed or transient socket errors while collecting replies.
                     }
                 }
-
-                nextSendMs = nowMs + (long)RetryInterval.TotalMilliseconds;
             }
 
-            long remainingMs = deadlineMs - Environment.TickCount64;
-            if (remainingMs <= 0) break;
-
-            long waitSliceMs = discovered.Count > 0 &&
-                Environment.TickCount64 - startedMs >= (long)EarlyCollectMin.TotalMilliseconds
-                ? Math.Min(100L, remainingMs)
-                : Math.Min(150L, remainingMs);
-
-            using var sliceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            sliceCts.CancelAfter(TimeSpan.FromMilliseconds(waitSliceMs));
-
-            try
+            return discovered.Values.ToList();
+        }
+        finally
+        {
+            probeCts.Cancel();
+            foreach ((UdpClient client, _) in socketEntries)
             {
-                UdpReceiveResult result = await probeClient.ReceiveAsync(sliceCts.Token).ConfigureAwait(false);
-                if (IsValidPeerAddress(result.RemoteEndPoint.Address, ownAddresses, localSubnets) &&
-                    TryDecodeResponse(
-                        result.Buffer,
-                        result.RemoteEndPoint.Address,
-                        out DiscoveredPeer? peer) &&
-                    peer != null)
+                try { client.Dispose(); } catch { }
+            }
+            if (activeReceives != null)
+            {
+                foreach (Task<UdpReceiveResult>? rx in activeReceives)
                 {
-                    discovered[$"{peer.Host}:{peer.Port}"] = peer;
+                    if (rx is not null)
+                    {
+                        _ = rx.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    }
                 }
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                if (discovered.Count > 0 &&
-                    Environment.TickCount64 - startedMs >= (long)EarlyCollectMin.TotalMilliseconds)
-                {
-                    break;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch
-            {
-                // Ignore malformed or transient socket errors while collecting replies.
             }
         }
-
-        return discovered.Values.ToList();
     }
 
     public static byte[] EncodeResponse(
@@ -565,51 +691,59 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
         return list;
     }
 
-    private List<IPAddress> CollectProbeTargets(
+    private static List<IPAddress> CollectProbeTargets(
         List<LocalSubnetInfo> localSubnets,
-        HashSet<IPAddress> ownAddresses)
+        HashSet<IPAddress> ownAddresses,
+        IReadOnlyList<IPAddress> arpNeighbors)
     {
         var targets = new HashSet<IPAddress>();
-        if (_allowLoopbackForTesting)
-        {
-            targets.Add(IPAddress.Loopback);
-            return targets.ToList();
-        }
-
         foreach (LocalSubnetInfo subnet in localSubnets)
         {
-            foreach (IPAddress gw in subnet.Gateways)
+            foreach (IPAddress target in CollectProbeTargetsForSubnet(subnet, ownAddresses, arpNeighbors))
             {
-                if (!ownAddresses.Contains(gw))
-                {
-                    targets.Add(gw);
-                }
+                targets.Add(target);
             }
+        }
+        return targets.ToList();
+    }
 
-            if (subnet.PrefixLength is >= 16 and <= 30)
+    private static List<IPAddress> CollectProbeTargetsForSubnet(
+        LocalSubnetInfo subnet,
+        HashSet<IPAddress> ownAddresses,
+        IReadOnlyList<IPAddress> arpNeighbors)
+    {
+        var targets = new HashSet<IPAddress>();
+
+        foreach (IPAddress gw in subnet.Gateways)
+        {
+            if (!ownAddresses.Contains(gw))
             {
-                uint ip = ToUInt32(subnet.Address);
-                uint mask = ToUInt32(subnet.Mask);
-                uint broadcast = ip | ~mask;
-                IPAddress bcastAddr = FromUInt32(broadcast);
-                if (!ownAddresses.Contains(bcastAddr))
-                {
-                    targets.Add(bcastAddr);
-                }
-
-                uint dotOne = (ip & mask) | 1u;
-                IPAddress dotOneAddr = FromUInt32(dotOne);
-                if (!ownAddresses.Contains(dotOneAddr))
-                {
-                    targets.Add(dotOneAddr);
-                }
+                targets.Add(gw);
             }
         }
 
-        foreach (IPAddress neighbor in ReadOsArpNeighbors())
+        if (subnet.PrefixLength is >= 16 and <= 30)
         {
-            if (!ownAddresses.Contains(neighbor) &&
-                localSubnets.Any(s => s.Matches(neighbor)))
+            uint ip = ToUInt32(subnet.Address);
+            uint mask = ToUInt32(subnet.Mask);
+            uint broadcast = ip | ~mask;
+            IPAddress bcastAddr = FromUInt32(broadcast);
+            if (!ownAddresses.Contains(bcastAddr))
+            {
+                targets.Add(bcastAddr);
+            }
+
+            uint dotOne = (ip & mask) | 1u;
+            IPAddress dotOneAddr = FromUInt32(dotOne);
+            if (!ownAddresses.Contains(dotOneAddr))
+            {
+                targets.Add(dotOneAddr);
+            }
+        }
+
+        foreach (IPAddress neighbor in arpNeighbors)
+        {
+            if (!ownAddresses.Contains(neighbor) && subnet.Matches(neighbor))
             {
                 targets.Add(neighbor);
             }

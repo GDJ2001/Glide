@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using Avalonia;
 using Avalonia.Threading;
 using Avalonia.Media.Imaging;
@@ -123,6 +124,16 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     private readonly DesktopInvitationManager _invitationManager;
     private readonly DesktopPairingCoordinator _pairing;
     private readonly IDesktopHotspotService _hotspotService = new LinuxHotspotService();
+    private readonly DesktopHotspotDiscoveryService _hotspotDiscovery;
+    private readonly DesktopDirectBridgeService _directBridge;
+    private HotspotDiscoverySnapshot _hotspotDiscoverySnapshot = HotspotDiscoverySnapshot.Initial;
+    private DirectBridgeSnapshot _directBridgeSnapshot = DirectBridgeSnapshot.Initial;
+    private bool _showAllWifiHotspots;
+    private bool _isHotspotDiscoveryExpanded;
+    private bool _showManualHotspotFallback;
+    private bool _showHostManualCredentials;
+    private LinuxDiscoveredHotspotViewModel? _selectedHotspotForJoin;
+    private string _hotspotJoinPassphrase = "";
     private bool _isPcHotspotActive;
     private bool _isPcHotspotBusy;
     private string _pcHotspotSsid = "";
@@ -144,6 +155,9 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public ObservableCollection<LinuxHistoryItemViewModel> HistoryItems => History.Items;
     public ObservableCollection<DesktopTrustedPeer> TrustedPeers { get; } = [];
     public ObservableCollection<LinuxSavedDeviceRow> SavedDeviceRows { get; } = [];
+    public ObservableCollection<LinuxDiscoveredHotspotViewModel> VisibleHotspots { get; } = [];
+    public ObservableCollection<LinuxHotspotPeerRowViewModel> HotspotPeers { get; } = [];
+    public ObservableCollection<LinuxDirectBridgeCandidateViewModel> DirectBridgeCandidates { get; } = [];
 
     private LinuxDiscoveredPeerViewModel? _selectedPeer;
     private DesktopTrustedPeer? _selectedTrustedPeer;
@@ -647,6 +661,110 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public RelayCommand OpenSettingsRecoveryCommand { get; }
     public AsyncRelayCommand ExportDiagnosticsCommand { get; }
     public AsyncRelayCommand TogglePcHotspotCommand { get; }
+    public AsyncRelayCommand ScanHotspotsCommand { get; }
+    public RelayCommand OpenHotspotDiscoveryCommand { get; }
+    public AsyncRelayCommand SelectHotspotToJoinCommand { get; }
+    public AsyncRelayCommand ConfirmJoinHotspotCommand { get; }
+    public RelayCommand CancelJoinHotspotCommand { get; }
+    public AsyncRelayCommand RefreshHotspotPeersCommand { get; }
+    public RelayCommand ConnectHotspotPeerCommand { get; }
+    public AsyncRelayCommand ToggleDirectBridgeHostCommand { get; }
+    public AsyncRelayCommand JoinDirectBridgeCommand { get; }
+    public AsyncRelayCommand ConnectDirectBridgeCandidateCommand { get; }
+    public AsyncRelayCommand DisconnectDirectBridgeCommand { get; }
+    public RelayCommand StartBridgePairReadyCommand { get; }
+    public RelayCommand ToggleManualHotspotFallbackCommand { get; }
+
+    public bool ShowManualHotspotFallback
+    {
+        get => _showManualHotspotFallback;
+        set
+        {
+            if (SetProperty(ref _showManualHotspotFallback, value) &&
+                value &&
+                VisibleHotspots.Count == 0 &&
+                !IsHotspotScanning)
+            {
+                IsHotspotDiscoveryExpanded = true;
+                _ = ScanHotspotsSafelyAsync();
+            }
+        }
+    }
+
+    public bool ShowHostManualCredentials
+    {
+        get => _showHostManualCredentials;
+        set => SetProperty(ref _showHostManualCredentials, value);
+    }
+
+    public bool IsDirectBridgeHosting => _directBridgeSnapshot.IsHosting;
+    public bool IsDirectBridgeBusy => _directBridgeSnapshot.IsBusy || IsPcHotspotBusy;
+    public bool IsDirectBridgeActive => _directBridgeSnapshot.IsActive;
+    public bool IsDirectBridgeClientConnected => _directBridgeSnapshot.IsActive && !_directBridgeSnapshot.IsHosting;
+    public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
+    public string DirectBridgeStatusText => _directBridgeSnapshot.StatusMessage;
+    public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop Direct Bridge" : "Host Direct Bridge";
+
+    public bool ShowAllWifiHotspots
+    {
+        get => _showAllWifiHotspots;
+        set
+        {
+            if (SetProperty(ref _showAllWifiHotspots, value))
+            {
+                RebuildVisibleHotspots();
+            }
+        }
+    }
+
+    public bool IsHotspotDiscoveryExpanded
+    {
+        get => _isHotspotDiscoveryExpanded;
+        set => SetProperty(ref _isHotspotDiscoveryExpanded, value);
+    }
+
+    public bool IsHotspotScanning => _hotspotDiscoverySnapshot.Phase == HotspotDiscoveryPhase.ScanningNetworks;
+    public bool IsHotspotJoining => _hotspotDiscoverySnapshot.Phase == HotspotDiscoveryPhase.JoiningHotspot;
+    public string HotspotDiscoveryStatusText => _hotspotDiscoverySnapshot.StatusMessage;
+
+    public LinuxDiscoveredHotspotViewModel? SelectedHotspotForJoin
+    {
+        get => _selectedHotspotForJoin;
+        private set
+        {
+            if (SetProperty(ref _selectedHotspotForJoin, value))
+            {
+                OnPropertyChanged(nameof(IsHotspotPassphrasePromptVisible));
+                ConfirmJoinHotspotCommand?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public string HotspotJoinPassphrase
+    {
+        get => _hotspotJoinPassphrase;
+        set
+        {
+            if (SetProperty(ref _hotspotJoinPassphrase, value))
+            {
+                ConfirmJoinHotspotCommand?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsHotspotPassphrasePromptVisible => SelectedHotspotForJoin is not null;
+    public bool HasVisibleHotspots => VisibleHotspots.Count > 0;
+    public bool HasHotspotPeers => HotspotPeers.Count > 0;
+    public bool HasNoHotspotPeers => HotspotPeers.Count == 0;
+    public bool HasConnectedOrHostedHotspot =>
+        IsPcHotspotActive ||
+        _directBridgeSnapshot.IsActive ||
+        !string.IsNullOrWhiteSpace(_hotspotDiscoverySnapshot.ConnectedLocalIp) ||
+        HotspotPeers.Count > 0 ||
+        _hotspotDiscoverySnapshot.Phase is HotspotDiscoveryPhase.DiscoveringPeers
+            or HotspotDiscoveryPhase.PeerReady
+            or HotspotDiscoveryPhase.NoPeersFound ||
+        _hotspotDiscoverySnapshot.Networks.Any(static n => n.IsConnected && n.IsGlideHotspot);
 
     public bool IsPcHotspotActive
     {
@@ -804,6 +922,18 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             OnPropertyChanged(nameof(IsPairResult));
         });
         _pairing.PeerPaired += _ => OnUi(RefreshTrustedPeers);
+        _hotspotDiscovery = new DesktopHotspotDiscoveryService(
+            _hotspotService,
+            (IDesktopHotspotScanner)_hotspotService,
+            (localIp, timeout, ct) => _mdnsDiscovery.RefreshSubnetPeersAsync(localIp, timeout, ct),
+            () => _mdnsDiscovery.Snapshot.Peers);
+        _hotspotDiscovery.SnapshotChanged += snapshot => OnUi(() => ApplyHotspotDiscoverySnapshot(snapshot));
+        _directBridge = new DesktopDirectBridgeService(
+            _hotspotService,
+            (IDesktopHotspotScanner)_hotspotService,
+            (localIp, timeout, ct) => _mdnsDiscovery.RefreshSubnetPeersAsync(localIp, timeout, ct),
+            () => _mdnsDiscovery.Snapshot.Peers);
+        _directBridge.SnapshotChanged += snapshot => OnUi(() => ApplyDirectBridgeSnapshot(snapshot));
         DesktopPersistentState persisted = _stateStore.Load();
         _downloadDirectory = persisted.Settings.ReceiveDirectory;
         _listeningPort = persisted.Settings.ListenerPort;
@@ -846,7 +976,104 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         });
         OpenSettingsRecoveryCommand = new RelayCommand(() => ActivePage = LinuxPage.Settings);
         ExportDiagnosticsCommand = new AsyncRelayCommand(ExecuteExportDiagnosticsAsync);
-        TogglePcHotspotCommand = new AsyncRelayCommand(ExecuteTogglePcHotspotAsync);
+        TogglePcHotspotCommand = new AsyncRelayCommand(ExecuteToggleDirectBridgeHostAsync, () => !IsDirectBridgeBusy);
+        ToggleDirectBridgeHostCommand = new AsyncRelayCommand(ExecuteToggleDirectBridgeHostAsync, () => !IsDirectBridgeBusy);
+        JoinDirectBridgeCommand = new AsyncRelayCommand(ExecuteJoinDirectBridgeSafelyAsync, () => !IsDirectBridgeBusy && !IsDirectBridgeHosting);
+        ConnectDirectBridgeCandidateCommand = new AsyncRelayCommand(async param =>
+        {
+            if (param is LinuxDirectBridgeCandidateViewModel row && !IsDirectBridgeBusy)
+            {
+                await ConnectDirectBridgeCandidateSafelyAsync(row.Candidate);
+            }
+        });
+        DisconnectDirectBridgeCommand = new AsyncRelayCommand(DisconnectDirectBridgeSafelyAsync);
+        StartBridgePairReadyCommand = new RelayCommand(() =>
+        {
+            ActivePage = LinuxPage.Pair;
+            _ = _pairing.StartReadyAsync(_lifetimeCts.Token);
+        });
+        ToggleManualHotspotFallbackCommand = new RelayCommand(() => ShowManualHotspotFallback = !ShowManualHotspotFallback);
+        ScanHotspotsCommand = new AsyncRelayCommand(async () =>
+        {
+            ShowManualHotspotFallback = true;
+            IsHotspotDiscoveryExpanded = true;
+            await ScanHotspotsSafelyAsync();
+        }, () => !IsHotspotScanning && !IsHotspotJoining);
+        OpenHotspotDiscoveryCommand = new RelayCommand(() =>
+        {
+            ActivePage = LinuxPage.Receive;
+            if (!IsDirectBridgeHosting && !IsDirectBridgeBusy)
+            {
+                _ = ExecuteJoinDirectBridgeSafelyAsync();
+            }
+        });
+        SelectHotspotToJoinCommand = new AsyncRelayCommand(async param =>
+        {
+            if (param is not LinuxDiscoveredHotspotViewModel row || IsHotspotScanning || IsHotspotJoining) return;
+            if (row.IsConnected)
+            {
+                HotspotJoinPassphrase = string.Empty;
+                SelectedHotspotForJoin = null;
+                await JoinHotspotSafelyAsync(row.Network, string.Empty);
+                return;
+            }
+
+            if (row.RequiresPassphrase)
+            {
+                SelectedHotspotForJoin = row;
+                HotspotJoinPassphrase = string.Empty;
+                return;
+            }
+
+            HotspotJoinPassphrase = string.Empty;
+            SelectedHotspotForJoin = null;
+            await JoinHotspotSafelyAsync(row.Network, string.Empty);
+        });
+        ConfirmJoinHotspotCommand = new AsyncRelayCommand(async () =>
+        {
+            LinuxDiscoveredHotspotViewModel? target = SelectedHotspotForJoin;
+            if (target is null) return;
+            string passphrase = HotspotJoinPassphrase;
+            HotspotJoinPassphrase = string.Empty;
+            SelectedHotspotForJoin = null;
+            await JoinHotspotSafelyAsync(target.Network, passphrase);
+        }, () => SelectedHotspotForJoin is not null && !IsHotspotScanning && !IsHotspotJoining && !string.IsNullOrWhiteSpace(HotspotJoinPassphrase));
+        CancelJoinHotspotCommand = new RelayCommand(() =>
+        {
+            HotspotJoinPassphrase = string.Empty;
+            SelectedHotspotForJoin = null;
+        });
+        RefreshHotspotPeersCommand = new AsyncRelayCommand(async () =>
+        {
+            if (_directBridgeSnapshot.IsActive)
+            {
+                await _directBridge.ProbeBridgedPeersAsync(_lifetimeCts.Token);
+            }
+            await _hotspotDiscovery.ProbeConnectedHotspotPeersAsync(cancellationToken: _lifetimeCts.Token);
+        });
+        ConnectHotspotPeerCommand = new RelayCommand(param =>
+        {
+            if (param is not LinuxHotspotPeerRowViewModel row) return;
+            if (row.IsPairReady)
+            {
+                ActivePage = LinuxPage.Pair;
+                _pairing.SelectPeer(row.Peer);
+                return;
+            }
+
+            DesktopTrustedPeer? trusted = FindTrustedPeerForHotspotPeer(row.Peer);
+            if (trusted is not null)
+            {
+                SelectedSendMethod = SendMethod.SavedDevice;
+                SelectedTrustedPeer = trusted;
+                ActivePage = LinuxPage.Send;
+                StatusMessage = $"{trusted.DisplayName} selected on hotspot. Add files or click Send to continue.";
+                return;
+            }
+
+            ActivePage = LinuxPage.Pair;
+            _pairing.BeginFindDevices();
+        });
 
         RemoveStagedItemCommand = new RelayCommand(p =>
         {
@@ -1186,6 +1413,8 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         }
 
         _pairing.NotifyPeerCount(DiscoveredPeers.Count(p => p.IsPairReady));
+        _hotspotDiscovery.NotifyDiscoverySnapshot(snapshot);
+        _directBridge.NotifyDiscoverySnapshot(snapshot);
     }
 
     private async Task ExecuteSendAsync()
@@ -1554,33 +1783,35 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         }
     }
 
-    private async Task ExecuteTogglePcHotspotAsync()
+    private async Task ExecuteToggleDirectBridgeHostAsync()
     {
-        if (IsPcHotspotBusy) return;
+        if (IsDirectBridgeBusy) return;
         IsPcHotspotBusy = true;
         try
         {
-            if (IsPcHotspotActive)
+            if (IsDirectBridgeHosting || IsPcHotspotActive)
             {
-                await _hotspotService.StopHostAsync();
-                IsPcHotspotActive = false;
-                PcHotspotSsid = "";
-                PcHotspotPassphrase = "";
-                PcHotspotStatusText = "PC Hotspot stopped.";
-                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
-                RefreshNetworkReadiness();
-                if (IsListening) RefreshInvitation(announceReady: false);
+                await DisconnectDirectBridgeSafelyAsync();
                 return;
             }
 
-            PcHotspotStatusText = "Starting offline PC Wi-Fi Hotspot...";
-            DesktopHotspotHostInfo info = await _hotspotService.StartHostAsync(_lifetimeCts.Token);
+            PcHotspotStatusText = "Starting Direct Bridge host...";
+            DesktopHotspotHostInfo? info = await _directBridge.StartHostingBridgeAsync(DeviceName, _lifetimeCts.Token);
+            if (info == null)
+            {
+                IsPcHotspotActive = false;
+                PcHotspotStatusText = DirectBridgeStatusText;
+                OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+                return;
+            }
+
             PcHotspotSsid = info.Ssid;
             PcHotspotPassphrase = info.Passphrase;
             IsPcHotspotActive = true;
             PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
-                ? $"Hotspot '{info.Ssid}' active. Waiting for client connection."
-                : $"Hotspot '{info.Ssid}' active on {info.LocalIpAddress}.";
+                ? $"Direct Bridge '{info.Ssid}' active. Waiting for the other laptop."
+                : $"Direct Bridge '{info.Ssid}' active on {info.LocalIpAddress}.";
+            OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
             _mdnsDiscovery.NotifyNetworkInterfacesChanged();
             RefreshNetworkReadiness();
             if (!IsListening)
@@ -1595,13 +1826,192 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             IsPcHotspotActive = false;
-            PcHotspotStatusText = $"Could not start PC Hotspot: {ex.Message}";
+            PcHotspotStatusText = $"Could not start Direct Bridge: {ex.Message}";
+            OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
             StatusMessage = PcHotspotStatusText;
         }
         finally
         {
             IsPcHotspotBusy = false;
+            OnPropertyChanged(nameof(IsDirectBridgeBusy));
+            TogglePcHotspotCommand?.RaiseCanExecuteChanged();
+            ToggleDirectBridgeHostCommand?.RaiseCanExecuteChanged();
+            JoinDirectBridgeCommand?.RaiseCanExecuteChanged();
         }
+    }
+
+    private async Task ExecuteJoinDirectBridgeSafelyAsync()
+    {
+        try
+        {
+            bool bridged = await _directBridge.FindAndAutoBridgeAsync(
+                autoConnectSingleBridge: true,
+                cancellationToken: _lifetimeCts.Token);
+            if (bridged)
+            {
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Direct Bridge error: {ex.Message}";
+        }
+    }
+
+    private async Task ConnectDirectBridgeCandidateSafelyAsync(DirectBridgeCandidate candidate)
+    {
+        try
+        {
+            bool bridged = await _directBridge.ConnectToBridgeAsync(candidate, _lifetimeCts.Token);
+            if (bridged)
+            {
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Direct Bridge error: {ex.Message}";
+        }
+    }
+
+    private async Task DisconnectDirectBridgeSafelyAsync()
+    {
+        try
+        {
+            _hotspotDiscovery.StopBackgroundHostPeerWatch();
+            await _directBridge.DisconnectBridgeAsync(_lifetimeCts.Token);
+            IsPcHotspotActive = false;
+            ShowHostManualCredentials = false;
+            PcHotspotSsid = "";
+            PcHotspotPassphrase = "";
+            PcHotspotStatusText = "Direct Bridge stopped.";
+            OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+            _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+            RefreshNetworkReadiness();
+            if (IsListening) RefreshInvitation(announceReady: false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Could not disconnect bridge: {ex.Message}";
+        }
+    }
+
+    private void ApplyDirectBridgeSnapshot(DirectBridgeSnapshot snapshot)
+    {
+        _directBridgeSnapshot = snapshot;
+        OnPropertyChanged(nameof(IsDirectBridgeHosting));
+        OnPropertyChanged(nameof(IsDirectBridgeBusy));
+        OnPropertyChanged(nameof(IsDirectBridgeActive));
+        OnPropertyChanged(nameof(IsDirectBridgeClientConnected));
+        OnPropertyChanged(nameof(DirectBridgeStatusText));
+        OnPropertyChanged(nameof(DirectBridgeHostButtonText));
+        OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+
+        DirectBridgeCandidates.Clear();
+        foreach (DirectBridgeCandidate candidate in snapshot.Candidates)
+        {
+            DirectBridgeCandidates.Add(new LinuxDirectBridgeCandidateViewModel(candidate));
+        }
+        OnPropertyChanged(nameof(HasDirectBridgeCandidates));
+
+        RebuildHotspotPeers();
+        TogglePcHotspotCommand?.RaiseCanExecuteChanged();
+        ToggleDirectBridgeHostCommand?.RaiseCanExecuteChanged();
+        JoinDirectBridgeCommand?.RaiseCanExecuteChanged();
+    }
+
+    private Task ExecuteTogglePcHotspotAsync() => ExecuteToggleDirectBridgeHostAsync();
+
+    private async Task ScanHotspotsSafelyAsync()
+    {
+        try
+        {
+            await _hotspotDiscovery.ScanHotspotsAsync(_lifetimeCts.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Hotspot scan warning: {ex.Message}";
+        }
+    }
+
+    private async Task JoinHotspotSafelyAsync(DiscoveredHotspotNetwork network, string passphrase)
+    {
+        try
+        {
+            bool joined = await _hotspotDiscovery.JoinAndDiscoverAsync(network, passphrase, _lifetimeCts.Token);
+            if (joined)
+            {
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Could not join hotspot: {ex.Message}";
+        }
+    }
+
+    private void ApplyHotspotDiscoverySnapshot(HotspotDiscoverySnapshot snapshot)
+    {
+        _hotspotDiscoverySnapshot = snapshot;
+        OnPropertyChanged(nameof(IsHotspotScanning));
+        OnPropertyChanged(nameof(IsHotspotJoining));
+        OnPropertyChanged(nameof(HotspotDiscoveryStatusText));
+        OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+        RebuildVisibleHotspots();
+        RebuildHotspotPeers();
+        ScanHotspotsCommand?.RaiseCanExecuteChanged();
+        ConfirmJoinHotspotCommand?.RaiseCanExecuteChanged();
+    }
+
+    private void RebuildVisibleHotspots()
+    {
+        VisibleHotspots.Clear();
+        IEnumerable<DiscoveredHotspotNetwork> items = ShowAllWifiHotspots
+            ? _hotspotDiscoverySnapshot.Networks
+            : _hotspotDiscoverySnapshot.Networks.Where(static n => n.IsGlideHotspot || n.IsConnected);
+        foreach (DiscoveredHotspotNetwork item in items)
+        {
+            VisibleHotspots.Add(new LinuxDiscoveredHotspotViewModel(item));
+        }
+
+        OnPropertyChanged(nameof(HasVisibleHotspots));
+    }
+
+    private void RebuildHotspotPeers()
+    {
+        HotspotPeers.Clear();
+        var merged = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredPeer peer in _directBridgeSnapshot.BridgedPeers)
+        {
+            merged[$"{peer.Host}:{peer.Port}"] = peer;
+        }
+        foreach (DiscoveredPeer peer in _hotspotDiscoverySnapshot.HotspotPeers)
+        {
+            merged.TryAdd($"{peer.Host}:{peer.Port}", peer);
+        }
+
+        foreach (DiscoveredPeer peer in merged.Values)
+        {
+            bool isTrusted = FindTrustedPeerForHotspotPeer(peer) is not null;
+            HotspotPeers.Add(new LinuxHotspotPeerRowViewModel(peer, isTrusted));
+        }
+
+        OnPropertyChanged(nameof(HasHotspotPeers));
+        OnPropertyChanged(nameof(HasNoHotspotPeers));
+        OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+    }
+
+    private DesktopTrustedPeer? FindTrustedPeerForHotspotPeer(DiscoveredPeer peer)
+    {
+        if (!peer.SupportsTrustedReconnect) return null;
+
+        List<DesktopTrustedPeer> matches = TrustedPeers
+            .Where(device => string.Equals(device.DisplayName, peer.DeviceName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return matches.Count == 1 ? matches[0] : null;
     }
 
     public async Task StartReceivingOnLaunchAsync()
@@ -2013,6 +2423,8 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             TrustedPeers.Add(peer);
             SavedDeviceRows.Add(new LinuxSavedDeviceRow(peer));
         }
+
+        RebuildHotspotPeers();
     }
 
     private void ResolveSas(bool accepted)
@@ -2086,6 +2498,9 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             // Ignore
         }
         _mdnsDiscovery.Dispose();
+        HotspotJoinPassphrase = string.Empty;
+        _directBridge.Dispose();
+        _hotspotDiscovery.Dispose();
         _hotspotService.Dispose();
         _diagnosticSink.Dispose();
         _lifetimeCts.Dispose();

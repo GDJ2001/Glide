@@ -62,20 +62,141 @@
 
       <Border Classes="card">
         <StackPanel Spacing="12">
-          <TextBlock Text="PC Hotspot (No Router / No RJ45)" Classes="h3" />
-          <TextBlock Text="{Binding PcHotspotStatusText}" Classes="secondary" TextWrapping="Wrap" />
-          <StackPanel Spacing="4" IsVisible="{Binding HasPcHotspotCredentials}">
-            <TextBlock Text="{Binding PcHotspotSsid, StringFormat='{}Wi-Fi Network: {0}'}" FontWeight="SemiBold" />
-            <TextBlock Text="{Binding PcHotspotPassphrase, StringFormat='{}Password: {0}'}"
-                       FontFamily="{DynamicResource FontFamilyMonospace}" FontWeight="SemiBold" />
-          </StackPanel>
+          <TextBlock Text="Direct Laptop Bridge (No Router / No RJ45)" Classes="h3" />
+          <TextBlock Text="{Binding DirectBridgeStatusText}" Classes="secondary" TextWrapping="Wrap" />
           <WrapPanel>
-            <Button Content="{Binding PcHotspotButtonText}" Command="{Binding TogglePcHotspotCommand}"
-                    Classes="secondary" Margin="0,0,8,0"
+            <Button x:Name="TogglePcHotspotButton" Content="{Binding DirectBridgeHostButtonText}"
+                    Command="{Binding ToggleDirectBridgeHostCommand}"
+                    Classes="secondary" Margin="0,0,8,8"
                     AutomationProperties.Name="Toggle offline PC Wi-Fi hotspot" />
+            <Button x:Name="FindHotspotsButton" Content="Join Direct Bridge"
+                    Command="{Binding JoinDirectBridgeCommand}"
+                    Classes="primary" Margin="0,0,8,8"
+                    AutomationProperties.Name="Join nearby Glide Direct Bridge without password" />
+            <Button Content="Disconnect Bridge" Command="{Binding DisconnectDirectBridgeCommand}"
+                    Classes="secondary" Margin="0,0,8,8"
+                    IsVisible="{Binding IsDirectBridgeClientConnected}" />
+            <Button Content="Show 6-digit pair code" Command="{Binding StartBridgePairReadyCommand}"
+                    Classes="secondary" Margin="0,0,8,8"
+                    IsVisible="{Binding IsDirectBridgeHosting}" />
             <Button x:Name="CopyHotspotLinkButton" Content="Copy hotspot link" Classes="secondary"
+                    Margin="0,0,0,8"
                     IsVisible="{Binding IsPcHotspotActive}" />
           </WrapPanel>
+
+          <StackPanel Spacing="8" IsVisible="{Binding HasDirectBridgeCandidates}">
+            <TextBlock Text="Nearby Glide laptops ready to bridge" FontWeight="SemiBold" />
+            <ItemsControl ItemsSource="{Binding DirectBridgeCandidates}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxDirectBridgeCandidateViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding HostDisplayName}" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding DetailsText}" Classes="muted" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding ActionText}" Classes="primary"
+                              Command="{Binding $parent[ItemsControl].DataContext.ConnectDirectBridgeCandidateCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <StackPanel Spacing="6" IsVisible="{Binding HasPcHotspotCredentials}">
+            <CheckBox Content="Phone QR / manual Wi-Fi details" IsChecked="{Binding ShowHostManualCredentials}" />
+            <StackPanel Spacing="4" IsVisible="{Binding ShowHostManualCredentials}">
+              <TextBlock Text="{Binding PcHotspotSsid, StringFormat='{}Wi-Fi Network: {0}'}" FontWeight="SemiBold" />
+              <TextBlock Text="{Binding PcHotspotPassphrase, StringFormat='{}Password: {0}'}"
+                         FontFamily="{DynamicResource FontFamilyMonospace}" FontWeight="SemiBold" />
+            </StackPanel>
+          </StackPanel>
+
+          <StackPanel Spacing="8" IsVisible="{Binding HasConnectedOrHostedHotspot}">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0" Text="Devices on this bridge" FontWeight="SemiBold" VerticalAlignment="Center" />
+              <Button Grid.Column="1" Content="Refresh" Command="{Binding RefreshHotspotPeersCommand}"
+                      Classes="secondary" />
+            </Grid>
+            <TextBlock Text="No Glide devices detected on this bridge yet. Open Glide on the other laptop and click Refresh."
+                       Classes="secondary" TextWrapping="Wrap" IsVisible="{Binding HasNoHotspotPeers}" />
+            <ItemsControl ItemsSource="{Binding HotspotPeers}" IsVisible="{Binding HasHotspotPeers}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxHotspotPeerRowViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding SubtitleText}" Classes="muted" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding ActionText}" Classes="primary"
+                              Command="{Binding $parent[ItemsControl].DataContext.ConnectHotspotPeerCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <CheckBox Content="Connect to a phone or custom Wi-Fi hotspot"
+                    IsChecked="{Binding ShowManualHotspotFallback}" />
+
+          <StackPanel Spacing="8" IsVisible="{Binding ShowManualHotspotFallback}">
+            <WrapPanel>
+              <Button Content="Scan Wi-Fi hotspots" Command="{Binding ScanHotspotsCommand}"
+                      Classes="secondary" Margin="0,0,12,4" />
+              <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}"
+                        VerticalAlignment="Center" Margin="0,0,0,4" />
+            </WrapPanel>
+            <TextBlock Text="{Binding HotspotDiscoveryStatusText}" Classes="secondary" TextWrapping="Wrap" />
+
+            <Border Classes="trusted-peer-row" IsVisible="{Binding IsHotspotPassphrasePromptVisible}">
+              <StackPanel Spacing="8">
+                <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='{}Enter password for {0}'}"
+                           FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBox x:Name="HotspotPassphraseInput" Text="{Binding HotspotJoinPassphrase}"
+                         PlaceholderText="Enter hotspot password"
+                         AutomationProperties.Name="Hotspot Wi-Fi password" />
+                <WrapPanel>
+                  <Button Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}"
+                          Classes="primary" Margin="0,0,8,0" />
+                  <Button Content="Cancel" Command="{Binding CancelJoinHotspotCommand}"
+                          Classes="secondary" />
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+
+            <ItemsControl ItemsSource="{Binding VisibleHotspots}" IsVisible="{Binding HasVisibleHotspots}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxDiscoveredHotspotViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <WrapPanel>
+                          <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
+                                     TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                          <TextBlock Text="{Binding BadgeText}"
+                                     Foreground="{DynamicResource AccentPrimaryBrush}"
+                                     FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
+                          <TextBlock Text="{Binding StatusTag}" Classes="muted" VerticalAlignment="Center"
+                                     IsVisible="{Binding HasStatusTag}" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding DetailsText}" Classes="muted" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding ActionText}" Classes="secondary"
+                              Command="{Binding $parent[ItemsControl].DataContext.SelectHotspotToJoinCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
         </StackPanel>
       </Border>
 

@@ -1,5 +1,9 @@
 using System.Text;
+using System.Xml.Linq;
+using Glide.Core.Pairing;
+using Glide.Desktop.Network;
 using Glide.Windows.UI.Services;
+using Glide.Windows.UI.ViewModels;
 
 namespace Glide.Windows.UI.Tests;
 
@@ -83,5 +87,66 @@ public sealed class WindowsHotspotServiceTests
             out _);
 
         Assert.False(ok);
+    }
+
+    [Fact]
+    public void BuildWlanProfileXml_GeneratesOpenWpa2Wpa3AndEscapedXml()
+    {
+        string openXml = WindowsHotspotService.BuildWlanProfileXml("OpenNet", "", HotspotInvitationCodec.SecurityOpen);
+        var openDoc = XDocument.Parse(openXml);
+        Assert.Contains("<authentication>open</authentication>", openXml);
+        Assert.Contains("<encryption>none</encryption>", openXml);
+        Assert.DoesNotContain("<sharedKey>", openXml);
+        Assert.Equal("OpenNet", openDoc.Root!.Descendants().First(e => e.Name.LocalName == "name").Value);
+
+        string wpa2Xml = WindowsHotspotService.BuildWlanProfileXml("GLIDE-TEST", "SecretPass1", HotspotInvitationCodec.SecurityWpa2);
+        Assert.Contains("<authentication>WPA2PSK</authentication>", wpa2Xml);
+        Assert.Contains("<encryption>AES</encryption>", wpa2Xml);
+        Assert.Contains("<useOneX>false</useOneX>", wpa2Xml);
+        Assert.Contains($"<hex>{Convert.ToHexString(Encoding.UTF8.GetBytes("GLIDE-TEST"))}</hex>", wpa2Xml);
+
+        string wpa3Xml = WindowsHotspotService.BuildWlanProfileXml("GLIDE-WPA3", "SecretPass1", HotspotInvitationCodec.SecurityWpa3);
+        Assert.Contains("<authentication>WPA3SAE</authentication>", wpa3Xml);
+        Assert.Contains("<encryption>AES</encryption>", wpa3Xml);
+
+        string specialXml = WindowsHotspotService.BuildWlanProfileXml("A&B<1>", "P&Q<R>\"'12", HotspotInvitationCodec.SecurityWpa2);
+        var parsedSpecial = XDocument.Parse(specialXml);
+        Assert.Contains("A&amp;B&lt;1&gt;", specialXml);
+        Assert.Equal("A&B<1>", parsedSpecial.Root!.Descendants().First(e => e.Name.LocalName == "name").Value);
+        Assert.Equal("P&Q<R>\"'12", parsedSpecial.Root!.Descendants().First(e => e.Name.LocalName == "keyMaterial").Value);
+    }
+
+    [Fact]
+    public async Task WindowsHotspotService_ImplementsScannerAndRejectsInvalidSsid()
+    {
+        using var service = new WindowsHotspotService();
+        Assert.IsAssignableFrom<IDesktopHotspotScanner>(service);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.JoinHotspotAsync("bad\nssid", "", HotspotInvitationCodec.SecurityOpen));
+    }
+
+    [Fact]
+    public async Task CleanupEphemeralProfileAsync_IgnoresNonBridgeSsids_AndViewModelFormatsDirectBridge()
+    {
+        using var service = new WindowsHotspotService();
+        // Should return cleanly without invoking netsh for non-GLIDE-BR1-* networks.
+        await service.CleanupEphemeralProfileAsync("GDJ Network 5GHz");
+        await service.CleanupEphemeralProfileAsync("LAPTOP-0DL5ABDM 7510");
+
+        GlideBridgeCredentials bridge = GlideHotspotBridgeCodec.CreateSessionCredentials("LAPTOP-0DL5ABDM", "7K3M");
+        var net = new DiscoveredHotspotNetwork(
+            bridge.Ssid,
+            HotspotInvitationCodec.SecurityWpa2,
+            92,
+            "5 GHz",
+            Kind: DesktopHotspotDiscoveryClassifier.ClassifySsid(bridge.Ssid));
+        var row = new DiscoveredHotspotViewModel(net);
+
+        Assert.True(row.IsDirectBridge);
+        Assert.False(row.RequiresPassphrase);
+        Assert.Equal("LAPTOP-0DL5ABDM", row.DisplayName);
+        Assert.Equal("Instant Bridge", row.BadgeText);
+        Assert.Equal("Bridge", row.ActionText);
     }
 }

@@ -564,6 +564,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 bool isHotspotAdapter =
                     adapter.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Description.Contains("Hosted Network", StringComparison.OrdinalIgnoreCase) ||
+                    adapter.Name.Contains("Local Area Connection*", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Name.StartsWith("ap", StringComparison.OrdinalIgnoreCase) ||
                     adapter.Name.Contains("hotspot", StringComparison.OrdinalIgnoreCase);
 
@@ -775,6 +776,58 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         SendMulticastPacket(multicastQuery);
         SendMulticastPacket(unicastQuery);
         TriggerSubnetBeaconProbe();
+    }
+
+    public async Task<IReadOnlyList<DiscoveredPeer>> RefreshSubnetPeersAsync(
+        IPAddress? localInterfaceAddress = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return Array.Empty<DiscoveredPeer>();
+        }
+
+        if (localInterfaceAddress != null && !IPAddress.IsLoopback(localInterfaceAddress))
+        {
+            string localIpText = localInterfaceAddress.ToString();
+            bool knownAdapter = Diagnostics.ActiveInterfaceAddresses
+                .Any(a => string.Equals(a, localIpText, StringComparison.OrdinalIgnoreCase));
+            if (!knownAdapter)
+            {
+                await ReconcileInterfacesAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        LanSubnetPresenceBeacon? beacon = _presenceBeacon;
+        if (beacon == null)
+        {
+            return Snapshot.Peers;
+        }
+
+        IReadOnlyList<DiscoveredPeer> probed = localInterfaceAddress != null
+            ? await beacon.ProbeSubnetAsync(localInterfaceAddress, timeout, cancellationToken: cancellationToken).ConfigureAwait(false)
+            : await beacon.ProbeOnceAsync(timeout, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        var discovered = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredPeer peer in probed)
+        {
+            if (Volatile.Read(ref _disposed) != 0) break;
+
+            bool isSelf;
+            lock (_advertisementLock)
+            {
+                isSelf = _isAdvertising &&
+                         string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
+                         peer.Port == _advertisedPort;
+            }
+            if (isSelf) continue;
+
+            UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
+            discovered[$"{peer.Host}:{peer.Port}"] = peer;
+        }
+
+        return discovered.Values.ToList();
     }
 
     private void TriggerSubnetBeaconProbe()
