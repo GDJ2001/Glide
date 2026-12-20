@@ -37,12 +37,16 @@ public struct MacActivityView: View {
                             Text(viewModel.transferStatusText).font(.headline)
                             Spacer()
                             Text(viewModel.transferredBytesText)
-                                .font(.caption).foregroundColor(.secondary)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
                         }
                         ProgressView(value: viewModel.transferProgress)
                         if !viewModel.currentFileName.isEmpty {
                             Text(viewModel.currentFileName)
-                                .font(.subheadline).lineLimit(1)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                                 .help(viewModel.currentFileName)
                         }
                     }

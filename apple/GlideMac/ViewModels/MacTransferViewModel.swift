@@ -683,9 +683,10 @@ public final class MacTransferViewModel: ObservableObject {
                         },
                         onProgress: { [weak self] progress, bytesDone, totalBytes, filename in
                             Task { @MainActor in
-                                self?.transferProgress = progress
-                                self?.currentFileName = filename
-                                self?.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+                                guard let self else { return }
+                                self.transferProgress = max(self.transferProgress, progress)
+                                self.currentFileName = filename
+                                self.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
                             }
                         })
                     recordReceived(count: count)
@@ -708,9 +709,10 @@ public final class MacTransferViewModel: ObservableObject {
                     },
                     onProgress: { [weak self] progress, bytesDone, totalBytes, filename in
                         Task { @MainActor in
-                            self?.transferProgress = progress
-                            self?.currentFileName = filename
-                            self?.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+                            guard let self else { return }
+                            self.transferProgress = max(self.transferProgress, progress)
+                            self.currentFileName = filename
+                            self.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
                         }
                     })
                 recordReceived(count: count)
@@ -774,7 +776,7 @@ public final class MacTransferViewModel: ObservableObject {
         isTransferActive = true
         lastTransferResult = nil
         transferProgress = 0.0
-        transferStatusText = "Connecting..."
+        transferStatusText = stagedUrls.count > 1 ? "Sending \(stagedUrls.count) files…" : "Connecting..."
         updateDockBadge(text: "↑")
 
         Task {
@@ -785,9 +787,10 @@ public final class MacTransferViewModel: ObservableObject {
                     localDeviceName: deviceName
                 ) { [weak self] progress, bytesDone, totalBytes, filename in
                     Task { @MainActor in
-                        self?.transferProgress = progress
-                        self?.currentFileName = filename
-                        self?.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+                        guard let self else { return }
+                        self.transferProgress = max(self.transferProgress, progress)
+                        self.currentFileName = filename
+                        self.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
                     }
                 }
 
@@ -839,7 +842,9 @@ public final class MacTransferViewModel: ObservableObject {
                     for: peer, discovered: availablePeers + previouslyDiscovered,
                     manualAddress: selectedPeerEndpoint)
                 guard !candidates.isEmpty else { throw TransferError.peerDisconnected }
-                transferStatusText = "Connecting and verifying \(peer.displayName)…"
+                transferStatusText = stagedUrls.count > 1
+                    ? "Sending \(stagedUrls.count) files to \(peer.displayName)…"
+                    : "Connecting and verifying \(peer.displayName)…"
                 let sent = try await engine.sendFilesToTrustedPeer(
                     fileUrls: stagedUrls,
                     peerFingerprintHex: peer.fingerprintHex,
@@ -847,9 +852,10 @@ public final class MacTransferViewModel: ObservableObject {
                     localDeviceName: deviceName
                 ) { [weak self] progress, bytesDone, totalBytes, filename in
                     Task { @MainActor in
-                        self?.transferProgress = progress
-                        self?.currentFileName = filename
-                        self?.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+                        guard let self else { return }
+                        self.transferProgress = max(self.transferProgress, progress)
+                        self.currentFileName = filename
+                        self.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
                     }
                 }
 
@@ -906,9 +912,10 @@ public final class MacTransferViewModel: ObservableObject {
                     }
                 ) { [weak self] progress, bytesDone, totalBytes, filename in
                     Task { @MainActor in
-                        self?.transferProgress = progress
-                        self?.currentFileName = filename
-                        self?.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+                        guard let self else { return }
+                        self.transferProgress = max(self.transferProgress, progress)
+                        self.currentFileName = filename
+                        self.transferredBytesText = "\(ByteCountFormatter.string(fromByteCount: bytesDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
                     }
                 }
 
@@ -933,9 +940,13 @@ public final class MacTransferViewModel: ObservableObject {
         incomingOfferSummary = "\(count) file(s), \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
         isIncomingOfferVisible = true
 
-        return await withCheckedContinuation { continuation in
+        let accepted = await withCheckedContinuation { continuation in
             offerContinuation = continuation
         }
+        if accepted {
+            transferStatusText = count > 1 ? "Receiving \(count) files…" : "Receiving file…"
+        }
+        return accepted
     }
 
     public func resolveOffer(accept: Bool) {

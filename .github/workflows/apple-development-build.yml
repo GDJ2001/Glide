@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile:
-    if: false # Disabled per R1 — manual/local verification only
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
     timeout-minutes: 35
     steps:

@@ -3,6 +3,14 @@ using System.Text;
 
 namespace Glide.Core.Pairing;
 
+public enum HotspotBandPreference
+{
+    SmartAuto5GhzPriority,
+    FiveGhzHighSpeed,
+    TwoPointFourGhzLongRange,
+    SixGhzUltra
+}
+
 public sealed record GlideBridgeCredentials(
     string Ssid,
     string Passphrase,

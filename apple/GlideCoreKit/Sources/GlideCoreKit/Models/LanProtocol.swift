@@ -21,15 +21,28 @@ public enum LanMessageTypes {
     public static let pong = "PONG"
     public static let identityChallenge = "IDENTITY_CHALLENGE"
     public static let identityResponse = "IDENTITY_RESPONSE"
+    public static let packStart = "PACK_START"
+    public static let packReady = "PACK_READY"
+    public static let packEnd = "PACK_END"
+    public static let packResult = "PACK_RESULT"
 
     public static let all: Set<String> = [
         hello, helloAck,
         offerBegin, offerPage, offerEnd, offerDecision,
         itemStart, itemReady, itemEnd, itemResult,
+        packStart, packReady, packEnd, packResult,
         batchEnd, batchResult,
         cancel, cancelAck,
         error, ping, pong, identityChallenge, identityResponse
     ]
+}
+
+public enum LanProtocolCapabilities {
+    public static let streamV1 = "stream-v1"
+    public static let sha256 = "sha256"
+    public static let folderV1 = "folder-v1"
+    public static let identityV1 = "identity-v1"
+    public static let packV1 = "pack-v1"
 }
 
 public enum LanWireErrorCodes {
@@ -51,6 +64,13 @@ public enum LanWireErrorCodes {
     public static let integrityMismatch = "INTEGRITY_MISMATCH"
     public static let limitExceeded = "LIMIT_EXCEEDED"
     public static let busy = "BUSY"
+
+    public static let all: Set<String> = [
+        unsupportedProtocol, malformedMessage, protocolOrder, authenticationFailed,
+        userRejected, userCancelled, systemCancelled, sourceUnavailable, readFailure,
+        destinationUnavailable, writeFailure, insufficientStorage, transferInterrupted,
+        timeout, peerLost, integrityMismatch, limitExceeded, busy
+    ]
 }
 
 public enum LanProtocolError: Error, Equatable, Sendable {
@@ -219,9 +239,148 @@ public enum AnySendable: Equatable, Sendable {
 public enum LanProtocolCodec {
     public static let maxControlBytes = 16_384
     public static let maxExtensionsBytes = 1_024
+    public static let maxItemBytes: Int64 = 68_719_476_736 // 64 GiB
+    public static let maxBatchBytes: Int64 = 274_877_906_944 // 256 GiB
     private static let allowedEnvelopeKeys: Set<String> = [
         "v", "type", "sessionId", "messageId", "seq", "body", "extensions"
     ]
+
+    public static func isCanonicalSha256Hex(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    private static func requireUuidV4(_ body: [String: AnySendable], _ key: String, context: String) throws {
+        guard case .string(let value)? = body[key], LanEnvelope.isValidUuidV4(value) else {
+            throw LanProtocolError.malformedMessage("\(context) requires valid UUIDv4 '\(key)'")
+        }
+    }
+
+    private static func requireStrictString(_ body: [String: AnySendable], _ key: String, context: String) throws -> String {
+        guard case .string(let value)? = body[key] else {
+            throw LanProtocolError.malformedMessage("\(context) requires string '\(key)'")
+        }
+        return value
+    }
+
+    private static func requireStrictInt(_ body: [String: AnySendable], _ key: String, context: String) throws -> Int64 {
+        guard case .int(let value)? = body[key] else {
+            throw LanProtocolError.malformedMessage("\(context) requires integer '\(key)'")
+        }
+        return value
+    }
+
+    private static func requireByteCount(
+        _ body: [String: AnySendable],
+        _ key: String,
+        max: Int64,
+        context: String
+    ) throws -> Int64 {
+        guard let raw = body[key] else {
+            throw LanProtocolError.malformedMessage("\(context) requires '\(key)'")
+        }
+        let parsed: Int64
+        switch raw {
+        case .string(let s):
+            guard !s.isEmpty,
+                  s.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                  let v = Int64(s) else {
+                throw LanProtocolError.malformedMessage("\(context) '\(key)' must be a decimal byte count")
+            }
+            parsed = v
+        case .int(let i):
+            parsed = i
+        default:
+            throw LanProtocolError.malformedMessage("\(context) '\(key)' must be a byte count")
+        }
+        guard parsed >= 0 && parsed <= max else {
+            throw LanProtocolError.limitExceeded("\(context) '\(key)' out of bounds: \(parsed)")
+        }
+        return parsed
+    }
+
+    public static func validatePackEnvelope(_ envelope: LanEnvelope) throws {
+        let body = envelope.body
+        switch envelope.type {
+        case LanMessageTypes.packStart:
+            try requireUuidV4(body, "batchId", context: "PACK_START")
+            try requireUuidV4(body, "packId", context: "PACK_START")
+            let bulkRef = try requireStrictString(body, "bulkRef", context: "PACK_START")
+            let trimmedBulkRef = bulkRef.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedBulkRef.isEmpty, bulkRef.count <= 64 else {
+                throw LanProtocolError.malformedMessage("PACK_START 'bulkRef' must be 1..64 characters")
+            }
+            let startItemIndex = try requireStrictInt(body, "startItemIndex", context: "PACK_START")
+            guard startItemIndex >= 0 && startItemIndex <= 999 else {
+                throw LanProtocolError.limitExceeded("PACK_START 'startItemIndex' must be in 0..999, got \(startItemIndex)")
+            }
+            let itemCount = try requireStrictInt(body, "itemCount", context: "PACK_START")
+            guard itemCount >= 1 && itemCount <= 1000 && (startItemIndex + itemCount) <= 1000 else {
+                throw LanProtocolError.limitExceeded("PACK_START 'itemCount' (\(itemCount)) out of range for startItemIndex \(startItemIndex)")
+            }
+            let packedStreamBytes = try requireByteCount(body, "packedStreamBytes", max: maxItemBytes, context: "PACK_START")
+            guard packedStreamBytes >= 12 else {
+                throw LanProtocolError.malformedMessage("PACK_START 'packedStreamBytes' must be >= 12")
+            }
+
+        case LanMessageTypes.packReady:
+            try requireUuidV4(body, "batchId", context: "PACK_READY")
+            try requireUuidV4(body, "packId", context: "PACK_READY")
+
+        case LanMessageTypes.packEnd:
+            try requireUuidV4(body, "batchId", context: "PACK_END")
+            try requireUuidV4(body, "packId", context: "PACK_END")
+            let actualStreamBytes = try requireByteCount(body, "actualStreamBytes", max: maxItemBytes, context: "PACK_END")
+            guard actualStreamBytes >= 12 else {
+                throw LanProtocolError.malformedMessage("PACK_END 'actualStreamBytes' must be >= 12")
+            }
+            let sha256 = try requireStrictString(body, "sha256", context: "PACK_END")
+            guard isCanonicalSha256Hex(sha256) else {
+                throw LanProtocolError.malformedMessage("PACK_END 'sha256' must be 64 lowercase hex characters")
+            }
+
+        case LanMessageTypes.packResult:
+            try requireUuidV4(body, "batchId", context: "PACK_RESULT")
+            try requireUuidV4(body, "packId", context: "PACK_RESULT")
+            let status = try requireStrictString(body, "status", context: "PACK_RESULT")
+            if status == "verified" {
+                let verifiedCount = try requireStrictInt(body, "verifiedCount", context: "PACK_RESULT")
+                guard verifiedCount >= 1 && verifiedCount <= 1000 else {
+                    throw LanProtocolError.limitExceeded("PACK_RESULT 'verifiedCount' must be in 1..1000, got \(verifiedCount)")
+                }
+                _ = try requireByteCount(body, "totalVerifiedBytes", max: maxBatchBytes, context: "PACK_RESULT")
+                let sha256 = try requireStrictString(body, "sha256", context: "PACK_RESULT")
+                guard isCanonicalSha256Hex(sha256) else {
+                    throw LanProtocolError.malformedMessage("PACK_RESULT verified 'sha256' must be 64 lowercase hex characters")
+                }
+                guard body["code"] == nil else {
+                    throw LanProtocolError.malformedMessage("PACK_RESULT verified must not contain 'code'")
+                }
+            } else if status == "failed" {
+                let code = try requireStrictString(body, "code", context: "PACK_RESULT")
+                guard LanWireErrorCodes.all.contains(code) else {
+                    throw LanProtocolError.malformedMessage("PACK_RESULT failed 'code' must be a valid catalog code, got '\(code)'")
+                }
+                if body["verifiedCount"] != nil {
+                    let verifiedCount = try requireStrictInt(body, "verifiedCount", context: "PACK_RESULT")
+                    guard verifiedCount >= 0 && verifiedCount <= 1000 else {
+                        throw LanProtocolError.limitExceeded("PACK_RESULT failed 'verifiedCount' must be in 0..1000, got \(verifiedCount)")
+                    }
+                }
+                if body["totalVerifiedBytes"] != nil {
+                    _ = try requireByteCount(body, "totalVerifiedBytes", max: maxBatchBytes, context: "PACK_RESULT")
+                }
+                guard body["sha256"] == nil else {
+                    throw LanProtocolError.malformedMessage("PACK_RESULT failed must not contain 'sha256'")
+                }
+            } else {
+                throw LanProtocolError.malformedMessage("PACK_RESULT status must be 'verified' or 'failed', got '\(status)'")
+            }
+
+        default:
+            break
+        }
+    }
 
     public static func encode(_ envelope: LanEnvelope) throws -> Data {
         var dict: [String: Any] = [
@@ -254,7 +413,8 @@ public enum LanProtocolCodec {
         }
 
         // Prohibit UTF-8 BOM
-        if data.count >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        let bytes = [UInt8](data)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
             throw LanProtocolError.malformedMessage("UTF-8 BOM is prohibited")
         }
 
@@ -315,7 +475,7 @@ public enum LanProtocolCodec {
             sendableExt = parsedExt
         }
 
-        return try LanEnvelope(
+        let envelope = try LanEnvelope(
             v: v,
             type: type,
             sessionId: sessionId,
@@ -324,5 +484,7 @@ public enum LanProtocolCodec {
             body: sendableBody,
             extensions: sendableExt
         )
+        try validatePackEnvelope(envelope)
+        return envelope
     }
 }

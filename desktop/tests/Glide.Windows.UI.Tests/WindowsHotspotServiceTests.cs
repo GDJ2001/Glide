@@ -149,4 +149,41 @@ public sealed class WindowsHotspotServiceTests
         Assert.Equal("Instant Bridge", row.BadgeText);
         Assert.Equal("Bridge", row.ActionText);
     }
+
+    [Theory]
+    [InlineData("5 GHz")]
+    [InlineData("2.4 GHz")]
+    public void TryParseReadyLine_ParsesExtendedFiveFieldLineWithBandAndRemainsBackwardsCompatible(string band)
+    {
+        string bSsid = Convert.ToBase64String(Encoding.UTF8.GetBytes("GLIDE-BR1-7K3M-HOST"));
+        string bPsk = Convert.ToBase64String(Encoding.UTF8.GetBytes("DerivedPassphrase"));
+
+        bool ok5 = WindowsHotspotService.TryParseReadyLine(
+            $"READY|TETHER|{bSsid}|{bPsk}|{band}",
+            "DEFAULT",
+            "defaultpass1",
+            out string ssid,
+            out string psk,
+            out string mode,
+            out string? activeBand);
+
+        Assert.True(ok5);
+        Assert.Equal("TETHER", mode);
+        Assert.Equal("GLIDE-BR1-7K3M-HOST", ssid);
+        Assert.Equal("DerivedPassphrase", psk);
+        Assert.Equal(band, activeBand);
+
+        bool ok4 = WindowsHotspotService.TryParseReadyLine(
+            $"READY|TETHER|{bSsid}|{bPsk}",
+            "DEFAULT",
+            "defaultpass1",
+            out _,
+            out _,
+            out string mode4,
+            out string? activeBand4);
+
+        Assert.True(ok4);
+        Assert.Equal("TETHER", mode4);
+        Assert.Null(activeBand4);
+    }
 }

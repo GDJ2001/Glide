@@ -214,7 +214,7 @@ private fun ActiveTransferringCard(
                             text = "File ${state.itemIndex} of ${state.itemCount}",
                             softWrap = false,
                             maxLines = 1,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -223,21 +223,53 @@ private fun ActiveTransferringCard(
                 }
             }
 
-            // Item Name with 2-line safe wrapping
-            Text(
-                text = state.itemName.isolateBidi(),
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            // Fixed-height batch title for multi-file packages to prevent card height jumps
+            if (state.itemCount > 1) {
+                val batchTitle = if (state.role == DeviceRole.Sender) {
+                    "Sending ${state.itemCount} files"
+                } else {
+                    "Receiving ${state.itemCount} files"
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = batchTitle,
+                        style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = state.itemName.isolateBidi(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                Text(
+                    text = state.itemName.isolateBidi(),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             // Large Tabular Percentage
             Text(
                 text = percentText,
-                fontSize = 36.sp,
-                fontWeight = FontWeight.Medium,
-                fontFamily = FontFamily.Default,
+                style = MaterialTheme.typography.headlineLarge.copy(
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = FontFamily.Default,
+                    fontFeatureSettings = "tnum"
+                ),
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -265,8 +297,10 @@ private fun ActiveTransferringCard(
                 ) {
                     Text(
                         text = "${TransferFormatting.formatBytes(state.transferredBytes)} / ${TransferFormatting.formatBytes(state.totalBytes)}$elapsedSuffix",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = FontFamily.Default,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = FontFamily.Default,
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
@@ -277,7 +311,7 @@ private fun ActiveTransferringCard(
                     ) {
                         Text(
                             text = "$speedText • $etaText",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)

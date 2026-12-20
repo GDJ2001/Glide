@@ -41,13 +41,16 @@ public sealed class TlsSocketClient
         string? expectedSpkiSha256 = null,
         CancellationToken cancellationToken = default,
         TimeSpan? tcpConnectTimeout = null,
-        TimeSpan? tlsHandshakeTimeout = null)
+        TimeSpan? tlsHandshakeTimeout = null,
+        int? socketBufferBytes = null)
     {
         var tcpClient = new TcpClient
         {
             NoDelay = true
         };
-        TlsSocketConnection.ConfigureTcpBuffers(tcpClient);
+        TlsSocketConnection.ConfigureTcpBuffers(
+            tcpClient,
+            socketBufferBytes ?? TlsSocketConnection.DefaultSocketBufferBytes);
 
         TimeSpan effectiveConnectTimeout = tcpConnectTimeout ?? TimeSpan.FromSeconds(5);
         TimeSpan effectiveHandshakeTimeout = tlsHandshakeTimeout ?? TimeSpan.FromSeconds(15);

@@ -47,17 +47,20 @@ public sealed class TlsSocketConnection : IAsyncDisposable
         try { SslStream.Close(); } catch { }
     }
 
-    internal static void ConfigureTcpBuffers(TcpClient tcpClient, int bufferBytes = 2 * 1024 * 1024)
+    public const int DefaultSocketBufferBytes = 2 * 1024 * 1024;
+
+    internal static void ConfigureTcpBuffers(TcpClient tcpClient, int bufferBytes = DefaultSocketBufferBytes)
     {
+        int bounded = Math.Clamp(bufferBytes, 64 * 1024, 16 * 1024 * 1024);
         try
         {
-            if (tcpClient.SendBufferSize < bufferBytes)
+            if (tcpClient.SendBufferSize != bounded)
             {
-                tcpClient.SendBufferSize = bufferBytes;
+                tcpClient.SendBufferSize = bounded;
             }
-            if (tcpClient.ReceiveBufferSize < bufferBytes)
+            if (tcpClient.ReceiveBufferSize != bounded)
             {
-                tcpClient.ReceiveBufferSize = bufferBytes;
+                tcpClient.ReceiveBufferSize = bounded;
             }
         }
         catch (SocketException)
@@ -78,6 +81,7 @@ public sealed class TlsSocketListener : IDisposable
     private readonly TcpListener _listener;
     private readonly X509Certificate2 _serverCertificate;
     public int BoundPort { get; }
+    public int SocketBufferBytes { get; set; } = TlsSocketConnection.DefaultSocketBufferBytes;
     public X509Certificate2 ServerCertificate => _serverCertificate;
     public string LocalSpkiSha256 => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(_serverCertificate.PublicKey.ExportSubjectPublicKeyInfo())).ToLowerInvariant();
 
@@ -107,7 +111,7 @@ public sealed class TlsSocketListener : IDisposable
     {
         ArgumentNullException.ThrowIfNull(tcpClient);
         tcpClient.NoDelay = true;
-        TlsSocketConnection.ConfigureTcpBuffers(tcpClient);
+        TlsSocketConnection.ConfigureTcpBuffers(tcpClient, SocketBufferBytes);
 
         byte[]? remotePublicKey = null;
         string? remoteSpkiSha256 = null;

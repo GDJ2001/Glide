@@ -211,6 +211,10 @@ object ProtocolCodec {
             MessageTypes.ITEM_READY -> validateItemReady(body)
             MessageTypes.ITEM_END -> validateItemEnd(body)
             MessageTypes.ITEM_RESULT -> validateItemResult(body)
+            MessageTypes.PACK_START -> validatePackStart(body)
+            MessageTypes.PACK_READY -> validatePackReady(body)
+            MessageTypes.PACK_END -> validatePackEnd(body)
+            MessageTypes.PACK_RESULT -> validatePackResult(body)
             MessageTypes.BATCH_END -> validateBatchEnd(body)
             MessageTypes.BATCH_RESULT -> validateBatchResult(body)
             MessageTypes.CANCEL -> validateCancel(body)
@@ -578,6 +582,104 @@ object ProtocolCodec {
                 }
             }
             else -> throw ProtocolViolationException(TransferFailure.MalformedMessage("ITEM_RESULT status must be 'verified' or 'failed', got: '$status'"))
+        }
+    }
+
+    private fun validatePackStart(body: JsonObject) {
+        requireUuid(body, "batchId")
+        requireUuid(body, "packId")
+        val bulkRef = requireString(body, "bulkRef")
+        if (bulkRef.isBlank() || bulkRef.length > 64) {
+            throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'bulkRef' must be 1..64 characters"))
+        }
+        val startIndexElem = body["startItemIndex"] as? JsonPrimitive
+            ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START requires 'startItemIndex'"))
+        if (startIndexElem.isString) {
+            throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'startItemIndex' must be an integer"))
+        }
+        val startItemIndex = startIndexElem.content.toIntOrNull()
+            ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'startItemIndex' must be an integer"))
+        if (startItemIndex !in 0..999) {
+            throw ProtocolViolationException(TransferFailure.LimitExceeded("PACK_START 'startItemIndex' must be in 0..999, got: $startItemIndex"))
+        }
+        val countElem = body["itemCount"] as? JsonPrimitive
+            ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START requires 'itemCount'"))
+        if (countElem.isString) {
+            throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'itemCount' must be an integer"))
+        }
+        val itemCount = countElem.content.toIntOrNull()
+            ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'itemCount' must be an integer"))
+        if (itemCount !in 1..1000 || startItemIndex + itemCount > 1000) {
+            throw ProtocolViolationException(TransferFailure.LimitExceeded("PACK_START 'itemCount' ($itemCount) out of range for startItemIndex $startItemIndex"))
+        }
+        val packedStreamBytes = requireByteCount(body, "packedStreamBytes", MAX_ITEM_BYTES)
+        if (packedStreamBytes < 12L) {
+            throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_START 'packedStreamBytes' must be >= 12"))
+        }
+    }
+
+    private fun validatePackReady(body: JsonObject) {
+        requireUuid(body, "batchId")
+        requireUuid(body, "packId")
+    }
+
+    private fun validatePackEnd(body: JsonObject) {
+        requireUuid(body, "batchId")
+        requireUuid(body, "packId")
+        val actualStreamBytes = requireByteCount(body, "actualStreamBytes", MAX_ITEM_BYTES)
+        if (actualStreamBytes < 12L) {
+            throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_END 'actualStreamBytes' must be >= 12"))
+        }
+        requireLowerHex64(body, "sha256")
+    }
+
+    private fun validatePackResult(body: JsonObject) {
+        requireUuid(body, "batchId")
+        requireUuid(body, "packId")
+        val status = requireString(body, "status")
+        when (status) {
+            "verified" -> {
+                val countElem = body["verifiedCount"] as? JsonPrimitive
+                    ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT verified requires 'verifiedCount'"))
+                if (countElem.isString) {
+                    throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT 'verifiedCount' must be an integer"))
+                }
+                val verifiedCount = countElem.content.toIntOrNull()
+                    ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT 'verifiedCount' must be an integer"))
+                if (verifiedCount !in 1..1000) {
+                    throw ProtocolViolationException(TransferFailure.LimitExceeded("PACK_RESULT 'verifiedCount' must be in 1..1000, got: $verifiedCount"))
+                }
+                requireByteCount(body, "totalVerifiedBytes", MAX_BATCH_BYTES)
+                requireLowerHex64(body, "sha256")
+                if (body.containsKey("code")) {
+                    throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT verified must not contain 'code'"))
+                }
+            }
+            "failed" -> {
+                val code = requireString(body, "code")
+                if (code !in WireErrorCodes.ALL) {
+                    throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT failed 'code' must be a valid catalog code, got: '$code'"))
+                }
+                if (body.containsKey("verifiedCount")) {
+                    val countElem = body["verifiedCount"] as? JsonPrimitive
+                        ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT 'verifiedCount' must be an integer"))
+                    if (countElem.isString) {
+                        throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT 'verifiedCount' must be an integer"))
+                    }
+                    val verifiedCount = countElem.content.toIntOrNull()
+                        ?: throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT 'verifiedCount' must be an integer"))
+                    if (verifiedCount !in 0..1000) {
+                        throw ProtocolViolationException(TransferFailure.LimitExceeded("PACK_RESULT failed 'verifiedCount' must be in 0..1000, got: $verifiedCount"))
+                    }
+                }
+                if (body.containsKey("totalVerifiedBytes")) {
+                    requireByteCount(body, "totalVerifiedBytes", MAX_BATCH_BYTES)
+                }
+                if (body.containsKey("sha256")) {
+                    throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT failed must not contain 'sha256'"))
+                }
+            }
+            else -> throw ProtocolViolationException(TransferFailure.MalformedMessage("PACK_RESULT status must be 'verified' or 'failed', got: '$status'"))
         }
     }
 

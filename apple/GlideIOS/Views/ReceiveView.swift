@@ -25,6 +25,7 @@ public struct ReceiveView: View {
                                 Spacer()
                                 Text(viewModel.transferredBytesText)
                                     .font(.caption)
+                                    .monospacedDigit()
                                     .foregroundColor(.secondary)
                             }
 
@@ -36,6 +37,7 @@ public struct ReceiveView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
                         }
                         .padding()

@@ -124,13 +124,43 @@ public sealed class DesktopTransferRuntimeTests
         executor.Interaction.OnProgress(new DesktopTransferProgress(
             DesktopTransferDirection.Send, "Peer", "second.bin", 10_000_000, 10_000_000));
 
-        Assert.InRange(updates.Count, 3, 10);
+        Assert.InRange(updates.Count, 2, 10);
         Assert.Equal(updates.Count, interaction.ProgressCount);
         Assert.Equal("first.bin", updates[0].Progress.ItemName);
         Assert.Contains(updates, update => update.Progress.ItemName == "second.bin");
         Assert.Equal(10_000_000, updates[^1].Progress.TransferredBytes);
 
         executor.Complete(DesktopTransferResult.Completed("Done", 2, 10_000_000));
+        Assert.True((await active).Success);
+    }
+
+    [Fact]
+    public async Task Runtime_ThrottlesRapidSmallFileItemChangesToFiveHzCadence()
+    {
+        var executor = new BlockingExecutor();
+        await using var runtime = new DesktopTransferRuntime(executor);
+        var updates = new List<TransferEvent.ProgressUpdated>();
+        var interaction = new ProgressInteraction();
+        runtime.EventOccurred += (_, ev) =>
+        {
+            if (ev is TransferEvent.ProgressUpdated update) updates.Add(update);
+        };
+
+        Task<DesktopTransferResult> active = runtime.SendAsync(Request(), interaction);
+        await executor.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        for (int i = 1; i <= 500; i++)
+        {
+            executor.Interaction!.OnProgress(new DesktopTransferProgress(
+                DesktopTransferDirection.Send, "Peer", $"tiny_{i}.txt", i * 100, 50_000, i, 500));
+        }
+
+        Assert.InRange(updates.Count, 2, 5);
+        Assert.Equal(updates.Count, interaction.ProgressCount);
+        Assert.Equal("tiny_1.txt", updates[0].Progress.ItemName);
+        Assert.Equal(50_000, updates[^1].Progress.TransferredBytes);
+
+        executor.Complete(DesktopTransferResult.Completed("Done", 500, 50_000));
         Assert.True((await active).Success);
     }
 

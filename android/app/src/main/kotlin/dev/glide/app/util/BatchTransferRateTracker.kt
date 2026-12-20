@@ -99,17 +99,19 @@ class BatchTransferRateTracker(
      * @param currentItemIndex Current ordinal or index of the item within the batch (to detect item boundaries).
      * @param forceImmediate If true (e.g. on phase/item transition or completion), forces [RateSnapshot.shouldEmitUiUpdate] = true.
      * @param totalBytes Optional total batch bytes for computing smoothed ETA remaining.
+     * @param emitOnItemBoundary If false, item transitions respect [minSampleIntervalMs] (5 Hz) instead of forcing immediate recomposition.
      */
     fun updateProgress(
         cumulativeBatchBytes: Long,
         currentItemIndex: Int = 1,
         forceImmediate: Boolean = false,
-        totalBytes: Long = 0L
+        totalBytes: Long = 0L,
+        emitOnItemBoundary: Boolean = true
     ): RateSnapshot {
         val now = timeProvider()
 
         // Detect item boundary transition
-        val isItemBoundary = lastObservedItemIndex != -1 && currentItemIndex != lastObservedItemIndex
+        val isItemBoundary = emitOnItemBoundary && lastObservedItemIndex != -1 && currentItemIndex != lastObservedItemIndex
         lastObservedItemIndex = currentItemIndex
 
         if (lastSampleTimeMs == 0L) {

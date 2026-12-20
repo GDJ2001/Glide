@@ -470,6 +470,9 @@ class ProductionLanController private constructor(
                         if (!isCurrentGeneration(generation)) return@collect
                         when (state) {
                             is LanNetworkState.Available -> {
+                                if (!allowLoopbackEndpointsForTesting) {
+                                    networkScope.refreshExtraLocalInterfaces()
+                                }
                                 val endpointsStillPresent = endpoints.any { ep ->
                                     state.localAddresses.any { addr ->
                                         addr.hostAddress?.substringBefore('%') == ep.address

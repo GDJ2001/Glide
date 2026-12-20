@@ -130,7 +130,21 @@ public interface IDesktopTransferInteraction
     void OnStatus(DesktopTransferDirection direction, string message);
     void OnProgress(DesktopTransferProgress progress);
     void OnItemStatus(DesktopTransferDirection direction, string itemName, string status);
+    void OnItemStatusBatch(DesktopTransferDirection direction, IReadOnlyList<string> itemNames, string status)
+    {
+        foreach (string itemName in itemNames)
+        {
+            OnItemStatus(direction, itemName, status);
+        }
+    }
     void OnHistory(DesktopHistoryEntry entry);
+    void OnHistoryBatch(IReadOnlyList<DesktopHistoryEntry> entries)
+    {
+        foreach (DesktopHistoryEntry entry in entries)
+        {
+            OnHistory(entry);
+        }
+    }
     void OnPhase(DesktopTransferDirection direction, DesktopTransferPhase phase) { }
     void OnResumableBatchReady(DesktopTransferDirection direction, string originalSessionId) { }
 }
@@ -213,7 +227,21 @@ public abstract class DesktopTransferInteractionBase : IDesktopTransferInteracti
     public virtual void OnStatus(DesktopTransferDirection direction, string message) { }
     public virtual void OnProgress(DesktopTransferProgress progress) { }
     public virtual void OnItemStatus(DesktopTransferDirection direction, string itemName, string status) { }
+    public virtual void OnItemStatusBatch(DesktopTransferDirection direction, IReadOnlyList<string> itemNames, string status)
+    {
+        foreach (string itemName in itemNames)
+        {
+            OnItemStatus(direction, itemName, status);
+        }
+    }
     public virtual void OnHistory(DesktopHistoryEntry entry) { }
+    public virtual void OnHistoryBatch(IReadOnlyList<DesktopHistoryEntry> entries)
+    {
+        foreach (DesktopHistoryEntry entry in entries)
+        {
+            OnHistory(entry);
+        }
+    }
     public virtual void OnPhase(DesktopTransferDirection direction, DesktopTransferPhase phase) { }
     public virtual void OnResumableBatchReady(DesktopTransferDirection direction, string originalSessionId) { }
 }

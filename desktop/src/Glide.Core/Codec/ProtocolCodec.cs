@@ -247,6 +247,10 @@ public static class ProtocolCodec
             case MessageTypes.ItemReady: ValidateItemReady(body); break;
             case MessageTypes.ItemEnd: ValidateItemEnd(body); break;
             case MessageTypes.ItemResult: ValidateItemResult(body); break;
+            case MessageTypes.PackStart: ValidatePackStart(body); break;
+            case MessageTypes.PackReady: ValidatePackReady(body); break;
+            case MessageTypes.PackEnd: ValidatePackEnd(body); break;
+            case MessageTypes.PackResult: ValidatePackResult(body); break;
             case MessageTypes.BatchEnd: ValidateBatchEnd(body); break;
             case MessageTypes.BatchResult: ValidateBatchResult(body); break;
             case MessageTypes.Cancel: ValidateCancel(body); break;
@@ -612,6 +616,126 @@ public static class ProtocolCodec
         else
         {
             throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, $"ITEM_RESULT status must be 'verified' or 'failed', got: '{status}'");
+        }
+    }
+
+    private static void ValidatePackStart(JsonObject body)
+    {
+        RequireUuid(body, "batchId");
+        RequireUuid(body, "packId");
+        string bulkRef = RequireString(body, "bulkRef");
+        if (string.IsNullOrWhiteSpace(bulkRef) || bulkRef.Length > 64)
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_START 'bulkRef' must be 1..64 characters");
+        }
+
+        if (!body.TryGetPropertyValue("startItemIndex", out var startElem) || startElem is not JsonValue startVal ||
+            startVal.GetValue<object>() is string || !int.TryParse(startVal.ToString(), out int startItemIndex))
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_START 'startItemIndex' must be an integer");
+        }
+        if (startItemIndex is < 0 or > 999)
+        {
+            throw new ProtocolViolationException(WireErrorCodes.LimitExceeded, $"PACK_START 'startItemIndex' must be in 0..999, got: {startItemIndex}");
+        }
+
+        if (!body.TryGetPropertyValue("itemCount", out var countElem) || countElem is not JsonValue countVal ||
+            countVal.GetValue<object>() is string || !int.TryParse(countVal.ToString(), out int itemCount))
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_START 'itemCount' must be an integer");
+        }
+        if (itemCount is < 1 or > 1000 || startItemIndex + itemCount > 1000)
+        {
+            throw new ProtocolViolationException(WireErrorCodes.LimitExceeded, $"PACK_START 'itemCount' ({itemCount}) out of range for startItemIndex {startItemIndex}");
+        }
+
+        long packedStreamBytes = RequireByteCount(body, "packedStreamBytes", MaxItemBytes);
+        if (packedStreamBytes < 12)
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_START 'packedStreamBytes' must be >= 12");
+        }
+    }
+
+    private static void ValidatePackReady(JsonObject body)
+    {
+        RequireUuid(body, "batchId");
+        RequireUuid(body, "packId");
+    }
+
+    private static void ValidatePackEnd(JsonObject body)
+    {
+        RequireUuid(body, "batchId");
+        RequireUuid(body, "packId");
+        long actualStreamBytes = RequireByteCount(body, "actualStreamBytes", MaxItemBytes);
+        if (actualStreamBytes < 12)
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_END 'actualStreamBytes' must be >= 12");
+        }
+        string sha256 = RequireString(body, "sha256");
+        if (!IdentifierValidation.IsValidSha256(sha256))
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_END 'sha256' must be 64 lowercase hex characters");
+        }
+    }
+
+    private static void ValidatePackResult(JsonObject body)
+    {
+        RequireUuid(body, "batchId");
+        RequireUuid(body, "packId");
+        string status = RequireString(body, "status");
+        if (status == "verified")
+        {
+            if (!body.TryGetPropertyValue("verifiedCount", out var vcElem) || vcElem is not JsonValue vcVal ||
+                vcVal.GetValue<object>() is string || !int.TryParse(vcVal.ToString(), out int verifiedCount))
+            {
+                throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_RESULT verified requires integer 'verifiedCount'");
+            }
+            if (verifiedCount is < 1 or > 1000)
+            {
+                throw new ProtocolViolationException(WireErrorCodes.LimitExceeded, $"PACK_RESULT 'verifiedCount' must be in 1..1000, got: {verifiedCount}");
+            }
+            RequireByteCount(body, "totalVerifiedBytes", MaxBatchBytes);
+            string sha256 = RequireString(body, "sha256");
+            if (!IdentifierValidation.IsValidSha256(sha256))
+            {
+                throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_RESULT verified 'sha256' must be 64 lowercase hex characters");
+            }
+            if (body.ContainsKey("code"))
+            {
+                throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_RESULT verified must not contain 'code'");
+            }
+        }
+        else if (status == "failed")
+        {
+            string code = RequireString(body, "code");
+            if (!WireErrorCodes.All.Contains(code))
+            {
+                throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, $"PACK_RESULT failed 'code' must be a valid catalog code, got: '{code}'");
+            }
+            if (body.TryGetPropertyValue("verifiedCount", out var vcElem) && vcElem != null)
+            {
+                if (vcElem is not JsonValue vcVal || vcVal.GetValue<object>() is string ||
+                    !int.TryParse(vcVal.ToString(), out int verifiedCount))
+                {
+                    throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_RESULT 'verifiedCount' must be an integer");
+                }
+                if (verifiedCount is < 0 or > 1000)
+                {
+                    throw new ProtocolViolationException(WireErrorCodes.LimitExceeded, $"PACK_RESULT failed 'verifiedCount' must be in 0..1000, got: {verifiedCount}");
+                }
+            }
+            if (body.ContainsKey("totalVerifiedBytes"))
+            {
+                RequireByteCount(body, "totalVerifiedBytes", MaxBatchBytes);
+            }
+            if (body.ContainsKey("sha256"))
+            {
+                throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, "PACK_RESULT failed must not contain 'sha256'");
+            }
+        }
+        else
+        {
+            throw new ProtocolViolationException(WireErrorCodes.MalformedMessage, $"PACK_RESULT status must be 'verified' or 'failed', got: '{status}'");
         }
     }
 

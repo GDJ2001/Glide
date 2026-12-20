@@ -16,6 +16,12 @@ import dev.glide.core.domain.TransferFailure
 import dev.glide.core.domain.TransferItem
 import dev.glide.core.identity.PersistentTrustManager
 import dev.glide.core.identity.VerifiedPeerIdentity
+import dev.glide.core.pack.BatchPackagePlanner
+import dev.glide.core.pack.BoundedBytePipe
+import dev.glide.core.pack.GlidePackStreamCodec
+import dev.glide.core.pack.PackIntegrityException
+import dev.glide.core.pack.PackWriteResult
+import dev.glide.core.pack.TransferExecutionUnit
 import dev.glide.core.ports.AuthenticatedChannelContextProvider
 import dev.glide.core.ports.ConnectionEvent
 import dev.glide.core.ports.HistoryStore
@@ -36,6 +42,10 @@ import dev.glide.core.protocol.IdentityChallengeDto
 import dev.glide.core.protocol.IdentityResponseDto
 import dev.glide.core.protocol.MessageTypes
 import dev.glide.core.protocol.NegotiationConstants
+import dev.glide.core.protocol.PackEndBody
+import dev.glide.core.protocol.PackReadyBody
+import dev.glide.core.protocol.PackResultBody
+import dev.glide.core.protocol.PackStartBody
 import dev.glide.core.protocol.ProtocolCodec
 import dev.glide.core.protocol.ResumeAcceptDto
 import dev.glide.core.protocol.ResumeOfferMetadata
@@ -67,11 +77,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -179,7 +191,8 @@ class TransferCoordinator(
             SessionId,
             ItemId,
             StagingHandle
-        ) -> Boolean)? = null
+        ) -> Boolean)? = null,
+    val enablePackStreaming: Boolean = true
 ) {
     private var resumeReconnectPlan = resumeReconnectPlan
     private var resumeBatchStarted = false
@@ -649,6 +662,52 @@ class TransferCoordinator(
     private val preparedSources = mutableMapOf<BulkRef, PreparedSource>()
     private val preparedSourcesLock = Any()
 
+    private class ActiveSenderPack(
+        val packId: String,
+        val unit: TransferExecutionUnit.CoalescedPack,
+        val bulkRef: BulkRef,
+        val pipe: BoundedBytePipe,
+        val hashingStream: HashingInputStream,
+        val writeResultDeferred: CompletableDeferred<PackWriteResult> = CompletableDeferred(),
+        @Volatile var writerJob: Job? = null,
+        @Volatile var sendJob: Job? = null,
+        @Volatile var transportSuccess: Boolean = false,
+        @Volatile var streamEof: Boolean = false,
+        @Volatile var packEndSent: Boolean = false,
+        @Volatile var writeResult: PackWriteResult? = null
+    )
+
+    private class ActiveReceiverPack(
+        val packId: String,
+        val bulkRef: BulkRef,
+        val startItemIndex: Int,
+        val items: List<TransferItem>,
+        val packedStreamBytes: Long,
+        val packEndDeferred: CompletableDeferred<PackEndBody> = CompletableDeferred(),
+        @Volatile var job: Job? = null,
+        val pendingStagings: MutableMap<ItemId, StagingHandle> =
+            Collections.synchronizedMap(mutableMapOf())
+    )
+
+    private data class PendingPackCommit(
+        val itemIndex: Int,
+        val item: TransferItem,
+        val actualBytes: Long,
+        val digest: Sha256Digest,
+        val staging: StagingHandle
+    )
+
+    @Volatile
+    private var senderUnits: List<TransferExecutionUnit> = emptyList()
+    @Volatile
+    private var senderUnitIndex: Int = 0
+    @Volatile
+    private var activeSenderPack: ActiveSenderPack? = null
+    @Volatile
+    private var activeReceiverPack: ActiveReceiverPack? = null
+    private val packStateLock = Any()
+    private val packLockstepSingleItem = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private suspend fun prepareSourceItem(item: dev.glide.core.domain.TransferItem): BulkRef? {
         val handle = sourceMap[item.id] ?: return null
         return withContext(ioDispatcher) {
@@ -678,6 +737,25 @@ class TransferCoordinator(
         }
         toClose.forEach { s ->
             try { s.close() } catch (_: Exception) {}
+        }
+        val senderPack: ActiveSenderPack?
+        val receiverPack: ActiveReceiverPack?
+        synchronized(packStateLock) {
+            senderPack = activeSenderPack
+            activeSenderPack = null
+            receiverPack = activeReceiverPack
+            activeReceiverPack = null
+        }
+        senderPack?.let { pack ->
+            pack.writerJob?.cancel()
+            pack.sendJob?.cancel()
+            pack.pipe.closeReader()
+            pack.pipe.closeWriter(null)
+            try { pack.hashingStream.close() } catch (_: Exception) {}
+        }
+        receiverPack?.let { pack ->
+            pack.job?.cancel()
+            pack.packEndDeferred.cancel()
         }
     }
 
@@ -780,8 +858,17 @@ class TransferCoordinator(
                     .CAPABILITY_TRUE_RESUME_V1
         }
 
+        if (!enablePackStreaming) {
+            optional -= NegotiationConstants.CAPABILITY_PACK_V1
+        }
+
         return optional.sorted()
     }
+
+    private fun isPackV1Negotiated(): Boolean =
+        enablePackStreaming &&
+            NegotiationConstants.CAPABILITY_PACK_V1 in
+            (_state.value.negotiated?.capabilities ?: emptySet())
 
     private fun isTrueResumeNegotiated(): Boolean =
         NegotiationConstants
@@ -2945,12 +3032,16 @@ class TransferCoordinator(
                 (phase in activeTransferPhases && envelope.type in setOf(
                     MessageTypes.ITEM_START,
                     MessageTypes.ITEM_END,
+                    MessageTypes.PACK_START,
+                    MessageTypes.PACK_END,
                     MessageTypes.BATCH_END,
                     MessageTypes.RESUME_STREAM_START
                 ))
             DeviceRole.Sender -> phase in activeTransferPhases && envelope.type in setOf(
                 MessageTypes.ITEM_READY,
                 MessageTypes.ITEM_RESULT,
+                MessageTypes.PACK_READY,
+                MessageTypes.PACK_RESULT,
                 MessageTypes.BATCH_RESULT,
                 MessageTypes.RESUME_STREAM_READY,
                 MessageTypes.RESUME_RESULT
@@ -3222,7 +3313,7 @@ class TransferCoordinator(
                         acceptedBatch != null &&
                         acceptedBatch.id == decision.batchId
 
-                    val bulkRef = if (canPrepare) {
+                    if (canPrepare) {
                         try {
                             if (acceptedDigest != null) {
                                 saveAcceptedResumeBatch(requireNotNull(acceptedBatch), acceptedDigest)
@@ -3237,6 +3328,32 @@ class TransferCoordinator(
                             ))
                             return
                         }
+
+                        if (isPackV1Negotiated() && acceptedBatch.items.size >= 2) {
+                            val units = BatchPackagePlanner.plan(
+                                items = acceptedBatch.items,
+                                packV1Negotiated = true,
+                                resumeV1Negotiated = isTrueResumeNegotiated()
+                            )
+                            if (units.any { it is TransferExecutionUnit.CoalescedPack }) {
+                                senderUnits = units
+                                senderUnitIndex = 0
+                                mutex.withLock {
+                                    if (_state.value.isTerminal) return
+                                    _state.value = _state.value.copy(
+                                        phase = SessionPhase.PreparingItem,
+                                        currentItemIndex = 0,
+                                        itemStates = acceptedBatch.items.associate { it.id to ItemTransferState(it) },
+                                        lastActivityMonotonicMs = now
+                                    )
+                                }
+                                startCurrentSenderUnit(now)
+                                return
+                            }
+                        }
+                    }
+
+                    val bulkRef = if (canPrepare) {
                         val firstItem = acceptedBatch.items.firstOrNull()
                         if (firstItem != null) prepareSourceItem(firstItem) else null
                     } else null
@@ -3252,6 +3369,22 @@ class TransferCoordinator(
                     } else {
                         dispatch(ReducerEvent.OfferDecisionReceived(decision, envelope.messageId, envelope.seq, now, bulkRef))
                     }
+                }
+                MessageTypes.PACK_START -> {
+                    val start = ProtocolCodec.decodeBody<PackStartBody>(envelope)
+                    handlePackStart(start, now)
+                }
+                MessageTypes.PACK_READY -> {
+                    val ready = ProtocolCodec.decodeBody<PackReadyBody>(envelope)
+                    handlePackReady(ready, now)
+                }
+                MessageTypes.PACK_END -> {
+                    val end = ProtocolCodec.decodeBody<PackEndBody>(envelope)
+                    handlePackEnd(end, now)
+                }
+                MessageTypes.PACK_RESULT -> {
+                    val result = ProtocolCodec.decodeBody<PackResultBody>(envelope)
+                    handlePackResult(result, now)
                 }
                 MessageTypes.ITEM_START -> {
                     val start = ProtocolCodec.decodeBody<dev.glide.core.protocol.ItemStartBody>(envelope)
@@ -3274,6 +3407,32 @@ class TransferCoordinator(
                     val curItem = _state.value.itemStates[result.itemId]
                     val outcome = if (result.status == "verified") "Verified" else "Failed"
                     historyStore?.updateItemOutcome(result.itemId, outcome, curItem?.transferredBytes, curItem?.actualDigest)
+
+                    if (role == DeviceRole.Sender && senderUnits.isNotEmpty() && packLockstepSingleItem.compareAndSet(true, false)) {
+                        if (result.status == "verified" && curItem != null) {
+                            val batch = _state.value.batch
+                            mutex.withLock {
+                                val st = _state.value
+                                val updated = st.itemStates + (result.itemId to curItem.copy(phase = ItemPhase.Verified, transferredBytes = curItem.item.sizeBytes))
+                                _state.value = st.copy(
+                                    itemStates = updated,
+                                    lastActivityMonotonicMs = now
+                                )
+                            }
+                            senderUnitIndex++
+                            if (batch != null && senderUnitIndex >= senderUnits.size) {
+                                mutex.withLock {
+                                    _state.value = _state.value.copy(phase = SessionPhase.AwaitingReceipt, lastActivityMonotonicMs = now)
+                                }
+                                sendSessionControl(MessageTypes.BATCH_END, ProtocolCodec.encodeBody(BatchEndBody(batch.id)), null)
+                            } else {
+                                startCurrentSenderUnit(now)
+                            }
+                        } else {
+                            dispatch(ReducerEvent.ItemResultReceived(result, envelope.messageId, envelope.seq, now, null))
+                        }
+                        return
+                    }
 
                     val nextIdx = _state.value.currentItemIndex + 1
                     val nextItem = _state.value.batch?.items?.getOrNull(nextIdx)
@@ -3345,12 +3504,732 @@ class TransferCoordinator(
 
     private suspend fun observeBulkProgress() {
         transport.observeBulkProgress().collect { progress ->
+            val senderPack = activeSenderPack
+            if (senderPack != null && senderPack.bulkRef == progress.bulkRef && progress.isComplete) {
+                senderPack.transportSuccess = true
+                maybeFinalizeSenderPack(senderPack, clock())
+                return@collect
+            }
             val curItem = _state.value.itemStates.values.firstOrNull { it.bulkRef == progress.bulkRef }
                 ?: return@collect
             if (curItem.bulkRef == progress.bulkRef && progress.isComplete) {
                 dispatch(ReducerEvent.TransportPayloadSuccess(curItem.item.id, progress.bulkRef, clock()))
             }
         }
+    }
+
+    private suspend fun startCurrentSenderUnit(now: Long) {
+        val batch = _state.value.batch ?: return
+        if (_state.value.isTerminal) return
+        val unit = senderUnits.getOrNull(senderUnitIndex) ?: return
+
+        when (unit) {
+            is TransferExecutionUnit.SingleItem -> {
+                val bulkRef = prepareSourceItem(unit.item)
+                if (bulkRef == null) {
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            TransferFailure.SourceUnavailable("Failed to open source stream for item: ${unit.item.name}"),
+                            now
+                        )
+                    )
+                    return
+                }
+                packLockstepSingleItem.set(true)
+                mutex.withLock {
+                    if (_state.value.isTerminal) return
+                    val st = _state.value
+                    val itemState = (st.itemStates[unit.item.id] ?: ItemTransferState(unit.item))
+                        .copy(phase = ItemPhase.Preparing, bulkRef = bulkRef)
+                    _state.value = st.copy(
+                        phase = SessionPhase.PreparingItem,
+                        currentItemIndex = unit.itemIndex,
+                        itemStates = st.itemStates + (unit.item.id to itemState),
+                        lastActivityMonotonicMs = now
+                    )
+                }
+                sendSessionControl(
+                    MessageTypes.ITEM_START,
+                    ProtocolCodec.encodeBody(
+                        dev.glide.core.protocol.ItemStartBody(
+                            batchId = batch.id,
+                            itemId = unit.item.id,
+                            bulkRef = bulkRef,
+                            sizeBytes = dev.glide.core.protocol.DecimalByteCount.serialize(unit.item.sizeBytes)
+                        )
+                    ),
+                    null
+                )
+            }
+
+            is TransferExecutionUnit.CoalescedPack -> {
+                val packId = UUID.randomUUID().toString().lowercase()
+                val pipe = BoundedBytePipe()
+                val hashingStream = HashingInputStream(pipe.inputStream, expectedBytes = unit.packedStreamBytes)
+                val bulkRef = try {
+                    transport.prepareStream { hashingStream }
+                } catch (_: Exception) {
+                    null
+                }
+                if (bulkRef == null) {
+                    pipe.closeReader()
+                    pipe.closeWriter(null)
+                    try { hashingStream.close() } catch (_: Exception) {}
+                    dispatch(
+                        ReducerEvent.TransportFailure(
+                            TransferFailure.SourceUnavailable("Transport could not prepare packed stream"),
+                            now
+                        )
+                    )
+                    return
+                }
+
+                val pack = ActiveSenderPack(
+                    packId = packId,
+                    unit = unit,
+                    bulkRef = bulkRef,
+                    pipe = pipe,
+                    hashingStream = hashingStream
+                )
+                synchronized(packStateLock) {
+                    activeSenderPack = pack
+                }
+                mutex.withLock {
+                    if (_state.value.isTerminal) return
+                    val st = _state.value
+                    val updated = st.itemStates.toMutableMap()
+                    for (item in unit.items) {
+                        val existing = updated[item.id] ?: ItemTransferState(item)
+                        updated[item.id] = existing.copy(phase = ItemPhase.Preparing, bulkRef = bulkRef)
+                    }
+                    _state.value = st.copy(
+                        phase = SessionPhase.PreparingItem,
+                        currentItemIndex = unit.startItemIndex,
+                        itemStates = updated,
+                        lastActivityMonotonicMs = now
+                    )
+                }
+                sendSessionControl(
+                    MessageTypes.PACK_START,
+                    ProtocolCodec.encodeBody(
+                        PackStartBody(
+                            batchId = batch.id,
+                            packId = packId,
+                            bulkRef = bulkRef,
+                            startItemIndex = unit.startItemIndex,
+                            itemCount = unit.itemCount,
+                            packedStreamBytes = dev.glide.core.protocol.DecimalByteCount.serialize(unit.packedStreamBytes)
+                        )
+                    ),
+                    null
+                )
+            }
+        }
+    }
+
+    private suspend fun handlePackReady(ready: PackReadyBody, now: Long) {
+        if (role != DeviceRole.Sender) return
+        val batch = _state.value.batch ?: return
+        val pack = activeSenderPack ?: return
+        if (ready.batchId != batch.id || ready.packId != pack.packId) {
+            dispatch(
+                ReducerEvent.TransportFailure(
+                    TransferFailure.ProtocolOrder("PACK_READY did not match active pack"),
+                    now
+                )
+            )
+            return
+        }
+
+        transport.markItemReady(pack.bulkRef)
+        mutex.withLock {
+            if (_state.value.isTerminal) return
+            val st = _state.value
+            val updated = st.itemStates.toMutableMap()
+            for (item in pack.unit.items) {
+                val existing = updated[item.id] ?: ItemTransferState(item)
+                updated[item.id] = existing.copy(phase = ItemPhase.Streaming)
+            }
+            _state.value = st.copy(
+                phase = SessionPhase.TransferringItem,
+                currentItemIndex = pack.unit.startItemIndex,
+                itemStates = updated,
+                lastActivityMonotonicMs = now
+            )
+        }
+
+        val lastProgressEmitNanos = java.util.concurrent.atomic.AtomicLong(0L)
+        val writerJob = launchTracked(ioDispatcher) {
+            try {
+                val result = GlidePackStreamCodec.writePackStream(
+                    items = pack.unit.items,
+                    openSource = { item ->
+                        val handle = sourceMap[item.id]
+                            ?: throw java.io.FileNotFoundException("Source handle missing for ${item.name}")
+                        sourceAccess.openSource(handle)
+                    },
+                    output = pack.pipe.outputStream,
+                    onProgress = { idx, _, payloadSoFar ->
+                        val tNow = System.nanoTime()
+                        val prev = lastProgressEmitNanos.get()
+                        if (tNow - prev >= 100_000_000L && lastProgressEmitNanos.compareAndSet(prev, tNow)) {
+                            updatePackTransferProgress(pack.unit.startItemIndex, pack.unit.items, idx, payloadSoFar)
+                        }
+                    }
+                )
+                pack.writeResult = result
+                pack.writeResultDeferred.complete(result)
+                pack.pipe.closeWriter(null)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                pack.writeResultDeferred.cancel(e)
+                pack.pipe.closeWriter(e)
+                throw e
+            } catch (e: Throwable) {
+                pack.writeResultDeferred.completeExceptionally(e)
+                pack.pipe.closeWriter(e)
+            }
+        }
+        pack.writerJob = writerJob
+
+        val sendJob = launchTracked(ioDispatcher) {
+            try {
+                transport.sendStream(peerId, pack.bulkRef).collect { progress ->
+                    if (progress.isComplete) {
+                        pack.transportSuccess = true
+                    }
+                }
+                val writeResult = pack.writeResultDeferred.await()
+                pack.hashingStream.proveEof()
+                if (pack.hashingStream.bytesRead != pack.unit.packedStreamBytes ||
+                    pack.hashingStream.sha256Digest != writeResult.packDigest
+                ) {
+                    throw PackIntegrityException("Packed stream digest or byte count mismatch on sender")
+                }
+                pack.streamEof = true
+                maybeFinalizeSenderPack(pack, clock())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!_state.value.isTerminal) {
+                    val failure = mapSenderPackFailure(e)
+                    dispatch(ReducerEvent.TransportFailure(failure, clock()))
+                }
+            } finally {
+                try { pack.hashingStream.close() } catch (_: Exception) {}
+                pack.pipe.closeReader()
+            }
+        }
+        pack.sendJob = sendJob
+    }
+
+    private suspend fun maybeFinalizeSenderPack(pack: ActiveSenderPack, now: Long) {
+        val batch: TransferBatch
+        val writeResult: PackWriteResult
+        val shouldSend: Boolean
+        mutex.withLock {
+            val st = _state.value
+            if (st.isTerminal || activeSenderPack !== pack || !pack.streamEof || !pack.transportSuccess || pack.packEndSent) {
+                return
+            }
+            val b = st.batch ?: return
+            val wr = pack.writeResult ?: return
+            pack.packEndSent = true
+            batch = b
+            writeResult = wr
+            val updated = st.itemStates.toMutableMap()
+            for (item in pack.unit.items) {
+                val existing = updated[item.id] ?: ItemTransferState(item)
+                updated[item.id] = existing.copy(
+                    phase = ItemPhase.Verifying,
+                    transferredBytes = item.sizeBytes,
+                    actualDigest = wr.itemDigests[item.id]
+                )
+            }
+            _state.value = st.copy(
+                phase = SessionPhase.VerifyingItem,
+                currentItemIndex = pack.unit.startItemIndex + pack.unit.items.lastIndex,
+                itemStates = updated,
+                lastActivityMonotonicMs = now
+            )
+            shouldSend = true
+        }
+        if (shouldSend) {
+            sendSessionControl(
+                MessageTypes.PACK_END,
+                ProtocolCodec.encodeBody(
+                    PackEndBody(
+                        batchId = batch.id,
+                        packId = pack.packId,
+                        actualStreamBytes = dev.glide.core.protocol.DecimalByteCount.serialize(writeResult.actualStreamBytes),
+                        sha256 = writeResult.packDigest
+                    )
+                ),
+                null
+            )
+        }
+    }
+
+    private suspend fun handlePackResult(result: PackResultBody, now: Long) {
+        if (role != DeviceRole.Sender) return
+        val batch = _state.value.batch ?: return
+        val pack = activeSenderPack ?: return
+        if (result.batchId != batch.id || result.packId != pack.packId) {
+            dispatch(
+                ReducerEvent.TransportFailure(
+                    TransferFailure.ProtocolOrder("PACK_RESULT did not match active pack"),
+                    now
+                )
+            )
+            return
+        }
+
+        if (result.status == "verified") {
+            val writeResult = pack.writeResult ?: run {
+                dispatch(ReducerEvent.TransportFailure(TransferFailure.ProtocolOrder("PACK_RESULT arrived before pack finished streaming"), now))
+                return
+            }
+            val expectedPayloadBytes = pack.unit.items.sumOf { it.sizeBytes }
+            if (result.verifiedCount != pack.unit.itemCount ||
+                result.totalVerifiedBytes != dev.glide.core.protocol.DecimalByteCount.serialize(expectedPayloadBytes) ||
+                result.sha256 != writeResult.packDigest
+            ) {
+                dispatch(
+                    ReducerEvent.TransportFailure(
+                        TransferFailure.IntegrityMismatch(writeResult.packDigest, result.sha256 ?: Sha256Digest("0".repeat(64))),
+                        now
+                    )
+                )
+                return
+            }
+
+            synchronized(packStateLock) {
+                if (activeSenderPack === pack) activeSenderPack = null
+            }
+            mutex.withLock {
+                val st = _state.value
+                val updated = st.itemStates.toMutableMap()
+                for (item in pack.unit.items) {
+                    val existing = updated[item.id] ?: ItemTransferState(item)
+                    updated[item.id] = existing.copy(
+                        phase = ItemPhase.Verified,
+                        transferredBytes = item.sizeBytes,
+                        actualDigest = writeResult.itemDigests[item.id]
+                    )
+                }
+                _state.value = st.copy(
+                    itemStates = updated,
+                    lastActivityMonotonicMs = now
+                )
+            }
+            for (item in pack.unit.items) {
+                historyStore?.updateItemOutcome(item.id, "Verified", item.sizeBytes, writeResult.itemDigests[item.id])
+            }
+            senderUnitIndex++
+            if (senderUnitIndex >= senderUnits.size) {
+                mutex.withLock {
+                    _state.value = _state.value.copy(
+                        phase = SessionPhase.AwaitingReceipt,
+                        lastActivityMonotonicMs = now
+                    )
+                }
+                sendSessionControl(MessageTypes.BATCH_END, ProtocolCodec.encodeBody(BatchEndBody(batch.id)), null)
+            } else {
+                startCurrentSenderUnit(now)
+            }
+        } else {
+            synchronized(packStateLock) {
+                if (activeSenderPack === pack) activeSenderPack = null
+            }
+            val failure = when (result.code) {
+                WireErrorCodes.INTEGRITY_MISMATCH -> TransferFailure.IntegrityMismatch(
+                    expected = pack.writeResult?.packDigest ?: Sha256Digest("0".repeat(64)),
+                    actual = Sha256Digest("0".repeat(64))
+                )
+                WireErrorCodes.INSUFFICIENT_STORAGE -> TransferFailure.InsufficientStorage(pack.unit.packedStreamBytes, 0L)
+                WireErrorCodes.DESTINATION_UNAVAILABLE -> TransferFailure.DestinationUnavailable()
+                WireErrorCodes.TRANSFER_INTERRUPTED -> TransferFailure.TransferInterrupted("Receiver reported interrupted package")
+                else -> TransferFailure.WriteFailure(result.code ?: "Package transfer failed on receiver")
+            }
+            dispatch(ReducerEvent.TransportFailure(failure, now))
+        }
+    }
+
+    private suspend fun handlePackStart(start: PackStartBody, now: Long) {
+        if (role != DeviceRole.Receiver) return
+        val st = _state.value
+        val batch = st.batch
+        if (!isPackV1Negotiated() ||
+            batch == null ||
+            start.batchId != batch.id ||
+            (st.phase != SessionPhase.PreparingItem && st.phase != SessionPhase.TransferringItem) ||
+            activeReceiverPack != null ||
+            start.startItemIndex != st.currentItemIndex ||
+            start.startItemIndex + start.itemCount > batch.items.size
+        ) {
+            dispatch(
+                ReducerEvent.TransportFailure(
+                    TransferFailure.ProtocolOrder("Invalid PACK_START for current session state"),
+                    now
+                )
+            )
+            return
+        }
+
+        val slice = batch.items.subList(start.startItemIndex, start.startItemIndex + start.itemCount)
+        val expectedBytes = GlidePackStreamCodec.expectedPackedBytes(slice)
+        val declaredBytes = dev.glide.core.protocol.DecimalByteCount.parse(start.packedStreamBytes)
+        if (declaredBytes != expectedBytes) {
+            dispatch(
+                ReducerEvent.TransportFailure(
+                    TransferFailure.ProtocolOrder("PACK_START packedStreamBytes $declaredBytes != expected $expectedBytes"),
+                    now
+                )
+            )
+            return
+        }
+
+        val pack = ActiveReceiverPack(
+            packId = start.packId,
+            bulkRef = start.bulkRef,
+            startItemIndex = start.startItemIndex,
+            items = slice.toList(),
+            packedStreamBytes = expectedBytes
+        )
+        synchronized(packStateLock) {
+            activeReceiverPack = pack
+        }
+        transport.registerExpectedStream(
+            StreamExpectation(
+                sessionId = sessionId,
+                itemId = ItemId(start.packId),
+                bulkRef = start.bulkRef,
+                sizeBytes = expectedBytes
+            )
+        )
+        mutex.withLock {
+            if (_state.value.isTerminal) return
+            val cur = _state.value
+            val updated = cur.itemStates.toMutableMap()
+            for (item in slice) {
+                val existing = updated[item.id] ?: ItemTransferState(item)
+                updated[item.id] = existing.copy(phase = ItemPhase.Preparing, bulkRef = start.bulkRef)
+            }
+            _state.value = cur.copy(
+                phase = SessionPhase.TransferringItem,
+                currentItemIndex = start.startItemIndex,
+                itemStates = updated,
+                lastActivityMonotonicMs = now
+            )
+        }
+        sendSessionControl(
+            MessageTypes.PACK_READY,
+            ProtocolCodec.encodeBody(PackReadyBody(batch.id, start.packId)),
+            null
+        )
+    }
+
+    private suspend fun handlePackEnd(end: PackEndBody, now: Long) {
+        if (role != DeviceRole.Receiver) return
+        val batch = _state.value.batch ?: return
+        val pack = activeReceiverPack ?: return
+        if (end.batchId != batch.id || end.packId != pack.packId) {
+            dispatch(
+                ReducerEvent.TransportFailure(
+                    TransferFailure.ProtocolOrder("PACK_END did not match active pack"),
+                    now
+                )
+            )
+            return
+        }
+        pack.packEndDeferred.complete(end)
+    }
+
+    private suspend fun receivePackStream(
+        incoming: dev.glide.core.ports.IncomingStream,
+        pack: ActiveReceiverPack
+    ) {
+        val batch = _state.value.batch ?: run {
+            try { incoming.stream.close() } catch (_: Exception) {}
+            return
+        }
+        val commitChannel = Channel<PendingPackCommit>(capacity = 4)
+        val firstCommitError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val verifiedDigests = ConcurrentHashMap<ItemId, Sha256Digest>()
+        val committedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val committedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastProgressEmitNanos = java.util.concurrent.atomic.AtomicLong(0L)
+
+        val commitWorker = launchTracked(ioDispatcher) {
+            for (pending in commitChannel) {
+                try {
+                    val committed = receiveStore.commitVerified(pending.staging, pending.digest)
+                    _committedFiles.add(committed)
+                    _committedItemFiles[pending.item.id] = committed
+                    lastCommittedFileHandle = committed
+                    stagingHandles.remove(pending.item.id)
+                    pack.pendingStagings.remove(pending.item.id)
+                    committedCount.incrementAndGet()
+                    committedBytes.addAndGet(pending.actualBytes)
+                    if (isTrueResumeNegotiated() && pending.item.digest != null) {
+                        try {
+                            recordResumeBatchCommit?.invoke(sessionId, pending.item.id, pending.actualBytes, pending.digest)
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {}
+                    }
+                    historyStore?.updateItemOutcome(pending.item.id, "Verified", pending.actualBytes, pending.digest)
+                    if (isTrueResumeNegotiated() && itemHasResumeMetadata(pending.item)) {
+                        try {
+                            purgeResumeItemAuthority?.invoke(sessionId, pending.item.id)
+                        } catch (_: Exception) {}
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    firstCommitError.compareAndSet(null, err)
+                    stagingHandles.remove(pending.item.id)
+                    pack.pendingStagings.remove(pending.item.id)
+                    try { receiveStore.discardStaging(pending.staging) } catch (_: Exception) {}
+                    commitChannel.close(err)
+                    break
+                }
+            }
+        }
+
+        try {
+            val readResult = GlidePackStreamCodec.demuxPackStream(
+                input = incoming.stream,
+                expectedItems = pack.items,
+                openEntryStaging = { item ->
+                    firstCommitError.get()?.let { throw it }
+                    val staging = receiveStore.prepareStaging(
+                        sessionId = sessionId,
+                        itemId = item.id,
+                        expectedBytes = item.sizeBytes,
+                        displayName = item.name,
+                        mimeType = item.mimeType,
+                        relativePath = item.relativePath
+                    )
+                    stagingHandles[item.id] = staging
+                    pack.pendingStagings[item.id] = staging
+                    receiveStore.openStagingOutput(staging)
+                },
+                onEntryVerified = { idx, item, actualBytes, digest ->
+                    val staging = pack.pendingStagings[item.id]
+                        ?: throw IllegalStateException("Staging handle missing for ${item.name}")
+                    receiveStore.recordVerifiedStagingDigest(staging, digest)
+                    verifiedDigests[item.id] = digest
+                    firstCommitError.get()?.let { throw it }
+                    commitChannel.send(PendingPackCommit(idx, item, actualBytes, digest, staging))
+                },
+                onEntryFailed = { _, item, _ ->
+                    val staging = pack.pendingStagings.remove(item.id)
+                    stagingHandles.remove(item.id)
+                    if (staging != null) {
+                        try { receiveStore.discardStaging(staging) } catch (_: Exception) {}
+                    }
+                },
+                onProgress = { idx, _, payloadSoFar ->
+                    val tNow = System.nanoTime()
+                    val prev = lastProgressEmitNanos.get()
+                    if (tNow - prev >= 100_000_000L && lastProgressEmitNanos.compareAndSet(prev, tNow)) {
+                        updatePackTransferProgress(pack.startItemIndex, pack.items, idx, payloadSoFar)
+                    }
+                }
+            )
+
+            mutex.withLock {
+                if (!_state.value.isTerminal) {
+                    val cur = _state.value
+                    val updated = cur.itemStates.toMutableMap()
+                    for (item in pack.items) {
+                        val existing = updated[item.id] ?: ItemTransferState(item)
+                        updated[item.id] = existing.copy(
+                            phase = ItemPhase.Verifying,
+                            transferredBytes = item.sizeBytes,
+                            actualDigest = verifiedDigests[item.id]
+                        )
+                    }
+                    _state.value = cur.copy(
+                        phase = SessionPhase.VerifyingItem,
+                        currentItemIndex = pack.startItemIndex + pack.items.lastIndex,
+                        itemStates = updated,
+                        lastActivityMonotonicMs = clock()
+                    )
+                }
+            }
+
+            commitChannel.close()
+            commitWorker.join()
+            firstCommitError.get()?.let { throw it }
+
+            val packEnd = withTimeout(30_000L) { pack.packEndDeferred.await() }
+            if (packEnd.actualStreamBytes != dev.glide.core.protocol.DecimalByteCount.serialize(readResult.actualStreamBytes) ||
+                readResult.actualStreamBytes != pack.packedStreamBytes ||
+                packEnd.sha256 != readResult.packDigest
+            ) {
+                throw PackIntegrityException("PACK_END digest or byte count mismatch")
+            }
+
+            synchronized(packStateLock) {
+                if (activeReceiverPack === pack) activeReceiverPack = null
+            }
+            val nextStartIndex = pack.startItemIndex + pack.items.size
+            val isLastUnit = nextStartIndex >= batch.items.size
+            mutex.withLock {
+                if (!_state.value.isTerminal) {
+                    val cur = _state.value
+                    val updated = cur.itemStates.toMutableMap()
+                    for (item in pack.items) {
+                        val existing = updated[item.id] ?: ItemTransferState(item)
+                        updated[item.id] = existing.copy(
+                            phase = ItemPhase.Verified,
+                            transferredBytes = item.sizeBytes,
+                            actualDigest = verifiedDigests[item.id]
+                        )
+                    }
+                    _state.value = cur.copy(
+                        phase = if (isLastUnit) SessionPhase.AwaitingReceipt else SessionPhase.PreparingItem,
+                        currentItemIndex = if (isLastUnit) pack.startItemIndex + pack.items.lastIndex else nextStartIndex,
+                        itemStates = updated,
+                        lastActivityMonotonicMs = clock()
+                    )
+                }
+            }
+
+            sendSessionControl(
+                MessageTypes.PACK_RESULT,
+                ProtocolCodec.encodeBody(
+                    PackResultBody(
+                        batchId = batch.id,
+                        packId = pack.packId,
+                        status = "verified",
+                        verifiedCount = readResult.verifiedCount,
+                        totalVerifiedBytes = dev.glide.core.protocol.DecimalByteCount.serialize(readResult.totalVerifiedBytes),
+                        sha256 = readResult.packDigest
+                    )
+                ),
+                null
+            )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            commitChannel.close()
+            commitWorker.cancel()
+            cleanupUncommittedPackStagings(pack)
+            throw ce
+        } catch (e: Throwable) {
+            if (e is PackIntegrityException) {
+                commitChannel.close()
+                commitWorker.cancel()
+                try { commitWorker.join() } catch (_: Exception) {}
+            } else {
+                // Preserve already-verified queued commits on transport disconnect or pause.
+                commitChannel.close()
+                try { commitWorker.join() } catch (_: Exception) {}
+            }
+            cleanupUncommittedPackStagings(pack)
+            synchronized(packStateLock) {
+                if (activeReceiverPack === pack) activeReceiverPack = null
+            }
+            val failure = when {
+                e is PackIntegrityException -> TransferFailure.IntegrityMismatch(
+                    Sha256Digest("0".repeat(64)),
+                    Sha256Digest("0".repeat(64))
+                )
+                e is dev.glide.core.ports.ReceiveStoreException -> e.failure
+                e.isOutOfSpaceError() -> TransferFailure.InsufficientStorage(pack.packedStreamBytes, 0L)
+                isResumableBatchActive() && e is java.io.IOException ->
+                    TransferFailure.TransferInterrupted("Receive pack interrupted: ${e.message}")
+                else -> TransferFailure.WriteFailure("Receive pack failed: ${e.message}")
+            }
+            try {
+                if (!_state.value.isTerminal) {
+                    sendSessionControl(
+                        MessageTypes.PACK_RESULT,
+                        ProtocolCodec.encodeBody(
+                            PackResultBody(
+                                batchId = batch.id,
+                                packId = pack.packId,
+                                status = "failed",
+                                verifiedCount = committedCount.get(),
+                                totalVerifiedBytes = dev.glide.core.protocol.DecimalByteCount.serialize(committedBytes.get()),
+                                code = failure.code
+                            )
+                        ),
+                        null
+                    )
+                }
+            } catch (_: Exception) {}
+            if (!_state.value.isTerminal) {
+                dispatch(ReducerEvent.TransportFailure(failure, clock()))
+            }
+        } finally {
+            try { incoming.stream.close() } catch (_: Exception) {}
+        }
+    }
+
+    private suspend fun cleanupUncommittedPackStagings(pack: ActiveReceiverPack) {
+        val handles = synchronized(pack.pendingStagings) {
+            val list = pack.pendingStagings.entries.toList()
+            pack.pendingStagings.clear()
+            list
+        }
+        for ((itemId, handle) in handles) {
+            stagingHandles.remove(itemId)
+            try { receiveStore.discardStaging(handle) } catch (_: Exception) {}
+        }
+    }
+
+    private fun mapSenderPackFailure(error: Throwable): TransferFailure {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is java.io.FileNotFoundException) {
+                return TransferFailure.SourceUnavailable("Source file unavailable: ${cur.message}")
+            }
+            if (cur is PackIntegrityException) {
+                return TransferFailure.IntegrityMismatch(
+                    Sha256Digest("0".repeat(64)),
+                    Sha256Digest("0".repeat(64))
+                )
+            }
+            cur = cur.cause
+        }
+        return when {
+            isResumableBatchActive() && (error is java.io.IOException || error is java.io.EOFException) ->
+                TransferFailure.TransferInterrupted("Transfer interrupted: ${error.message}")
+            error is java.io.EOFException || error is java.io.IOException || error is IllegalStateException ->
+                TransferFailure.ReadFailure("Stream read failed: ${error.message}")
+            else ->
+                TransferFailure.TransferInterrupted("Stream transfer failed: ${error.message}")
+        }
+    }
+
+    private fun updatePackTransferProgress(
+        startItemIndex: Int,
+        packItems: List<TransferItem>,
+        currentLocalIndex: Int,
+        packPayloadBytesSoFar: Long
+    ) {
+        val cur = _state.value
+        if (cur.isTerminal || cur.phase != SessionPhase.TransferringItem) return
+        var remaining = packPayloadBytesSoFar
+        val updated = cur.itemStates.toMutableMap()
+        for (i in 0..currentLocalIndex.coerceAtMost(packItems.lastIndex)) {
+            val item = packItems[i]
+            val itemBytes = minOf(item.sizeBytes, remaining.coerceAtLeast(0L))
+            remaining -= itemBytes
+            val existing = updated[item.id] ?: ItemTransferState(item)
+            if (existing.phase != ItemPhase.Verified) {
+                updated[item.id] = existing.copy(
+                    phase = ItemPhase.Streaming,
+                    transferredBytes = maxOf(existing.transferredBytes, itemBytes)
+                )
+            }
+        }
+        _state.value = cur.copy(
+            currentItemIndex = startItemIndex + currentLocalIndex.coerceAtMost(packItems.lastIndex),
+            itemStates = updated,
+            lastActivityMonotonicMs = clock()
+        )
     }
 
     private suspend fun observeIncomingStreams() {
@@ -3380,6 +4259,15 @@ class TransferCoordinator(
                         resumeStart
                     )
                 }
+                return@collect
+            }
+
+            val receiverPack = activeReceiverPack
+            if (receiverPack != null && incoming.bulkRef == receiverPack.bulkRef) {
+                val job = launchTracked(ioDispatcher) {
+                    receivePackStream(incoming, receiverPack)
+                }
+                receiverPack.job = job
                 return@collect
             }
 

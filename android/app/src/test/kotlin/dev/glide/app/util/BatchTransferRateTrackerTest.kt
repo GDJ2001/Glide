@@ -90,6 +90,20 @@ class BatchTransferRateTrackerTest {
     }
 
     @Test
+    fun itemBoundaryTransition_whenEmitOnItemBoundaryFalse_respectsFiveHzThrottle() {
+        val tracker = createTracker(minSampleIntervalMs = 200L)
+        tracker.updateProgress(cumulativeBatchBytes = 0L, currentItemIndex = 1, emitOnItemBoundary = false)
+
+        virtualTimeMs = 1050L
+        val throttled = tracker.updateProgress(cumulativeBatchBytes = 50_000L, currentItemIndex = 2, emitOnItemBoundary = false)
+        assertFalse(throttled.shouldEmitUiUpdate)
+
+        virtualTimeMs = 1210L
+        val emitted = tracker.updateProgress(cumulativeBatchBytes = 90_000L, currentItemIndex = 3, emitOnItemBoundary = false)
+        assertTrue(emitted.shouldEmitUiUpdate)
+    }
+
+    @Test
     fun monotonicBatchRate_acrossItemBoundaries_preservesContinuousSpeed() {
         val tracker = createTracker(minSampleIntervalMs = 200L, emaAlpha = 0.5)
 

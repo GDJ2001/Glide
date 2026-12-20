@@ -13,6 +13,7 @@ object NegotiationConstants {
     const val CAPABILITY_STREAM_V1: String = "stream-v1"
     const val CAPABILITY_SHA256: String = "sha256"
     const val CAPABILITY_FOLDER_V1: String = "folder-v1"
+    const val CAPABILITY_PACK_V1: String = "pack-v1"
     const val CAPABILITY_PERSISTENT_IDENTITY_V1: String = "identity-v1"
     const val CAPABILITY_TRUE_RESUME_V1: String = "resume-v1"
 
@@ -25,7 +26,7 @@ object NegotiationConstants {
      * channel binding and trusted-session enforcement.
      */
     val OPTIONAL_CAPABILITIES: Set<String> =
-        setOf(CAPABILITY_FOLDER_V1)
+        setOf(CAPABILITY_FOLDER_V1, CAPABILITY_PACK_V1)
 
     val TRUST_EXTENSION_CAPABILITIES: Set<String> =
         setOf(

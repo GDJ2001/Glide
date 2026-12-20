@@ -503,4 +503,110 @@ final class GlideTransferEngineTests: XCTestCase {
             XCTAssertTrue(msg.contains("expired"))
         }
     }
+
+    // MARK: - pack-v1 Coalesced Transfer & Legacy Fallback
+
+    func testMultiFilePackV1TransferAndLegacyFallback() async throws {
+        final class ProgressLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values = [Double]()
+            func append(_ v: Double) {
+                lock.lock()
+                values.append(v)
+                lock.unlock()
+            }
+            func snapshot() -> [Double] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+
+        let identity = try KeychainIdentityManager.shared.getOrCreateTlsIdentity()
+        var urls = [URL]()
+        var expectedHashes = [String: String]()
+
+        let emptyUrl = try createTestFile(named: "empty_0.txt", size: 0, pattern: 0x00)
+        urls.append(emptyUrl)
+        expectedHashes["empty_0.txt"] = try sha256Hex(for: emptyUrl)
+        for i in 1...12 {
+            let name = "tiny_\(i).dat"
+            let url = try createTestFile(named: name, size: i * 137, pattern: UInt8((i * 19) % 256))
+            urls.append(url)
+            expectedHashes[name] = try sha256Hex(for: url)
+        }
+
+        for receiverPackEnabled in [true, false] {
+            let listener = GlideNetworkListener()
+            let authority = LanInvitationAuthority()
+            let box = ConnectionBox()
+            let runDest = tempDir.appendingPathComponent("pack_dest_\(receiverPackEnabled)", isDirectory: true)
+            try FileManager.default.createDirectory(at: runDest, withIntermediateDirectories: true)
+
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+                do {
+                    try listener.start(
+                        port: 0,
+                        tlsIdentity: identity,
+                        onReady: { continuation.resume(returning: $0) },
+                        onFailure: { continuation.resume(throwing: $0) },
+                        onConnection: { conn in Task { await box.setConnection(conn) } }
+                    )
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+            defer { listener.stop() }
+
+            let (invitation, _) = try AppleInvitationManager.publish(
+                listener: listener,
+                authority: authority,
+                deviceName: "PackReceiver",
+                platform: "macos"
+            )
+
+            let senderEngine = GlideTransferEngine(storageDirectory: senderDir, enablePackStreaming: true)
+            let receiverEngine = GlideTransferEngine(storageDirectory: receiverDir, enablePackStreaming: receiverPackEnabled)
+            let progressLog = ProgressLog()
+
+            let receiveTask = Task<Int, Error> {
+                let conn = try await box.getConnection()
+                return try await receiverEngine.receiveInboundConnection(
+                    connection: conn,
+                    authority: authority,
+                    destinationDirectory: runDest,
+                    localDeviceName: "PackReceiver",
+                    onConsent: { _, count, _ in
+                        XCTAssertEqual(count, urls.count)
+                        return true
+                    }
+                )
+            }
+
+            let sent = try await senderEngine.sendFiles(
+                fileUrls: urls,
+                to: invitation,
+                localDeviceName: "PackSender"
+            ) { fraction, _, _, _ in
+                progressLog.append(fraction)
+            }
+
+            let received = try await receiveTask.value
+            XCTAssertEqual(sent, urls.count)
+            XCTAssertEqual(received, urls.count)
+
+            for (name, expectedHash) in expectedHashes {
+                let committed = runDest.appendingPathComponent(name)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: committed.path))
+                XCTAssertEqual(try sha256Hex(for: committed), expectedHash)
+            }
+
+            let recorded = progressLog.snapshot()
+            XCTAssertFalse(recorded.isEmpty)
+            for i in 1..<recorded.count {
+                XCTAssertGreaterThanOrEqual(recorded[i], recorded[i - 1])
+            }
+            XCTAssertEqual(recorded.last ?? 0.0, 1.0, accuracy: 0.0001)
+        }
+    }
 }

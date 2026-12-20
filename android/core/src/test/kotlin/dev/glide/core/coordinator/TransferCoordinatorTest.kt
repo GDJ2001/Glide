@@ -641,7 +641,8 @@ class TransferCoordinatorTest {
                 historyStore = sHistory,
                 scope = this,
                 senderBatch = batch,
-                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3)
+                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3),
+                enablePackStreaming = false
             )
 
             val receiverCoordinator = TransferCoordinator(
@@ -758,7 +759,8 @@ class TransferCoordinatorTest {
                 historyStore = sHistory,
                 scope = this,
                 senderBatch = batch,
-                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3)
+                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3),
+                enablePackStreaming = false
             )
 
             val receiverCoordinator = TransferCoordinator(
@@ -880,7 +882,8 @@ class TransferCoordinatorTest {
                 historyStore = sHistory,
                 scope = this,
                 senderBatch = batch,
-                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3)
+                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3),
+                enablePackStreaming = false
             )
 
             val receiverCoordinator = TransferCoordinator(
@@ -1243,7 +1246,8 @@ class TransferCoordinatorTest {
                 receiveStore = rReceiveStore,
                 scope = this,
                 senderBatch = batch,
-                sourceMap = mapOf(id1 to h1, id2 to h2)
+                sourceMap = mapOf(id1 to h1, id2 to h2),
+                enablePackStreaming = false
             )
             val receiverCoordinator = TransferCoordinator(
                 sessionId = sessionId,

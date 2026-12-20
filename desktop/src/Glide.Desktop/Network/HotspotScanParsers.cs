@@ -18,6 +18,8 @@ public static partial class HotspotScanParsers
         string currentSecurity = "wpa2";
         int? currentSignal = null;
         string currentBand = string.Empty;
+        string currentRadioType = string.Empty;
+        int currentChannel = 0;
         bool hasBssidData = false;
 
         void FlushCurrent()
@@ -30,7 +32,9 @@ public static partial class HotspotScanParsers
                 Band: currentBand,
                 IsConnected: false,
                 HasSavedProfile: false,
-                Kind: DesktopHotspotDiscoveryClassifier.ClassifySsid(currentSsid)));
+                Kind: DesktopHotspotDiscoveryClassifier.ClassifySsid(currentSsid),
+                RadioType: currentRadioType,
+                Channel: currentChannel));
         }
 
         foreach (string rawLine in output.Split('\n'))
@@ -45,6 +49,8 @@ public static partial class HotspotScanParsers
                 currentSecurity = "wpa2";
                 currentSignal = null;
                 currentBand = string.Empty;
+                currentRadioType = string.Empty;
+                currentChannel = 0;
                 hasBssidData = false;
                 continue;
             }
@@ -58,6 +64,8 @@ public static partial class HotspotScanParsers
                     FlushCurrent();
                     currentSignal = null;
                     currentBand = string.Empty;
+                    currentRadioType = string.Empty;
+                    currentChannel = 0;
                 }
                 hasBssidData = true;
                 continue;
@@ -78,12 +86,31 @@ public static partial class HotspotScanParsers
                 }
                 hasBssidData = true;
             }
+            else if (trimmedStart.StartsWith("Radio type", StringComparison.OrdinalIgnoreCase))
+            {
+                string? radioVal = ExtractAfterFirstColonPreservingSsid(trimmedStart)?.Trim();
+                if (!string.IsNullOrEmpty(radioVal))
+                {
+                    currentRadioType = radioVal;
+                }
+                hasBssidData = true;
+            }
             else if (trimmedStart.StartsWith("Band", StringComparison.OrdinalIgnoreCase))
             {
                 string? bandVal = ExtractAfterFirstColonPreservingSsid(trimmedStart)?.Trim();
                 if (!string.IsNullOrEmpty(bandVal))
                 {
                     currentBand = bandVal;
+                }
+                hasBssidData = true;
+            }
+            else if (trimmedStart.StartsWith("Channel", StringComparison.OrdinalIgnoreCase))
+            {
+                Match chMatch = SignalPercentRegex().Match(trimmedStart);
+                if (chMatch.Success &&
+                    int.TryParse(chMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ch))
+                {
+                    currentChannel = ch;
                 }
                 hasBssidData = true;
             }
@@ -127,6 +154,195 @@ public static partial class HotspotScanParsers
         }
 
         return isConnected && !string.IsNullOrWhiteSpace(ssid) ? ssid : null;
+    }
+
+    public static HotspotActiveLinkTelemetry? ParseNetshActiveLinkTelemetry(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return null;
+
+        var connected = new List<HotspotActiveLinkTelemetry>();
+        bool hasSection = false;
+        bool isConnected = false;
+        string? ssid = null;
+        string band = string.Empty;
+        int channel = 0;
+        string radioType = string.Empty;
+        int signal = 0;
+        int rssi = 0;
+        int rxRate = 0;
+        int txRate = 0;
+
+        void Flush()
+        {
+            if (!hasSection || !isConnected) return;
+            connected.Add(new HotspotActiveLinkTelemetry(
+                Ssid: ssid,
+                Band: band,
+                Channel: channel,
+                RadioType: radioType,
+                SignalPercent: signal,
+                RssiDbm: rssi,
+                RxRateMbps: rxRate,
+                TxRateMbps: txRate,
+                IsMloOrDualLink: radioType.Contains("802.11be", StringComparison.OrdinalIgnoreCase),
+                ActiveWifiAdapterCount: 1,
+                SecondaryBand: null));
+        }
+
+        foreach (string rawLine in output.Split('\n'))
+        {
+            string line = rawLine.TrimEnd('\r').TrimStart();
+            if (line.StartsWith("Name", StringComparison.OrdinalIgnoreCase) && line.Contains(':'))
+            {
+                Flush();
+                hasSection = true;
+                isConnected = false;
+                ssid = null;
+                band = string.Empty;
+                channel = 0;
+                radioType = string.Empty;
+                signal = 0;
+                rssi = 0;
+                rxRate = 0;
+                txRate = 0;
+                continue;
+            }
+
+            if (!hasSection) continue;
+
+            if (line.StartsWith("State", StringComparison.OrdinalIgnoreCase))
+            {
+                string? state = ExtractAfterFirstColonPreservingSsid(line)?.Trim();
+                isConnected = string.Equals(state, "connected", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (line.StartsWith("SSID", StringComparison.OrdinalIgnoreCase) &&
+                     !line.StartsWith("BSSID", StringComparison.OrdinalIgnoreCase))
+            {
+                ssid = ExtractAfterFirstColonPreservingSsid(line)?.Trim();
+            }
+            else if (line.StartsWith("Band", StringComparison.OrdinalIgnoreCase))
+            {
+                band = ExtractAfterFirstColonPreservingSsid(line)?.Trim() ?? string.Empty;
+            }
+            else if (line.StartsWith("Channel", StringComparison.OrdinalIgnoreCase))
+            {
+                channel = ParseFirstInt(line);
+            }
+            else if (line.StartsWith("Radio type", StringComparison.OrdinalIgnoreCase))
+            {
+                radioType = ExtractAfterFirstColonPreservingSsid(line)?.Trim() ?? string.Empty;
+            }
+            else if (line.StartsWith("Receive rate", StringComparison.OrdinalIgnoreCase))
+            {
+                rxRate = ParseFirstInt(line);
+            }
+            else if (line.StartsWith("Transmit rate", StringComparison.OrdinalIgnoreCase))
+            {
+                txRate = ParseFirstInt(line);
+            }
+            else if (line.StartsWith("Signal", StringComparison.OrdinalIgnoreCase))
+            {
+                signal = Math.Clamp(ParseFirstInt(line), 0, 100);
+            }
+            else if (line.StartsWith("Rssi", StringComparison.OrdinalIgnoreCase))
+            {
+                Match rm = SignedIntRegex().Match(line);
+                if (rm.Success && int.TryParse(rm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int r))
+                {
+                    rssi = r;
+                }
+            }
+        }
+
+        Flush();
+        if (connected.Count == 0) return null;
+
+        HotspotActiveLinkTelemetry primary = connected
+            .OrderByDescending(static t => HotspotBandScorer.EvaluateActiveLink(t).Score)
+            .First();
+
+        HotspotActiveLinkTelemetry? secondary = connected.FirstOrDefault(t =>
+            !ReferenceEquals(t, primary) &&
+            !string.IsNullOrWhiteSpace(t.Band) &&
+            !string.Equals(t.Band, primary.Band, StringComparison.OrdinalIgnoreCase));
+
+        bool isDual = secondary != null || primary.IsMloOrDualLink;
+        int combinedRx = secondary != null ? primary.RxRateMbps + secondary.RxRateMbps : primary.RxRateMbps;
+        int combinedTx = secondary != null ? primary.TxRateMbps + secondary.TxRateMbps : primary.TxRateMbps;
+
+        return primary with
+        {
+            RxRateMbps = combinedRx,
+            TxRateMbps = combinedTx,
+            IsMloOrDualLink = isDual,
+            ActiveWifiAdapterCount = connected.Count,
+            SecondaryBand = secondary?.Band
+        };
+    }
+
+    public static HotspotActiveLinkTelemetry? ParseNmcliActiveLinkTelemetry(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return null;
+
+        var connected = new List<HotspotActiveLinkTelemetry>();
+        foreach (string rawLine in output.Split('\n'))
+        {
+            string line = rawLine.TrimEnd('\r');
+            if (string.IsNullOrWhiteSpace(line)) continue;
+
+            List<string> cols = SplitNmcliTerseLine(line);
+            if (cols.Count < 4) continue;
+            if (!cols[0].Trim().Equals("yes", StringComparison.OrdinalIgnoreCase)) continue;
+
+            string ssid = cols[1];
+            int signal = int.TryParse(cols[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s)
+                ? Math.Clamp(s, 0, 100)
+                : 0;
+            string band = FormatFrequencyBand(cols[3]);
+            int rateMbps = cols.Count >= 5 ? ParseFirstInt(cols[4]) : 0;
+            int channel = cols.Count >= 6 ? ParseFirstInt(cols[5]) : 0;
+            int estRssi = signal > 0 ? (int)Math.Round((0.5 * signal) - 100.0) : 0;
+
+            connected.Add(new HotspotActiveLinkTelemetry(
+                Ssid: ssid,
+                Band: band,
+                Channel: channel,
+                RadioType: string.Empty,
+                SignalPercent: signal,
+                RssiDbm: estRssi,
+                RxRateMbps: rateMbps,
+                TxRateMbps: rateMbps,
+                IsMloOrDualLink: false,
+                ActiveWifiAdapterCount: 1,
+                SecondaryBand: null));
+        }
+
+        if (connected.Count == 0) return null;
+
+        HotspotActiveLinkTelemetry primary = connected
+            .OrderByDescending(static t => HotspotBandScorer.EvaluateActiveLink(t).Score)
+            .First();
+        HotspotActiveLinkTelemetry? secondary = connected.FirstOrDefault(t =>
+            !ReferenceEquals(t, primary) &&
+            !string.IsNullOrWhiteSpace(t.Band) &&
+            !string.Equals(t.Band, primary.Band, StringComparison.OrdinalIgnoreCase));
+
+        return primary with
+        {
+            RxRateMbps = secondary != null ? primary.RxRateMbps + secondary.RxRateMbps : primary.RxRateMbps,
+            TxRateMbps = secondary != null ? primary.TxRateMbps + secondary.TxRateMbps : primary.TxRateMbps,
+            IsMloOrDualLink = secondary != null,
+            ActiveWifiAdapterCount = connected.Count,
+            SecondaryBand = secondary?.Band
+        };
+    }
+
+    private static int ParseFirstInt(string text)
+    {
+        Match m = SignalPercentRegex().Match(text);
+        return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int val)
+            ? val
+            : 0;
     }
 
     public static HashSet<string> ParseSavedProfileNames(string? output)
@@ -312,4 +528,7 @@ public static partial class HotspotScanParsers
 
     [GeneratedRegex(@"(\d+)", RegexOptions.CultureInvariant)]
     private static partial Regex SignalPercentRegex();
+
+    [GeneratedRegex(@"(-?\d+)", RegexOptions.CultureInvariant)]
+    private static partial Regex SignedIntRegex();
 }

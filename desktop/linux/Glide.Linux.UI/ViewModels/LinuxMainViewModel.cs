@@ -697,6 +697,66 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         set => SetProperty(ref _showHostManualCredentials, value);
     }
 
+    private BridgeBandOption _selectedBridgeBandOption;
+    public ObservableCollection<BridgeBandOption> BridgeBandOptions { get; } =
+    [
+        new(HotspotBandPreference.SmartAuto5GhzPriority, "Smart Auto (5 GHz Priority)"),
+        new(HotspotBandPreference.FiveGhzHighSpeed, "5 GHz High-Speed"),
+        new(HotspotBandPreference.TwoPointFourGhzLongRange, "2.4 GHz Long-Range")
+    ];
+
+    public BridgeBandOption SelectedBridgeBandOption
+    {
+        get => _selectedBridgeBandOption;
+        set
+        {
+            if (value != null && SetProperty(ref _selectedBridgeBandOption, value))
+            {
+                _directBridge.BandPreference = value.Preference;
+                OnPropertyChanged(nameof(SelectedBridgeBandMode));
+                if (IsDirectBridgeHosting && !IsTransferActive && !IsDirectBridgeBusy)
+                {
+                    _ = RehostBridgeForBandChangeAsync(value.Preference);
+                }
+            }
+        }
+    }
+
+    public HotspotBandPreference SelectedBridgeBandMode
+    {
+        get => _selectedBridgeBandOption.Preference;
+        set
+        {
+            BridgeBandOption? match = BridgeBandOptions.FirstOrDefault(o => o.Preference == value);
+            if (match != null) SelectedBridgeBandOption = match;
+        }
+    }
+
+    public bool HasActiveBridgeLinkScore =>
+        _directBridgeSnapshot.ActiveLinkScore is not null ||
+        (_directBridgeSnapshot.IsActive && !string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveBand));
+
+    public string BridgeActiveBandLabel => _directBridgeSnapshot.ActiveBand ?? string.Empty;
+
+    public string BridgeLinkScoreBadgeText
+    {
+        get
+        {
+            HotspotBandScoreResult? score = _directBridgeSnapshot.ActiveLinkScore;
+            if (score == null)
+            {
+                return string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveBand)
+                    ? string.Empty
+                    : $"Active Band: {_directBridgeSnapshot.ActiveBand}";
+            }
+
+            string rateText = score.EstimatedGoodputMbps > 0
+                ? $" · ~{Math.Round(score.EstimatedGoodputMbps)} Mbps"
+                : string.Empty;
+            return $"{score.BandSummaryLabel}{rateText} · Score {score.Score}/100 ({score.QualityRating})";
+        }
+    }
+
     public bool IsDirectBridgeHosting => _directBridgeSnapshot.IsHosting;
     public bool IsDirectBridgeBusy => _directBridgeSnapshot.IsBusy || IsPcHotspotBusy;
     public bool IsDirectBridgeActive => _directBridgeSnapshot.IsActive;
@@ -928,11 +988,13 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             (localIp, timeout, ct) => _mdnsDiscovery.RefreshSubnetPeersAsync(localIp, timeout, ct),
             () => _mdnsDiscovery.Snapshot.Peers);
         _hotspotDiscovery.SnapshotChanged += snapshot => OnUi(() => ApplyHotspotDiscoverySnapshot(snapshot));
+        _selectedBridgeBandOption = BridgeBandOptions[0];
         _directBridge = new DesktopDirectBridgeService(
             _hotspotService,
             (IDesktopHotspotScanner)_hotspotService,
             (localIp, timeout, ct) => _mdnsDiscovery.RefreshSubnetPeersAsync(localIp, timeout, ct),
-            () => _mdnsDiscovery.Snapshot.Peers);
+            () => _mdnsDiscovery.Snapshot.Peers,
+            isTransferBusy: () => IsTransferActive || _runtime.IsBusy || Transfer.IsPaused);
         _directBridge.SnapshotChanged += snapshot => OnUi(() => ApplyDirectBridgeSnapshot(snapshot));
         DesktopPersistentState persisted = _stateStore.Load();
         _downloadDirectory = persisted.Settings.ReceiveDirectory;
@@ -1067,12 +1129,15 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 SelectedSendMethod = SendMethod.SavedDevice;
                 SelectedTrustedPeer = trusted;
                 ActivePage = LinuxPage.Send;
-                StatusMessage = $"{trusted.DisplayName} selected on hotspot. Add files or click Send to continue.";
+                StatusMessage = StagedItems.Count > 0
+                    ? $"{trusted.DisplayName} selected on this bridge ({StagedItems.Count} file(s) ready). Click Send."
+                    : $"{trusted.DisplayName} selected on this bridge. Add files to send.";
                 return;
             }
 
             ActivePage = LinuxPage.Pair;
             _pairing.BeginFindDevices();
+            StatusMessage = $"Open Pair devices on {row.Peer.DeviceName} to show a 6-digit pairing code.";
         });
 
         RemoveStagedItemCommand = new RelayCommand(p =>
@@ -1455,11 +1520,13 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             try
             {
                 var peer = SelectedTrustedPeer;
-                var candidateEndpoints = await TrustedEndpointResolver.ResolveCandidatesFastAsync(
-                    _mdnsDiscovery,
+                var candidateEndpoints = MergeWithLiveBridgeCandidates(
                     peer,
-                    maxWaitMs: 350,
-                    cancellationToken: _activeTransferCts.Token);
+                    await TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                        _mdnsDiscovery,
+                        peer,
+                        maxWaitMs: 350,
+                        cancellationToken: _activeTransferCts.Token));
                 var request = new DesktopSendRequest(
                     Host: peer.LastKnownHost ?? "",
                     Port: peer.LastKnownPort ?? 0,
@@ -1468,12 +1535,14 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                     TrustManager: _trustManager,
                     ExpectedPeerFingerprintHex: peer.FingerprintHex,
                     CandidateDetails: candidateEndpoints.Count > 0 ? candidateEndpoints : null,
-                    RefreshCandidatesAsync: ct =>
-                        TrustedEndpointResolver.ResolveCandidatesFastAsync(
-                            _mdnsDiscovery,
+                    RefreshCandidatesAsync: async ct =>
+                        MergeWithLiveBridgeCandidates(
                             peer,
-                            maxWaitMs: 450,
-                            cancellationToken: ct),
+                            await TrustedEndpointResolver.ResolveCandidatesFastAsync(
+                                _mdnsDiscovery,
+                                peer,
+                                maxWaitMs: 450,
+                                cancellationToken: ct)),
                     ResumeStore: _resumeStore);
                 DesktopTransferResult result = await _runtime.SendTrustedAsync(request, this, _activeTransferCts.Token);
                 StatusMessage = result.Message;
@@ -1840,6 +1909,28 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         }
     }
 
+    private async Task EnsureListenerReadyForBridgeAsync(bool probeDirectBridge)
+    {
+        _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+        RefreshNetworkReadiness();
+        if (!IsListening)
+        {
+            await ExecuteToggleListenerAsync();
+        }
+        else
+        {
+            RefreshInvitation(announceReady: false);
+        }
+        if (probeDirectBridge)
+        {
+            _ = _directBridge.ProbeBridgedPeersAsync(_lifetimeCts.Token);
+        }
+        else
+        {
+            _ = _hotspotDiscovery.ProbeConnectedHotspotPeersAsync(cancellationToken: _lifetimeCts.Token);
+        }
+    }
+
     private async Task ExecuteJoinDirectBridgeSafelyAsync()
     {
         try
@@ -1849,8 +1940,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 cancellationToken: _lifetimeCts.Token);
             if (bridged)
             {
-                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
-                RefreshNetworkReadiness();
+                await EnsureListenerReadyForBridgeAsync(probeDirectBridge: true);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1866,8 +1956,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             bool bridged = await _directBridge.ConnectToBridgeAsync(candidate, _lifetimeCts.Token);
             if (bridged)
             {
-                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
-                RefreshNetworkReadiness();
+                await EnsureListenerReadyForBridgeAsync(probeDirectBridge: true);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1888,6 +1977,11 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             PcHotspotPassphrase = "";
             PcHotspotStatusText = "Direct Bridge stopped.";
             OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+            _runtime.UpdateAdaptiveIoOptions(DesktopTransferIoOptions.Default);
+            if (_listenerSupervisor.Listener is { } listener)
+            {
+                listener.SocketBufferBytes = DesktopTransferIoOptions.DefaultSocketBufferBytes;
+            }
             _mdnsDiscovery.NotifyNetworkInterfacesChanged();
             RefreshNetworkReadiness();
             if (IsListening) RefreshInvitation(announceReady: false);
@@ -1895,6 +1989,29 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             StatusMessage = $"Could not disconnect bridge: {ex.Message}";
+        }
+    }
+
+    private async Task RehostBridgeForBandChangeAsync(HotspotBandPreference newMode)
+    {
+        try
+        {
+            DesktopHotspotHostInfo? info = await _directBridge.StartHostingBridgeAsync(DeviceName, newMode, _lifetimeCts.Token);
+            if (info != null)
+            {
+                PcHotspotSsid = info.Ssid;
+                PcHotspotPassphrase = info.Passphrase;
+                IsPcHotspotActive = true;
+                PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
+                    ? $"Direct Bridge '{info.Ssid}' ({info.ActiveBand}) active."
+                    : $"Direct Bridge '{info.Ssid}' ({info.ActiveBand}) active on {info.LocalIpAddress}.";
+                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
+                RefreshNetworkReadiness();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Could not switch bridge band: {ex.Message}";
         }
     }
 
@@ -1908,6 +2025,18 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         OnPropertyChanged(nameof(DirectBridgeStatusText));
         OnPropertyChanged(nameof(DirectBridgeHostButtonText));
         OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+        OnPropertyChanged(nameof(HasActiveBridgeLinkScore));
+        OnPropertyChanged(nameof(BridgeActiveBandLabel));
+        OnPropertyChanged(nameof(BridgeLinkScoreBadgeText));
+
+        DesktopTransferIoOptions tuned = snapshot.IsActive
+            ? AdaptiveLinkTransportTuner.CreateIoOptions(snapshot.ActiveLinkScore)
+            : DesktopTransferIoOptions.Default;
+        _runtime.UpdateAdaptiveIoOptions(tuned);
+        if (_listenerSupervisor.Listener is { } listener)
+        {
+            listener.SocketBufferBytes = tuned.SocketBufferBytes;
+        }
 
         DirectBridgeCandidates.Clear();
         foreach (DirectBridgeCandidate candidate in snapshot.Candidates)
@@ -1943,8 +2072,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             bool joined = await _hotspotDiscovery.JoinAndDiscoverAsync(network, passphrase, _lifetimeCts.Token);
             if (joined)
             {
-                _mdnsDiscovery.NotifyNetworkInterfacesChanged();
-                RefreshNetworkReadiness();
+                await EnsureListenerReadyForBridgeAsync(probeDirectBridge: false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -2399,6 +2527,12 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         OnUi(() => CurrentTransferFile = $"{itemName} ({status})");
     }
 
+    public void OnItemStatusBatch(DesktopTransferDirection direction, IReadOnlyList<string> itemNames, string status)
+    {
+        if (itemNames.Count == 0) return;
+        OnUi(() => CurrentTransferFile = $"{itemNames[^1]} ({status})");
+    }
+
     public void OnHistory(DesktopHistoryEntry entry)
     {
         _stateStore.AppendVerifiedHistory(entry);
@@ -2407,6 +2541,50 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             Transfer.RecordVerifiedFile(entry);
             HistoryItems.Insert(0, ToHistoryItem(entry));
         });
+    }
+
+    public void OnHistoryBatch(IReadOnlyList<DesktopHistoryEntry> entries)
+    {
+        if (entries.Count == 0) return;
+
+        _stateStore.AppendVerifiedHistoryBatch(entries);
+        OnUi(() =>
+        {
+            foreach (DesktopHistoryEntry entry in entries)
+            {
+                Transfer.RecordVerifiedFile(entry);
+                HistoryItems.Insert(0, ToHistoryItem(entry));
+            }
+        });
+    }
+
+    private IReadOnlyList<TrustedEndpointCandidate> MergeWithLiveBridgeCandidates(
+        DesktopTrustedPeer peer,
+        IReadOnlyList<TrustedEndpointCandidate> resolved)
+    {
+        var livePeers = _directBridgeSnapshot.BridgedPeers
+            .Concat(_hotspotDiscoverySnapshot.HotspotPeers)
+            .ToArray();
+        if (livePeers.Length == 0) return resolved;
+
+        IReadOnlyList<TrustedEndpointCandidate> bridgeCandidates =
+            TrustedEndpointResolver.ResolveCandidates(peer, livePeers)
+                .Where(static c => !c.IsSavedEndpoint)
+                .ToArray();
+        if (bridgeCandidates.Count == 0) return resolved;
+
+        var merged = new List<TrustedEndpointCandidate>(TrustedEndpointResolver.DefaultMaxCandidates);
+        var seen = new HashSet<(string Host, int Port)>();
+        foreach (TrustedEndpointCandidate candidate in bridgeCandidates.Concat(resolved))
+        {
+            var key = (candidate.Endpoint.Address, candidate.Endpoint.Port);
+            if (seen.Add(key))
+            {
+                merged.Add(candidate);
+                if (merged.Count >= TrustedEndpointResolver.DefaultMaxCandidates) break;
+            }
+        }
+        return merged;
     }
 
     private static LinuxHistoryItemViewModel ToHistoryItem(DesktopHistoryEntry entry) =>

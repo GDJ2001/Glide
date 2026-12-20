@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Glide.Core.Codec;
 using Glide.Core.Models;
+using Glide.Core.Pack;
 using Glide.Core.Pairing;
 using Glide.Core.Security;
 using Glide.Core.Storage;
@@ -31,7 +32,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
     private const int StreamBufferBytes = 65_520;
 
     private readonly IDesktopTransferDiagnostics _diagnostics;
-    private readonly DesktopTransferIoOptions _ioOptions;
+    private volatile DesktopTransferIoOptions _ioOptions;
     private readonly TransferBufferPool _bufferPool;
     private readonly DesktopTimeoutPolicy _timeoutPolicy;
     private readonly DesktopResumeSnapshotCache _snapshotCache;
@@ -58,6 +59,11 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
     public IDesktopTransferDiagnostics Diagnostics => _diagnostics;
     public DesktopTransferIoOptions IoOptions => _ioOptions;
+    public void UpdateAdaptiveIoOptions(DesktopTransferIoOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _ioOptions = options;
+    }
     public TransferBufferPool BufferPool => _bufferPool;
     public DesktopTimeoutPolicy TimeoutPolicy => _timeoutPolicy;
     public DesktopTransferDiagnosticSample? LastDiagnosticSample { get; private set; }
@@ -190,7 +196,8 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         expectedSpkiSha256: invitation.SpkiSha256,
                         cancellationToken,
                         tcpConnectTimeout: _timeoutPolicy.TcpConnectTimeout,
-                        tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout);
+                        tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout,
+                        socketBufferBytes: _ioOptions.SocketBufferBytes);
                     break;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -330,7 +337,8 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         expectedSpkiSha256: invitation.SpkiSha256,
                         cancellationToken,
                         tcpConnectTimeout: _timeoutPolicy.TcpConnectTimeout,
-                        tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout);
+                        tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout,
+                        socketBufferBytes: _ioOptions.SocketBufferBytes);
                     break;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -595,7 +603,8 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     expectedSpkiSha256: null,
                     resolutionBudgetCts.Token,
                     tcpConnectTimeout: connectTimeout,
-                    tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout);
+                    tlsHandshakeTimeout: _timeoutPolicy.TlsHandshakeTimeout,
+                    socketBufferBytes: _ioOptions.SocketBufferBytes);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1311,9 +1320,11 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         JsonArray optionalCapabilities =
             trustManager == null
                 ? new JsonArray(
-                    ProtocolCapabilities.FolderV1)
+                    ProtocolCapabilities.FolderV1,
+                    ProtocolCapabilities.PackV1)
                 : new JsonArray(
                     ProtocolCapabilities.FolderV1,
+                    ProtocolCapabilities.PackV1,
                     ProtocolCapabilities.IdentityV1);
         var resumeStore = trustManager != null ? request.ResumeStore : null;
         if (resumeStore != null)
@@ -1610,10 +1621,51 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
         try
         {
-        int itemIndex = 0;
-        foreach (PreparedSendItem prepared in preparedItems)
+        var senderPlanItems = preparedItems
+            .Select(static p => new PackPlanItem(p.ItemId.Value, p.File.Name, p.DeclaredSize, p.ResumeDigest))
+            .ToArray();
+        IReadOnlyList<TransferExecutionUnit> senderUnits = BatchPackagePlanner.Plan(
+            senderPlanItems,
+            packV1Negotiated: negotiatedCapabilities.Contains(ProtocolCapabilities.PackV1),
+            resumeV1Negotiated: resumeStore != null);
+
+        foreach (TransferExecutionUnit unit in senderUnits)
         {
-            itemIndex++;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (unit is TransferExecutionUnit.CoalescedPack packUnit)
+            {
+                interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.Transferring);
+                diag.OnPhaseChanged(DesktopTransferPhase.Transferring);
+                PackAttemptOutcome packOutcome = await ExecuteSenderPackAsync(
+                    channel,
+                    sequence,
+                    sessionId,
+                    batchId,
+                    peerName,
+                    packUnit,
+                    preparedItems,
+                    cumulativeTransferred,
+                    totalBytes,
+                    totalItemCount,
+                    verifiedCount,
+                    verifiedBytes,
+                    resumeStore,
+                    interaction,
+                    diag,
+                    cancellationToken).ConfigureAwait(false);
+                if (packOutcome.EarlyResult != null)
+                {
+                    return CompleteAttempt(diag, packOutcome.EarlyResult);
+                }
+                verifiedCount = packOutcome.VerifiedCount;
+                verifiedBytes = packOutcome.VerifiedBytes;
+                cumulativeTransferred = packOutcome.CumulativeTransferred;
+                continue;
+            }
+
+            var singleUnit = (TransferExecutionUnit.SingleItem)unit;
+            PreparedSendItem prepared = preparedItems[singleUnit.ItemIndex];
+            int itemIndex = singleUnit.ItemIndex + 1;
             cancellationToken.ThrowIfCancellationRequested();
             interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.Transferring);
             diag.OnPhaseChanged(DesktopTransferPhase.Transferring);
@@ -1798,7 +1850,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             interaction.OnStatus(
                 DesktopTransferDirection.Send,
                 "Waiting for receiver confirmation…");
-            interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.WaitingForConfirmation);
+            if (itemIndex >= totalItemCount)
+            {
+                interaction.OnPhase(DesktopTransferDirection.Send, DesktopTransferPhase.WaitingForConfirmation);
+            }
             diag.OnPhaseChanged(DesktopTransferPhase.WaitingForConfirmation);
             TimeSpan itemFinalizationDeadline =
                 _timeoutPolicy.CalculateFinalizationDeadline(actualBytes);
@@ -2635,24 +2690,61 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
 
             try
             {
-            int itemIndex = 0;
-            foreach (DesktopOfferItem item in items)
+            bool packV1Negotiated = negotiatedCapabilities.Contains(ProtocolCapabilities.PackV1);
+            string[] expectedStartTypes = packV1Negotiated
+                ? [MessageTypes.ItemStart, MessageTypes.PackStart]
+                : [MessageTypes.ItemStart];
+            int processedItems = 0;
+            while (processedItems < totalItemCount)
             {
-                itemIndex++;
                 cancellationToken.ThrowIfCancellationRequested();
                 interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Transferring);
                 diag.OnPhaseChanged(DesktopTransferPhase.Transferring);
+
+                Envelope nextStart = await sequence.ReadExpectedOneOfAsync(
+                    channel,
+                    expectedStartTypes,
+                    sessionId,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (string.Equals(nextStart.Type, MessageTypes.PackStart, StringComparison.Ordinal))
+                {
+                    PackAttemptOutcome packOutcome = await ExecuteReceiverPackAsync(
+                        nextStart,
+                        channel,
+                        sequence,
+                        sessionId,
+                        batchId,
+                        peerName,
+                        items,
+                        processedItems,
+                        cumulativeTransferred,
+                        totalBytes,
+                        verifiedCount,
+                        verifiedBytes,
+                        request,
+                        discardStorage,
+                        resumeStore,
+                        resumeItemsById,
+                        interaction,
+                        diag,
+                        cancellationToken).ConfigureAwait(false);
+                    verifiedCount = packOutcome.VerifiedCount;
+                    verifiedBytes = packOutcome.VerifiedBytes;
+                    cumulativeTransferred = packOutcome.CumulativeTransferred;
+                    processedItems += checked((int)long.Parse(nextStart.Body["itemCount"]!.ToString()));
+                    continue;
+                }
+
+                DesktopOfferItem item = items[processedItems];
+                int itemIndex = processedItems + 1;
+                bool isFinalItem = itemIndex >= totalItemCount;
                 interaction.OnItemStatus(
                     DesktopTransferDirection.Receive,
                     item.Name,
                     "Receiving");
 
-                Envelope itemStart =
-                    await sequence.ReadExpectedAsync(
-                        channel,
-                        MessageTypes.ItemStart,
-                        sessionId,
-                        cancellationToken);
+                Envelope itemStart = nextStart;
                 RequireExactString(
                     itemStart,
                     "batchId",
@@ -2916,7 +3008,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     throw;
                 }
 
-                interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Verifying);
+                if (isFinalItem)
+                {
+                    interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Verifying);
+                }
                 diag.OnPhaseChanged(DesktopTransferPhase.Verifying);
                 Envelope itemEnd =
                     await sequence.ReadExpectedAsync(
@@ -2985,7 +3080,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 string finalPath;
                 if (discardStorage)
                 {
-                    interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Saving);
+                    if (isFinalItem)
+                    {
+                        interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Saving);
+                    }
                     diag.OnPhaseChanged(DesktopTransferPhase.Saving);
                     finalPath = Path.Combine(request.StagingStore.DestinationRoot, item.RelativePath);
                 }
@@ -3026,7 +3124,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                                     cancellationToken,
                                     onBeforePublish: () =>
                                     {
-                                        interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Saving);
+                                        if (isFinalItem)
+                                        {
+                                            interaction.OnPhase(DesktopTransferDirection.Receive, DesktopTransferPhase.Saving);
+                                        }
                                         diag.OnPhaseChanged(DesktopTransferPhase.Saving);
                                     },
                                     storageProgressTimeout: _timeoutPolicy.NoPayloadProgressTimeout,
@@ -3085,6 +3186,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         finalPath,
                         peerName,
                         DateTimeOffset.Now));
+                processedItems++;
             }
 
             Envelope batchEnd =

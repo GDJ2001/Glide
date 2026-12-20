@@ -25,6 +25,10 @@ public static class MessageTypes
     public const string ItemReady = "ITEM_READY";
     public const string ItemEnd = "ITEM_END";
     public const string ItemResult = "ITEM_RESULT";
+    public const string PackStart = "PACK_START";
+    public const string PackReady = "PACK_READY";
+    public const string PackEnd = "PACK_END";
+    public const string PackResult = "PACK_RESULT";
     public const string BatchEnd = "BATCH_END";
     public const string BatchResult = "BATCH_RESULT";
     public const string Cancel = "CANCEL";
@@ -46,6 +50,7 @@ public static class MessageTypes
         Hello, HelloAck,
         OfferBegin, OfferPage, OfferEnd, OfferDecision,
         ItemStart, ItemReady, ItemEnd, ItemResult,
+        PackStart, PackReady, PackEnd, PackResult,
         BatchEnd, BatchResult,
         Cancel, CancelAck,
         Error, Ping, Pong,

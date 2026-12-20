@@ -22,10 +22,13 @@ public sealed record DiscoveredHotspotNetwork(
     string Band = "",
     bool IsConnected = false,
     bool HasSavedProfile = false,
-    DiscoveredHotspotKind Kind = DiscoveredHotspotKind.OtherWifi)
+    DiscoveredHotspotKind Kind = DiscoveredHotspotKind.OtherWifi,
+    string RadioType = "",
+    int Channel = 0)
 {
     public bool IsDirectBridge => Kind == DiscoveredHotspotKind.GlideDirectBridge;
     public bool IsGlideHotspot => Kind != DiscoveredHotspotKind.OtherWifi;
+    public int LinkScore => HotspotBandScorer.EvaluateScanCandidate(this).Score;
 
     public string DisplayLabel =>
         GlideHotspotBridgeCodec.TryParseBridgeSsid(Ssid, out GlideBridgeBeaconInfo bridgeInfo)
@@ -190,7 +193,9 @@ public static class DesktopHotspotDiscoveryClassifier
                 Band: normalizedBand,
                 IsConnected: isConnected,
                 HasSavedProfile: hasSaved,
-                Kind: kind);
+                Kind: kind,
+                RadioType: item.RadioType?.Trim() ?? string.Empty,
+                Channel: Math.Max(0, item.Channel));
 
             if (!bySsid.TryGetValue(candidate.Ssid, out DiscoveredHotspotNetwork? existing))
             {
@@ -198,14 +203,24 @@ public static class DesktopHotspotDiscoveryClassifier
                 continue;
             }
 
-            bySsid[candidate.Ssid] = new DiscoveredHotspotNetwork(
-                Ssid: candidate.Ssid,
-                Security: StrongestSecurity(existing.Security, candidate.Security),
-                SignalPercent: Math.Max(existing.SignalPercent, candidate.SignalPercent),
-                Band: PreferredBand(existing.Band, candidate.Band),
-                IsConnected: existing.IsConnected || candidate.IsConnected,
-                HasSavedProfile: existing.HasSavedProfile || candidate.HasSavedProfile,
-                Kind: existing.Kind != DiscoveredHotspotKind.OtherWifi ? existing.Kind : candidate.Kind);
+            HotspotBandScoreResult existingScore = HotspotBandScorer.EvaluateScanCandidate(existing);
+            HotspotBandScoreResult candidateScore = HotspotBandScorer.EvaluateScanCandidate(candidate);
+            DiscoveredHotspotNetwork winner = candidateScore.Score > existingScore.Score
+                ? candidate
+                : candidateScore.Score == existingScore.Score && candidate.SignalPercent > existing.SignalPercent
+                    ? candidate
+                    : existing;
+
+            bySsid[candidate.Ssid] = winner with
+            {
+                Security = StrongestSecurity(existing.Security, candidate.Security),
+                IsConnected = existing.IsConnected || candidate.IsConnected,
+                HasSavedProfile = existing.HasSavedProfile || candidate.HasSavedProfile,
+                Kind = existing.Kind != DiscoveredHotspotKind.OtherWifi ? existing.Kind : candidate.Kind,
+                Band = !string.IsNullOrWhiteSpace(winner.Band) ? winner.Band : PreferredBand(existing.Band, candidate.Band),
+                RadioType = !string.IsNullOrWhiteSpace(winner.RadioType) ? winner.RadioType : (!string.IsNullOrWhiteSpace(existing.RadioType) ? existing.RadioType : candidate.RadioType),
+                Channel = winner.Channel > 0 ? winner.Channel : Math.Max(existing.Channel, candidate.Channel)
+            };
         }
 
         return bySsid.Values
@@ -213,6 +228,7 @@ public static class DesktopHotspotDiscoveryClassifier
             .ThenByDescending(static n => n.IsDirectBridge)
             .ThenByDescending(static n => n.IsGlideHotspot)
             .ThenByDescending(static n => n.HasSavedProfile)
+            .ThenByDescending(static n => n.LinkScore)
             .ThenByDescending(static n => n.SignalPercent)
             .ThenBy(static n => n.Ssid, StringComparer.OrdinalIgnoreCase)
             .ToList();

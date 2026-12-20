@@ -197,6 +197,37 @@ public sealed class DesktopStateStore
         }
     }
 
+    public void AppendVerifiedHistoryBatch(
+        IReadOnlyList<DesktopHistoryEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0) return;
+
+        lock (_gate)
+        {
+            DesktopPersistentState current =
+                _cached ?? Load();
+            var history =
+                new List<DesktopHistoryEntry>(
+                    Math.Min(MaxHistoryEntries, current.History.Count + entries.Count));
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                if (history.Count >= MaxHistoryEntries) break;
+                history.Add(entries[i]);
+            }
+            for (int i = 0; i < current.History.Count && history.Count < MaxHistoryEntries; i++)
+            {
+                history.Add(current.History[i]);
+            }
+
+            _cached = current with
+            {
+                History = history
+            };
+            PersistLocked(_cached);
+        }
+    }
+
     private void PersistLocked(
         DesktopPersistentState state)
     {

@@ -14,6 +14,7 @@ public enum DirectBridgePhase
     BridgesFound,
     ConnectingBridge,
     HandshakingPeer,
+    BridgedWaitingForGlide,
     Bridged,
     NoBridgesFound,
     Error
@@ -34,7 +35,12 @@ public sealed record DirectBridgeSnapshot(
     IReadOnlyList<DiscoveredPeer> BridgedPeers,
     string StatusMessage,
     string? Diagnostic,
-    DateTimeOffset TimestampUtc)
+    DateTimeOffset TimestampUtc,
+    HotspotBandPreference BandPreference = HotspotBandPreference.SmartAuto5GhzPriority,
+    string? ActiveBand = null,
+    HotspotActiveLinkTelemetry? ActiveLinkTelemetry = null,
+    HotspotBandScoreResult? ActiveLinkScore = null,
+    bool AutoDownshiftedTo24Ghz = false)
 {
     public static DirectBridgeSnapshot Initial { get; } = new(
         Phase: DirectBridgePhase.Idle,
@@ -61,6 +67,7 @@ public sealed record DirectBridgeSnapshot(
                  DirectBridgePhase.HostingWaitingForPeer or
                  DirectBridgePhase.ConnectingBridge or
                  DirectBridgePhase.HandshakingPeer or
+                 DirectBridgePhase.BridgedWaitingForGlide or
                  DirectBridgePhase.Bridged;
 }
 
@@ -78,6 +85,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
     private readonly IDesktopHotspotScanner _scanner;
     private readonly Func<IPAddress?, TimeSpan, CancellationToken, Task<IReadOnlyList<DiscoveredPeer>>> _probePeersAsync;
     private readonly Func<IReadOnlyList<DiscoveredPeer>> _getCurrentPeers;
+    private readonly Func<bool> _isTransferBusy;
     private readonly TimeProvider _timeProvider;
     private readonly int _maxHandshakeAttempts;
     private readonly TimeSpan _probeTimeout;
@@ -88,6 +96,9 @@ public sealed class DesktopDirectBridgeService : IDisposable
     private Timer? _hostWatchTimer;
     private int _watchTickInFlight;
     private string? _activeEphemeralProfileSsid;
+    private HotspotBandPreference _bandPreference = HotspotBandPreference.SmartAuto5GhzPriority;
+    private readonly List<HotspotBandScoreResult> _recentLinkScores = [];
+    private bool _alreadyDownshiftedThisSession;
     private int _disposed;
 
     private DirectBridgeSnapshot _snapshot = DirectBridgeSnapshot.Initial;
@@ -100,16 +111,28 @@ public sealed class DesktopDirectBridgeService : IDisposable
         TimeProvider? timeProvider = null,
         int maxHandshakeAttempts = 6,
         TimeSpan? probeTimeout = null,
-        TimeSpan? hostWatchInterval = null)
+        TimeSpan? hostWatchInterval = null,
+        Func<bool>? isTransferBusy = null)
     {
         _hotspotService = hotspotService ?? throw new ArgumentNullException(nameof(hotspotService));
         _scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
         _probePeersAsync = probePeersAsync ?? throw new ArgumentNullException(nameof(probePeersAsync));
         _getCurrentPeers = getCurrentPeers ?? throw new ArgumentNullException(nameof(getCurrentPeers));
+        _isTransferBusy = isTransferBusy ?? (static () => false);
         _timeProvider = timeProvider ?? TimeProvider.System;
         _maxHandshakeAttempts = Math.Max(1, maxHandshakeAttempts);
         _probeTimeout = probeTimeout ?? DefaultProbeTimeout;
         _hostWatchInterval = hostWatchInterval ?? DefaultHostWatchInterval;
+    }
+
+    public HotspotBandPreference BandPreference
+    {
+        get { lock (_gate) return _bandPreference; }
+        set
+        {
+            lock (_gate) _bandPreference = value;
+            UpdateSnapshot(s => s with { BandPreference = value });
+        }
     }
 
     public event Action<DirectBridgeSnapshot>? SnapshotChanged;
@@ -119,14 +142,27 @@ public sealed class DesktopDirectBridgeService : IDisposable
         get { lock (_gate) return _snapshot; }
     }
 
+    public Task<DesktopHotspotHostInfo?> StartHostingBridgeAsync(
+        string? hostDeviceName,
+        CancellationToken cancellationToken = default) =>
+        StartHostingBridgeAsync(hostDeviceName, BandPreference, cancellationToken);
+
     public async Task<DesktopHotspotHostInfo?> StartHostingBridgeAsync(
         string? hostDeviceName,
+        HotspotBandPreference bandPreference,
         CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0) return null;
 
         using CancellationTokenSource opCts = BeginExclusiveOperation(cancellationToken);
         CancellationToken opToken = opCts.Token;
+
+        lock (_gate)
+        {
+            _bandPreference = bandPreference;
+            _recentLinkScores.Clear();
+            _alreadyDownshiftedThisSession = bandPreference == HotspotBandPreference.TwoPointFourGhzLongRange;
+        }
 
         GlideBridgeCredentials credentials = GlideHotspotBridgeCodec.CreateSessionCredentials(hostDeviceName);
 
@@ -139,6 +175,11 @@ public sealed class DesktopDirectBridgeService : IDisposable
             ActiveLocalIp = null,
             Candidates = Array.Empty<DirectBridgeCandidate>(),
             BridgedPeers = Array.Empty<DiscoveredPeer>(),
+            BandPreference = bandPreference,
+            ActiveBand = null,
+            ActiveLinkTelemetry = null,
+            ActiveLinkScore = null,
+            AutoDownshiftedTo24Ghz = bandPreference == HotspotBandPreference.TwoPointFourGhzLongRange && s.AutoDownshiftedTo24Ghz,
             StatusMessage = $"Starting Direct Bridge as '{credentials.HostDisplayName}'...",
             Diagnostic = null,
             TimestampUtc = _timeProvider.GetUtcNow()
@@ -149,7 +190,14 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DesktopHotspotHostInfo hostInfo = await _hotspotService.StartBridgeHostAsync(
                 credentials.Ssid,
                 credentials.Passphrase,
+                bandPreference,
                 opToken).ConfigureAwait(false);
+
+            HotspotActiveLinkTelemetry? telemetry = await SafeGetTelemetryAsync(opToken).ConfigureAwait(false);
+            HotspotBandScoreResult? score = telemetry != null ? HotspotBandScorer.EvaluateActiveLink(telemetry) : null;
+            string activeBand = !string.IsNullOrWhiteSpace(hostInfo.ActiveBand) && !string.Equals(hostInfo.ActiveBand, "Auto", StringComparison.OrdinalIgnoreCase)
+                ? hostInfo.ActiveBand
+                : telemetry?.Band ?? "Auto";
 
             IReadOnlyList<DiscoveredPeer> initialPeers =
                 FilterAndRankPeers(_getCurrentPeers(), hostInfo.LocalIpAddress);
@@ -157,6 +205,12 @@ public sealed class DesktopDirectBridgeService : IDisposable
             string ipSuffix = string.IsNullOrWhiteSpace(hostInfo.LocalIpAddress)
                 ? string.Empty
                 : $" ({hostInfo.LocalIpAddress})";
+            string bandSuffix = !string.IsNullOrWhiteSpace(activeBand) && !string.Equals(activeBand, "Auto", StringComparison.OrdinalIgnoreCase)
+                ? $" on {activeBand}"
+                : string.Empty;
+            string fallbackSuffix = string.IsNullOrWhiteSpace(hostInfo.FallbackReason)
+                ? string.Empty
+                : $" ({hostInfo.FallbackReason})";
 
             UpdateSnapshot(s => s with
             {
@@ -169,14 +223,19 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 ActiveLocalIp = hostInfo.LocalIpAddress,
                 Candidates = Array.Empty<DirectBridgeCandidate>(),
                 BridgedPeers = initialPeers,
+                BandPreference = bandPreference,
+                ActiveBand = activeBand,
+                ActiveLinkTelemetry = telemetry,
+                ActiveLinkScore = score,
+                AutoDownshiftedTo24Ghz = !string.IsNullOrWhiteSpace(hostInfo.FallbackReason) || s.AutoDownshiftedTo24Ghz,
                 StatusMessage = initialPeers.Count > 0
-                    ? $"Bridged with {initialPeers[0].DeviceName}{ipSuffix}."
-                    : $"Bridge ready as '{credentials.HostDisplayName}'{ipSuffix}. Click 'Join Direct Bridge' on the other laptop.",
+                    ? $"Bridged with {initialPeers[0].DeviceName}{bandSuffix}{ipSuffix}."
+                    : $"Bridge ready as '{credentials.HostDisplayName}'{bandSuffix}{ipSuffix}{fallbackSuffix}. Click 'Join Direct Bridge' on the other laptop.",
                 Diagnostic = null,
                 TimestampUtc = _timeProvider.GetUtcNow()
             });
 
-            StartHostWatchTimer();
+            StartBridgeWatchTimer();
             return hostInfo;
         }
         catch (OperationCanceledException) when (opToken.IsCancellationRequested)
@@ -185,7 +244,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
         catch (Exception ex)
         {
-            StopHostWatchTimer();
+            StopBridgeWatchTimer();
             UpdateSnapshot(s => s with
             {
                 Phase = DirectBridgePhase.Error,
@@ -258,6 +317,36 @@ public sealed class DesktopDirectBridgeService : IDisposable
             if (candidates.Count == 1 && autoConnectSingleBridge)
             {
                 return await ConnectToBridgeInternalAsync(candidates[0], candidates, opToken).ConfigureAwait(false);
+            }
+
+            if (autoConnectSingleBridge && candidates.Count == 2 &&
+                string.Equals(candidates[0].HostDisplayName, candidates[1].HostDisplayName, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(candidates[0].Network.Band, candidates[1].Network.Band, StringComparison.OrdinalIgnoreCase))
+            {
+                DirectBridgeCandidate primary = candidates
+                    .OrderByDescending(static c => HotspotBandScorer.EvaluateScanCandidate(c.Network).Score)
+                    .First();
+                DirectBridgeCandidate secondary = ReferenceEquals(primary, candidates[0]) ? candidates[1] : candidates[0];
+                bool joinedPrimary = await ConnectToBridgeInternalAsync(primary, candidates, opToken).ConfigureAwait(false);
+                if (joinedPrimary)
+                {
+                    HotspotActiveLinkTelemetry? t = await SafeGetTelemetryAsync(opToken).ConfigureAwait(false);
+                    if (t is { ActiveWifiAdapterCount: >= 2 })
+                    {
+                        try
+                        {
+                            string secPsk = GlideHotspotBridgeCodec.DeriveBridgePassphrase(secondary.Network.Ssid);
+                            _ = await _hotspotService.JoinHotspotOnInterfaceAsync(
+                                secondary.Network.Ssid,
+                                secPsk,
+                                secondary.Network.Security,
+                                interfaceName: null,
+                                opToken).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                }
+                return joinedPrimary;
             }
 
             UpdateSnapshot(s => s with
@@ -344,6 +433,45 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
 
         IReadOnlyList<DiscoveredPeer> matched = MergeAndFilterPeers(probed, _getCurrentPeers(), targetIp);
+        HotspotActiveLinkTelemetry? telemetry = await SafeGetTelemetryAsync(cancellationToken).ConfigureAwait(false);
+        HotspotBandScoreResult? score = telemetry != null ? HotspotBandScorer.EvaluateActiveLink(telemetry) : null;
+
+        bool triggerDownshift = false;
+        bool isHostingNow;
+        string? activeHostName;
+        HotspotBandPreference activePref;
+        bool alreadyDownshifted;
+        if (score != null)
+        {
+            lock (_gate)
+            {
+                _recentLinkScores.Add(score);
+                while (_recentLinkScores.Count > HotspotBandScorer.RequiredConsecutiveDegradedSamples)
+                {
+                    _recentLinkScores.RemoveAt(0);
+                }
+                activePref = _bandPreference;
+                alreadyDownshifted = _alreadyDownshiftedThisSession;
+                isHostingNow = _snapshot.IsHosting;
+                activeHostName = _snapshot.ActiveHostDisplayName;
+                if (activePref == HotspotBandPreference.SmartAuto5GhzPriority &&
+                    HotspotBandScorer.IsHighFrequencyBand(telemetry?.Band) &&
+                    HotspotBandScorer.ShouldDownshiftTo24Ghz(_recentLinkScores, _isTransferBusy(), alreadyDownshifted))
+                {
+                    _alreadyDownshiftedThisSession = true;
+                    triggerDownshift = true;
+                }
+            }
+        }
+        else
+        {
+            lock (_gate)
+            {
+                activePref = _bandPreference;
+                isHostingNow = _snapshot.IsHosting;
+                activeHostName = _snapshot.ActiveHostDisplayName;
+            }
+        }
 
         UpdateSnapshot(s =>
         {
@@ -351,27 +479,78 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 DirectBridgePhase.HostingWaitingForPeer when matched.Count > 0 => DirectBridgePhase.Bridged,
                 DirectBridgePhase.Bridged when matched.Count == 0 && s.IsHosting => DirectBridgePhase.HostingWaitingForPeer,
-                DirectBridgePhase.Bridged when matched.Count == 0 => DirectBridgePhase.NoBridgesFound,
-                DirectBridgePhase.HandshakingPeer or DirectBridgePhase.NoBridgesFound when matched.Count > 0 => DirectBridgePhase.Bridged,
+                DirectBridgePhase.Bridged when matched.Count == 0 => DirectBridgePhase.BridgedWaitingForGlide,
+                DirectBridgePhase.HandshakingPeer or DirectBridgePhase.BridgedWaitingForGlide or DirectBridgePhase.NoBridgesFound when matched.Count > 0 => DirectBridgePhase.Bridged,
                 _ => s.Phase
             };
 
-            string nextStatus = matched.Count > 0
-                ? matched.Count == 1
-                    ? $"Bridged with {matched[0].DeviceName} ({matched[0].Host})."
-                    : $"Bridged with {matched.Count} Glide devices."
-                : s.IsHosting
-                    ? $"Bridge ready as '{s.ActiveHostDisplayName}'. Click 'Join Direct Bridge' on the other laptop."
-                    : s.StatusMessage;
+            string nextStatus = triggerDownshift && !isHostingNow
+                ? $"Weak 5 GHz signal (Score {score!.Score}/100) — move closer or switch host to 2.4 GHz Long-Range."
+                : matched.Count > 0
+                    ? matched.Count == 1
+                        ? $"Bridged with {matched[0].DeviceName} ({matched[0].Host})."
+                        : $"Bridged with {matched.Count} Glide devices."
+                    : s.IsHosting
+                        ? $"Bridge ready as '{s.ActiveHostDisplayName}'. Click 'Join Direct Bridge' on the other laptop."
+                        : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
+                            ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
+                                (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
+                                " — waiting for Glide on the other laptop…"
+                            : s.StatusMessage;
 
             return s with
             {
                 Phase = nextPhase,
                 BridgedPeers = matched,
+                ActiveBand = !string.IsNullOrWhiteSpace(telemetry?.Band) ? telemetry.Band : s.ActiveBand,
+                ActiveLinkTelemetry = telemetry ?? s.ActiveLinkTelemetry,
+                ActiveLinkScore = score ?? s.ActiveLinkScore,
                 StatusMessage = nextStatus,
                 TimestampUtc = _timeProvider.GetUtcNow()
             };
         });
+
+        if (triggerDownshift)
+        {
+            if (isHostingNow)
+            {
+                await StartHostingBridgeAsync(
+                    activeHostName,
+                    HotspotBandPreference.TwoPointFourGhzLongRange,
+                    cancellationToken).ConfigureAwait(false);
+                UpdateSnapshot(s => s with
+                {
+                    AutoDownshiftedTo24Ghz = true,
+                    BandPreference = activePref,
+                    StatusMessage = "Weak 5 GHz signal detected — switched bridge to 2.4 GHz Long-Range.",
+                    TimestampUtc = _timeProvider.GetUtcNow()
+                });
+            }
+            else if (!string.IsNullOrWhiteSpace(activeHostName))
+            {
+                try
+                {
+                    IReadOnlyList<DiscoveredHotspotNetwork> rescanned =
+                        await _scanner.ScanNetworksAsync(cancellationToken).ConfigureAwait(false);
+                    DiscoveredHotspotNetwork? fallback24 = rescanned.FirstOrDefault(n =>
+                        GlideHotspotBridgeCodec.TryParseBridgeSsid(n.Ssid, out GlideBridgeBeaconInfo info) &&
+                        string.Equals(info.HostDisplayName, activeHostName, StringComparison.OrdinalIgnoreCase) &&
+                        !HotspotBandScorer.IsHighFrequencyBand(n.Band));
+                    if (fallback24 != null)
+                    {
+                        var fbCandidate = new DirectBridgeCandidate(fallback24, activeHostName, fallback24.Ssid.Split('-')[2]);
+                        await ConnectToBridgeAsync(fbCandidate, cancellationToken).ConfigureAwait(false);
+                        UpdateSnapshot(s => s with
+                        {
+                            AutoDownshiftedTo24Ghz = true,
+                            StatusMessage = $"Switched bridge to 2.4 GHz Long-Range for '{activeHostName}'.",
+                            TimestampUtc = _timeProvider.GetUtcNow()
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
 
         return matched;
     }
@@ -395,7 +574,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 DirectBridgePhase.HostingWaitingForPeer when matched.Count > 0 => DirectBridgePhase.Bridged,
                 DirectBridgePhase.Bridged when matched.Count == 0 && s.IsHosting => DirectBridgePhase.HostingWaitingForPeer,
-                DirectBridgePhase.HandshakingPeer or DirectBridgePhase.NoBridgesFound when matched.Count > 0 => DirectBridgePhase.Bridged,
+                DirectBridgePhase.Bridged when matched.Count == 0 => DirectBridgePhase.BridgedWaitingForGlide,
+                DirectBridgePhase.HandshakingPeer or DirectBridgePhase.BridgedWaitingForGlide or DirectBridgePhase.NoBridgesFound when matched.Count > 0 => DirectBridgePhase.Bridged,
                 _ => s.Phase
             };
 
@@ -403,7 +583,11 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 ? $"Bridged with {matched[0].DeviceName} ({matched[0].Host})."
                 : s.IsHosting
                     ? $"Bridge ready as '{s.ActiveHostDisplayName}'. Click 'Join Direct Bridge' on the other laptop."
-                    : s.StatusMessage;
+                    : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
+                        ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
+                            (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
+                            " — waiting for Glide on the other laptop…"
+                        : s.StatusMessage;
 
             return s with
             {
@@ -417,7 +601,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
     public async Task DisconnectBridgeAsync(CancellationToken cancellationToken = default)
     {
-        StopHostWatchTimer();
+        StopBridgeWatchTimer();
         CancelActiveOperation();
 
         string? ephemeralSsid;
@@ -425,6 +609,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
         {
             ephemeralSsid = _activeEphemeralProfileSsid;
             _activeEphemeralProfileSsid = null;
+            _recentLinkScores.Clear();
+            _alreadyDownshiftedThisSession = false;
         }
 
         if (_hotspotService.IsHosting)
@@ -455,7 +641,12 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
         if (Volatile.Read(ref _disposed) == 0)
         {
-            UpdateSnapshot(_ => DirectBridgeSnapshot.Initial with { TimestampUtc = _timeProvider.GetUtcNow() });
+            HotspotBandPreference retainedPref = BandPreference;
+            UpdateSnapshot(_ => DirectBridgeSnapshot.Initial with
+            {
+                BandPreference = retainedPref,
+                TimestampUtc = _timeProvider.GetUtcNow()
+            });
         }
     }
 
@@ -546,34 +737,44 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
                 if (matched.Count > 0)
                 {
+                    HotspotActiveLinkTelemetry? telemetry = await SafeGetTelemetryAsync(opToken).ConfigureAwait(false);
+                    HotspotBandScoreResult? score = telemetry != null ? HotspotBandScorer.EvaluateActiveLink(telemetry) : null;
+                    string activeBand = !string.IsNullOrWhiteSpace(telemetry?.Band)
+                        ? telemetry.Band
+                        : candidate.Network.Band;
                     UpdateSnapshot(s => s with
                     {
                         Phase = DirectBridgePhase.Bridged,
                         ActiveBridgeSsid = candidate.Network.Ssid,
                         ActiveHostDisplayName = candidate.HostDisplayName,
                         ActiveLocalIp = localIpText,
+                        ActiveBand = string.IsNullOrWhiteSpace(activeBand) ? s.ActiveBand : activeBand,
+                        ActiveLinkTelemetry = telemetry,
+                        ActiveLinkScore = score,
                         BridgedPeers = matched,
                         StatusMessage = $"Bridged with {matched[0].DeviceName} ({matched[0].Host}).",
                         Diagnostic = null,
                         TimestampUtc = _timeProvider.GetUtcNow()
                     });
+                    StartBridgeWatchTimer();
                     return true;
                 }
             }
 
             UpdateSnapshot(s => s with
             {
-                Phase = DirectBridgePhase.NoBridgesFound,
+                Phase = DirectBridgePhase.BridgedWaitingForGlide,
                 ActiveBridgeSsid = candidate.Network.Ssid,
                 ActiveHostDisplayName = candidate.HostDisplayName,
                 ActiveLocalIp = localIpText,
                 BridgedPeers = Array.Empty<DiscoveredPeer>(),
                 StatusMessage = $"Wi-Fi bridged to '{candidate.HostDisplayName}'" +
                     (string.IsNullOrWhiteSpace(localIpText) ? "" : $" ({localIpText})") +
-                    ", waiting for Glide to respond. Click Refresh.",
+                    " — waiting for Glide on the other laptop…",
                 Diagnostic = null,
                 TimestampUtc = _timeProvider.GetUtcNow()
             });
+            StartBridgeWatchTimer();
             return true;
         }
         catch (OperationCanceledException) when (opToken.IsCancellationRequested)
@@ -593,7 +794,23 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
     }
 
-    private void StartHostWatchTimer()
+    private async Task<HotspotActiveLinkTelemetry?> SafeGetTelemetryAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _hotspotService.GetActiveLinkTelemetryAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void StartBridgeWatchTimer()
     {
         lock (_gate)
         {
@@ -607,7 +824,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
     }
 
-    private void StopHostWatchTimer()
+    private void StopBridgeWatchTimer()
     {
         lock (_gate)
         {
@@ -739,7 +956,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-        StopHostWatchTimer();
+        StopBridgeWatchTimer();
 
         string? ephemeralSsid;
         CancellationTokenSource? op;

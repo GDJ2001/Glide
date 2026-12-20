@@ -16,7 +16,7 @@ namespace Glide.Linux.UI.Services;
 public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspotScanner
 {
     private const string ConnectionProfileName = "glide-hotspot";
-    private const string PassphraseAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    private const string SecondaryConnectionProfileName = "glide-hotspot-2g";
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private DesktopHotspotHostInfo? _activeHost;
@@ -28,12 +28,19 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
     public Task<DesktopHotspotHostInfo> StartHostAsync(CancellationToken cancellationToken = default)
     {
         GlideBridgeCredentials credentials = GlideHotspotBridgeCodec.CreateSessionCredentials(Environment.MachineName);
-        return StartBridgeHostAsync(credentials.Ssid, credentials.Passphrase, cancellationToken);
+        return StartBridgeHostAsync(credentials.Ssid, credentials.Passphrase, HotspotBandPreference.SmartAuto5GhzPriority, cancellationToken);
     }
+
+    public Task<DesktopHotspotHostInfo> StartBridgeHostAsync(
+        string preferredSsid,
+        string preferredPassphrase,
+        CancellationToken cancellationToken = default) =>
+        StartBridgeHostAsync(preferredSsid, preferredPassphrase, HotspotBandPreference.SmartAuto5GhzPriority, cancellationToken);
 
     public async Task<DesktopHotspotHostInfo> StartBridgeHostAsync(
         string preferredSsid,
         string preferredPassphrase,
+        HotspotBandPreference bandPreference,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -60,15 +67,76 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
             string passphrase = preferredPassphrase;
 
             await RunNmcliBestEffortAsync(["connection", "delete", ConnectionProfileName], cancellationToken).ConfigureAwait(false);
+            await RunNmcliBestEffortAsync(["connection", "delete", SecondaryConnectionProfileName], cancellationToken).ConfigureAwait(false);
 
-            (int code, string stdout, string stderr) = await RunNmcliAsync(
-                ["device", "wifi", "hotspot", "con-name", ConnectionProfileName, "ssid", ssid, "password", passphrase],
-                cancellationToken).ConfigureAwait(false);
-            if (code != 0)
+            List<string> wifiDevices = await ListWifiDeviceNamesAsync(cancellationToken).ConfigureAwait(false);
+            string? primaryIface = wifiDevices.Count > 0 ? wifiDevices[0] : null;
+            string? secondaryIface = wifiDevices.Count > 1 ? wifiDevices[1] : null;
+
+            string activeBand = "2.4 GHz";
+            string? fallbackReason = null;
+            bool started = false;
+            string lastError = string.Empty;
+
+            if (bandPreference is HotspotBandPreference.SmartAuto5GhzPriority or HotspotBandPreference.FiveGhzHighSpeed or HotspotBandPreference.SixGhzUltra)
             {
-                string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-                throw new InvalidOperationException(
-                    $"Could not start Linux Wi-Fi Hotspot via nmcli: {detail.Trim()}");
+                foreach (int channel in new[] { 36, 149 })
+                {
+                    (int code5, string out5, string err5) = await RunNmcliAsync(
+                        BuildHotspotArgs(ConnectionProfileName, primaryIface, ssid, passphrase, "a", channel),
+                        cancellationToken).ConfigureAwait(false);
+                    if (code5 == 0)
+                    {
+                        started = true;
+                        activeBand = "5 GHz";
+                        break;
+                    }
+                    lastError = string.IsNullOrWhiteSpace(err5) ? out5 : err5;
+                    await RunNmcliBestEffortAsync(["connection", "delete", ConnectionProfileName], cancellationToken).ConfigureAwait(false);
+                }
+
+                if (!started && bandPreference == HotspotBandPreference.FiveGhzHighSpeed)
+                {
+                    throw new InvalidOperationException($"Could not start 5 GHz Linux Wi-Fi Hotspot via nmcli: {lastError.Trim()}");
+                }
+
+                if (!started)
+                {
+                    fallbackReason = "5 GHz AP channel rejected by regulatory domain; fell back to 2.4 GHz.";
+                }
+            }
+
+            if (!started)
+            {
+                (int code2, string out2, string err2) = await RunNmcliAsync(
+                    BuildHotspotArgs(ConnectionProfileName, primaryIface, ssid, passphrase, "bg", null),
+                    cancellationToken).ConfigureAwait(false);
+                if (code2 != 0)
+                {
+                    string detail = string.IsNullOrWhiteSpace(err2) ? out2 : err2;
+                    throw new InvalidOperationException(
+                        $"Could not start Linux Wi-Fi Hotspot via nmcli: {detail.Trim()}");
+                }
+                activeBand = "2.4 GHz";
+            }
+
+            if (started &&
+                string.Equals(activeBand, "5 GHz", StringComparison.Ordinal) &&
+                !string.IsNullOrWhiteSpace(secondaryIface) &&
+                bandPreference == HotspotBandPreference.SmartAuto5GhzPriority)
+            {
+                GlideBridgeCredentials companion = GlideHotspotBridgeCodec.CreateSessionCredentials(Environment.MachineName);
+                try
+                {
+                    (int secCode, _, _) = await RunNmcliAsync(
+                        BuildHotspotArgs(SecondaryConnectionProfileName, secondaryIface, companion.Ssid, companion.Passphrase, "bg", null),
+                        cancellationToken).ConfigureAwait(false);
+                    if (secCode == 0)
+                    {
+                        activeBand = "5 GHz + 2.4 GHz";
+                    }
+                }
+                catch { }
             }
 
             string? localIp = await WaitForEligibleIpv4Async(cancellationToken).ConfigureAwait(false);
@@ -77,13 +145,68 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
                 Passphrase: passphrase,
                 Security: HotspotInvitationCodec.SecurityWpa2,
                 IsExternalSystemHotspot: false,
-                LocalIpAddress: localIp);
+                LocalIpAddress: localIp,
+                ActiveBand: activeBand,
+                FallbackReason: fallbackReason);
             return _activeHost;
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    private static string[] BuildHotspotArgs(
+        string conName,
+        string? ifname,
+        string ssid,
+        string passphrase,
+        string band,
+        int? channel)
+    {
+        var args = new List<string> { "device", "wifi", "hotspot" };
+        if (!string.IsNullOrWhiteSpace(ifname))
+        {
+            args.Add("ifname");
+            args.Add(ifname);
+        }
+        args.Add("con-name");
+        args.Add(conName);
+        args.Add("ssid");
+        args.Add(ssid);
+        args.Add("band");
+        args.Add(band);
+        if (channel.HasValue)
+        {
+            args.Add("channel");
+            args.Add(channel.Value.ToString());
+        }
+        args.Add("password");
+        args.Add(passphrase);
+        return [.. args];
+    }
+
+    private static async Task<List<string>> ListWifiDeviceNamesAsync(CancellationToken ct)
+    {
+        var devices = new List<string>();
+        try
+        {
+            (int code, string stdout, _) = await RunNmcliAsync(["-t", "-f", "DEVICE,TYPE", "device"], ct)
+                .ConfigureAwait(false);
+            if (code != 0 || string.IsNullOrWhiteSpace(stdout)) return devices;
+            foreach (string raw in stdout.Split('\n'))
+            {
+                List<string> cols = HotspotScanParsers.SplitNmcliTerseLine(raw.TrimEnd('\r'));
+                if (cols.Count >= 2 &&
+                    cols[1].Trim().Equals("wifi", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(cols[0]))
+                {
+                    devices.Add(cols[0].Trim());
+                }
+            }
+        }
+        catch { }
+        return devices;
     }
 
     public async Task StopHostAsync()
@@ -173,10 +296,18 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         }
     }
 
-    public async Task<DesktopHotspotJoinResult> JoinHotspotAsync(
+    public Task<DesktopHotspotJoinResult> JoinHotspotAsync(
         string ssid,
         string passphrase,
         string security,
+        CancellationToken cancellationToken = default) =>
+        JoinHotspotOnInterfaceAsync(ssid, passphrase, security, interfaceName: null, cancellationToken);
+
+    public async Task<DesktopHotspotJoinResult> JoinHotspotOnInterfaceAsync(
+        string ssid,
+        string passphrase,
+        string security,
+        string? interfaceName,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -215,11 +346,19 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
             }
         }
 
-        string[] args = security == HotspotInvitationCodec.SecurityOpen
-            ? ["device", "wifi", "connect", ssid]
-            : ["device", "wifi", "connect", ssid, "password", passphrase];
+        var args = new List<string> { "device", "wifi", "connect", ssid };
+        if (security != HotspotInvitationCodec.SecurityOpen)
+        {
+            args.Add("password");
+            args.Add(passphrase);
+        }
+        if (!string.IsNullOrWhiteSpace(interfaceName))
+        {
+            args.Add("ifname");
+            args.Add(interfaceName);
+        }
 
-        (int code, string stdout, string stderr) = await RunNmcliAsync(args, cancellationToken).ConfigureAwait(false);
+        (int code, string stdout, string stderr) = await RunNmcliAsync([.. args], cancellationToken).ConfigureAwait(false);
         if (code != 0)
         {
             string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
@@ -245,8 +384,49 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         await RunNmcliBestEffortAsync(["connection", "delete", ssid], cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<HotspotActiveLinkTelemetry?> GetActiveLinkTelemetryAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) return null;
+        try
+        {
+            (int code, string stdout, _) = await RunNmcliAsync(
+                ["-t", "-f", "ACTIVE,SSID,SIGNAL,FREQ,RATE,CHAN", "dev", "wifi"],
+                cancellationToken).ConfigureAwait(false);
+            HotspotActiveLinkTelemetry? parsed = code == 0
+                ? HotspotScanParsers.ParseNmcliActiveLinkTelemetry(stdout)
+                : null;
+            if (IsHosting && ActiveHost is { } host &&
+                (parsed == null || !string.Equals(parsed.Ssid, host.Ssid, StringComparison.Ordinal)))
+            {
+                return new HotspotActiveLinkTelemetry(
+                    Ssid: host.Ssid,
+                    Band: string.IsNullOrWhiteSpace(host.ActiveBand) ? "5 GHz" : host.ActiveBand,
+                    Channel: string.Equals(host.ActiveBand, "5 GHz", StringComparison.Ordinal) ? 36 : 0,
+                    RadioType: string.Empty,
+                    SignalPercent: 100,
+                    RssiDbm: -45,
+                    RxRateMbps: 0,
+                    TxRateMbps: 0,
+                    IsMloOrDualLink: host.ActiveBand.Contains("+", StringComparison.Ordinal),
+                    ActiveWifiAdapterCount: host.ActiveBand.Contains("+", StringComparison.Ordinal) ? 2 : 1,
+                    SecondaryBand: host.ActiveBand.Contains("+", StringComparison.Ordinal) ? "2.4 GHz" : null);
+            }
+            return parsed;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static async Task StopHostLockedAsync()
     {
+        await RunNmcliBestEffortAsync(["connection", "down", SecondaryConnectionProfileName], CancellationToken.None).ConfigureAwait(false);
+        await RunNmcliBestEffortAsync(["connection", "delete", SecondaryConnectionProfileName], CancellationToken.None).ConfigureAwait(false);
         await RunNmcliBestEffortAsync(["connection", "down", ConnectionProfileName], CancellationToken.None).ConfigureAwait(false);
         await RunNmcliBestEffortAsync(["connection", "delete", ConnectionProfileName], CancellationToken.None).ConfigureAwait(false);
     }
@@ -355,16 +535,6 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         catch { }
 
         return null;
-    }
-
-    private static string GeneratePassphrase()
-    {
-        Span<char> chars = stackalloc char[12];
-        for (int i = 0; i < chars.Length; i++)
-        {
-            chars[i] = PassphraseAlphabet[RandomNumberGenerator.GetInt32(PassphraseAlphabet.Length)];
-        }
-        return new string(chars);
     }
 
     public void Dispose()

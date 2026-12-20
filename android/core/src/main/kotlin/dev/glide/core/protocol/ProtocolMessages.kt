@@ -27,6 +27,10 @@ object MessageTypes {
     const val ITEM_READY = "ITEM_READY"
     const val ITEM_END = "ITEM_END"
     const val ITEM_RESULT = "ITEM_RESULT"
+    const val PACK_START = "PACK_START"
+    const val PACK_READY = "PACK_READY"
+    const val PACK_END = "PACK_END"
+    const val PACK_RESULT = "PACK_RESULT"
     const val BATCH_END = "BATCH_END"
     const val BATCH_RESULT = "BATCH_RESULT"
     const val CANCEL = "CANCEL"
@@ -47,6 +51,7 @@ object MessageTypes {
         HELLO, HELLO_ACK,
         OFFER_BEGIN, OFFER_PAGE, OFFER_END, OFFER_DECISION,
         ITEM_START, ITEM_READY, ITEM_END, ITEM_RESULT,
+        PACK_START, PACK_READY, PACK_END, PACK_RESULT,
         BATCH_END, BATCH_RESULT,
         CANCEL, CANCEL_ACK,
         ERROR, PING, PONG,
@@ -112,6 +117,10 @@ object ProtocolCatalog {
         MessageTypes.ITEM_READY to setOf("batchId", "itemId"),
         MessageTypes.ITEM_END to setOf("batchId", "itemId", "actualBytes", "sha256"),
         MessageTypes.ITEM_RESULT to setOf("batchId", "itemId", "status", "sizeBytes", "sha256", "code"),
+        MessageTypes.PACK_START to setOf("batchId", "packId", "bulkRef", "startItemIndex", "itemCount", "packedStreamBytes"),
+        MessageTypes.PACK_READY to setOf("batchId", "packId"),
+        MessageTypes.PACK_END to setOf("batchId", "packId", "actualStreamBytes", "sha256"),
+        MessageTypes.PACK_RESULT to setOf("batchId", "packId", "status", "verifiedCount", "totalVerifiedBytes", "sha256", "code"),
         MessageTypes.BATCH_END to setOf("batchId"),
         MessageTypes.BATCH_RESULT to setOf("batchId", "status", "verifiedCount", "totalVerifiedBytes"),
         MessageTypes.CANCEL to setOf("batchId", "code"),
@@ -310,6 +319,41 @@ data class ItemResultBody(
     val itemId: ItemId,
     val status: String,
     val sizeBytes: String? = null,
+    val sha256: Sha256Digest? = null,
+    val code: String? = null
+)
+
+@Serializable
+data class PackStartBody(
+    val batchId: BatchId,
+    val packId: String,
+    val bulkRef: BulkRef,
+    val startItemIndex: Int,
+    val itemCount: Int,
+    val packedStreamBytes: String
+)
+
+@Serializable
+data class PackReadyBody(
+    val batchId: BatchId,
+    val packId: String
+)
+
+@Serializable
+data class PackEndBody(
+    val batchId: BatchId,
+    val packId: String,
+    val actualStreamBytes: String,
+    val sha256: Sha256Digest
+)
+
+@Serializable
+data class PackResultBody(
+    val batchId: BatchId,
+    val packId: String,
+    val status: String,
+    val verifiedCount: Int? = null,
+    val totalVerifiedBytes: String? = null,
     val sha256: Sha256Digest? = null,
     val code: String? = null
 )

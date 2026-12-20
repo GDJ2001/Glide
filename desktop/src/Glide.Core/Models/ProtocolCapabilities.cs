@@ -11,6 +11,7 @@ public static class ProtocolCapabilities
     public const string StreamV1 = "stream-v1";
     public const string Sha256 = "sha256";
     public const string FolderV1 = "folder-v1";
+    public const string PackV1 = "pack-v1";
     public const string IdentityV1 = "identity-v1";
     public const string ResumeV1 = "resume-v1";
 
@@ -18,7 +19,7 @@ public static class ProtocolCapabilities
         [StreamV1, Sha256];
 
     public static readonly HashSet<string> ProductionOptional =
-        [FolderV1];
+        [FolderV1, PackV1];
 
     public static readonly HashSet<string> TrustExtension =
         [IdentityV1, ResumeV1];

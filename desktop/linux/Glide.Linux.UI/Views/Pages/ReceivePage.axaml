@@ -64,6 +64,20 @@
         <StackPanel Spacing="12">
           <TextBlock Text="Direct Laptop Bridge (No Router / No RJ45)" Classes="h3" />
           <TextBlock Text="{Binding DirectBridgeStatusText}" Classes="secondary" TextWrapping="Wrap" />
+          <Border BorderBrush="{DynamicResource AccentPrimaryBrush}" BorderThickness="1" CornerRadius="6"
+                  Padding="8,4" HorizontalAlignment="Left" IsVisible="{Binding HasActiveBridgeLinkScore}">
+            <TextBlock Text="{Binding BridgeLinkScoreBadgeText}"
+                       Foreground="{DynamicResource AccentPrimaryBrush}"
+                       FontWeight="SemiBold" TextWrapping="Wrap" />
+          </Border>
+          <WrapPanel>
+            <TextBlock Text="Band mode:" Classes="secondary" VerticalAlignment="Center" Margin="0,0,8,4" />
+            <ComboBox x:Name="BridgeBandModeComboBox"
+                      ItemsSource="{Binding BridgeBandOptions}"
+                      SelectedItem="{Binding SelectedBridgeBandOption}"
+                      MinWidth="210" Margin="0,0,8,4"
+                      AutomationProperties.Name="Direct Bridge Wi-Fi band mode" />
+          </WrapPanel>
           <WrapPanel>
             <Button x:Name="TogglePcHotspotButton" Content="{Binding DirectBridgeHostButtonText}"
                     Command="{Binding ToggleDirectBridgeHostCommand}"

@@ -34,6 +34,18 @@ internal class TransferStatePresenter(timeProvider: () -> Long) {
         )
         val phaseChanged = sessionState.phase != lastPhase
         val wasActivelyTransferring = lastPhase == SessionPhase.TransferringItem
+
+        // Suppress rapid intermediate Verifying card swaps during multi-file fallback transfers.
+        val suppressIntermediateVerify =
+            base is TransferUiState.Verifying &&
+                current is TransferUiState.Transferring &&
+                base.itemCount > 1 &&
+                base.itemIndex < base.itemCount
+
+        if (suppressIntermediateVerify) {
+            return null
+        }
+
         lastPhase = sessionState.phase
 
         val isActivelyTransferring = base is TransferUiState.Transferring &&
@@ -68,16 +80,19 @@ internal class TransferStatePresenter(timeProvider: () -> Long) {
             sessionHighestBytes = base.transferredBytes
         }
 
-        if (!wasActivelyTransferring && phaseChanged) {
+        if (!wasActivelyTransferring && phaseChanged && current !is TransferUiState.Transferring) {
             rateTracker.resetRateWindow(base.transferredBytes)
+            rateTracker.resumeTiming()
+        } else if (sessionState.phase == SessionPhase.TransferringItem) {
             rateTracker.resumeTiming()
         }
 
         val snapshot = rateTracker.updateProgress(
             cumulativeBatchBytes = base.transferredBytes,
             currentItemIndex = base.itemIndex,
-            forceImmediate = phaseChanged,
-            totalBytes = base.totalBytes
+            forceImmediate = phaseChanged && current !is TransferUiState.Transferring,
+            totalBytes = base.totalBytes,
+            emitOnItemBoundary = false
         )
         return if (snapshot.shouldEmitUiUpdate || current !is TransferUiState.Transferring) {
             base.copy(

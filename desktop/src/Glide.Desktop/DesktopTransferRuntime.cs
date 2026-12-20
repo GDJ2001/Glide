@@ -75,6 +75,15 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
 
     public bool IsBusy => _activeBatch.CurrentCount == 0;
 
+    public void UpdateAdaptiveIoOptions(DesktopTransferIoOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (_executor is DesktopTransferEngine engine)
+        {
+            engine.UpdateAdaptiveIoOptions(options);
+        }
+    }
+
     public bool CancelActiveTransfer()
     {
         lock (_gate)
@@ -545,11 +554,11 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
                 _lastProgressBytes = progress.TransferredBytes;
                 _lastTotalBytes = progress.TotalBytes;
 
-                // File streaming must not wait for a UI dispatch on every 64 KiB record.
-                // Always publish the first update, item changes, and the final byte.
+                // File streaming must not wait for a UI dispatch on every 64 KiB record or small-file boundary.
+                // Enforce 5 Hz cadence while always publishing the first update and the final byte.
+                bool isFirst = _lastProgressTimestamp == 0;
                 bool isFinal = progress.TransferredBytes >= progress.TotalBytes;
-                bool itemChanged = !string.Equals(_lastProgressItem, progress.ItemName, StringComparison.Ordinal);
-                shouldEmit = isFinal || itemChanged ||
+                shouldEmit = isFirst || isFinal ||
                     Stopwatch.GetElapsedTime(_lastProgressTimestamp, now).TotalMilliseconds >= ProgressIntervalMilliseconds;
                 if (shouldEmit)
                 {
@@ -586,7 +595,14 @@ public sealed class DesktopTransferRuntime : IAsyncDisposable
             _inner.OnItemStatus(direction, itemName, status);
             _owner.NotifyEvent(new TransferEvent.ItemStatusChanged(direction, itemName, status));
         }
+        public override void OnItemStatusBatch(DesktopTransferDirection direction, IReadOnlyList<string> itemNames, string status)
+        {
+            if (Volatile.Read(ref _completed) != 0 || itemNames.Count == 0) return;
+            _inner.OnItemStatusBatch(direction, itemNames, status);
+            _owner.NotifyEvent(new TransferEvent.ItemStatusChanged(direction, itemNames[^1], status));
+        }
         public override void OnHistory(DesktopHistoryEntry entry) => _inner.OnHistory(entry);
+        public override void OnHistoryBatch(IReadOnlyList<DesktopHistoryEntry> entries) => _inner.OnHistoryBatch(entries);
         public override void OnPhase(DesktopTransferDirection direction, DesktopTransferPhase phase)
         {
             if (Volatile.Read(ref _completed) != 0) return;

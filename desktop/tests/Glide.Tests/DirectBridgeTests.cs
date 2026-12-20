@@ -225,6 +225,59 @@ public sealed class DirectBridgeTests
         Assert.Equal(DirectBridgePhase.Idle, service.Snapshot.Phase);
     }
 
+    [Fact]
+    public async Task DirectBridgeService_ClientWaitingForGlide_AutoPromotesViaBackgroundWatch()
+    {
+        GlideBridgeCredentials hostCreds = GlideHotspotBridgeCodec.CreateSessionCredentials("HOST-WAIT", "7P2K");
+        var fake = new FakeDirectBridgeBackend
+        {
+            ScanResults =
+            [
+                new DiscoveredHotspotNetwork(
+                    hostCreds.Ssid,
+                    HotspotInvitationCodec.SecurityWpa2,
+                    SignalPercent: 88,
+                    Band: "5 GHz")
+            ]
+        };
+
+        int probeCalls = 0;
+        bool hostReady = false;
+        using var service = new DesktopDirectBridgeService(
+            fake,
+            fake,
+            probePeersAsync: (_, _, _) =>
+            {
+                probeCalls++;
+                if (!hostReady) return Task.FromResult<IReadOnlyList<DiscoveredPeer>>(Array.Empty<DiscoveredPeer>());
+                return Task.FromResult<IReadOnlyList<DiscoveredPeer>>(
+                [
+                    new DiscoveredPeer("HOST-WAIT", "192.168.137.1", 42424, "presence-host", "windows", true)
+                ]);
+            },
+            getCurrentPeers: () => Array.Empty<DiscoveredPeer>(),
+            maxHandshakeAttempts: 1,
+            probeTimeout: TimeSpan.FromMilliseconds(50),
+            hostWatchInterval: TimeSpan.FromMilliseconds(80));
+
+        bool joined = await service.FindAndAutoBridgeAsync(autoConnectSingleBridge: true);
+        Assert.True(joined);
+        Assert.Equal(DirectBridgePhase.BridgedWaitingForGlide, service.Snapshot.Phase);
+        Assert.True(service.Snapshot.IsActive);
+
+        hostReady = true;
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
+        while (DateTimeOffset.UtcNow < deadline && service.Snapshot.Phase != DirectBridgePhase.Bridged)
+        {
+            await Task.Delay(40);
+        }
+
+        Assert.Equal(DirectBridgePhase.Bridged, service.Snapshot.Phase);
+        Assert.True(probeCalls >= 2);
+        Assert.Single(service.Snapshot.BridgedPeers);
+        Assert.Equal("HOST-WAIT", service.Snapshot.BridgedPeers[0].DeviceName);
+    }
+
     private sealed class FakeDirectBridgeBackend : IDesktopHotspotService, IDesktopHotspotScanner
     {
         public bool IsHosting { get; private set; }

@@ -66,7 +66,8 @@ public sealed class HotspotDiscoveryTests
 
         DiscoveredHotspotNetwork glideB = ranked[1];
         Assert.Equal(HotspotInvitationCodec.SecurityWpa3, glideB.Security);
-        Assert.Equal(82, glideB.SignalPercent);
+        // HotspotBandScorer selects the 6 GHz BSSID (75%) over the 5 GHz BSSID (82%) by effective goodput score.
+        Assert.Equal(75, glideB.SignalPercent);
         Assert.Equal("6 GHz", glideB.Band);
         Assert.True(glideB.HasSavedProfile);
         Assert.Equal(DiscoveredHotspotKind.GlideDesktop, glideB.Kind);

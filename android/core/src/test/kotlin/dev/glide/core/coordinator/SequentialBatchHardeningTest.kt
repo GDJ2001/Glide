@@ -634,7 +634,8 @@ class SequentialBatchHardeningTest {
                 receiveStore = rReceiveStore,
                 scope = this,
                 senderBatch = batch,
-                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3)
+                sourceMap = mapOf(id1 to h1, id2 to h2, id3 to h3),
+                enablePackStreaming = false
             )
 
             val receiver = TransferCoordinator(
@@ -839,7 +840,8 @@ class SequentialBatchHardeningTest {
                 receiveStore = rReceiveStore,
                 scope = this,
                 senderBatch = fullBatch,
-                sourceMap = mapOf(id1 to h1, id2 to h2)
+                sourceMap = mapOf(id1 to h1, id2 to h2),
+                enablePackStreaming = false
             )
 
             val receiver1 = TransferCoordinator(

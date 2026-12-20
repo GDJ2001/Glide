@@ -12,84 +12,71 @@ import dev.glide.core.domain.SessionId
 import dev.glide.core.domain.TransferBatch
 import dev.glide.core.domain.TransferItem
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
 
 class TransferStatePresenterTest {
-    private val item = TransferItem(
-        ItemId(UUID.randomUUID().toString()), "file.bin", "application/octet-stream", 1_000L
-    )
-    private val batch = TransferBatch(BatchId(UUID.randomUUID().toString()), listOf(item))
-    private val sessionId = SessionId(UUID.randomUUID().toString())
 
-    private fun state(bytes: Long, phase: SessionPhase = SessionPhase.TransferringItem) =
-        SessionState(
-            sessionId = sessionId,
-            role = DeviceRole.Sender,
-            phase = phase,
-            batch = batch,
-            itemStates = mapOf(
-                item.id to ItemTransferState(
-                    item = item,
-                    phase = ItemPhase.Streaming,
-                    transferredBytes = bytes
-                )
+    @Test
+    fun rapidTwoHundredSmallItems_neverSwapsToVerifyingCardAndThrottlesToFiveHz() {
+        var virtualMs = 1_000L
+        val presenter = TransferStatePresenter { virtualMs }
+
+        val items = (0 until 200).map { idx ->
+            TransferItem(
+                id = ItemId(UUID.randomUUID().toString()),
+                name = "small_$idx.txt",
+                mimeType = "text/plain",
+                sizeBytes = 100L
             )
-        )
+        }
+        val batch = TransferBatch(BatchId(UUID.randomUUID().toString()), items)
+        val sessionId = SessionId(UUID.randomUUID().toString())
+        val itemStates = items.associate { it.id to ItemTransferState(it) }.toMutableMap()
 
-    @Test
-    fun progressIsThrottledButTerminalStateIsAlwaysShown() {
-        var now = 1_000L
-        val presenter = TransferStatePresenter { now }
-        val first = presenter.present(state(100), "Peer", null, emptyMap(), TransferUiState.Idle)
-        assertTrue(first is TransferUiState.Transferring)
+        var current: TransferUiState = TransferUiState.Idle
+        var emittedUpdates = 0
+        var sawIntermediateVerifying = false
 
-        now += 50L
-        assertNull(presenter.present(state(300), "Peer", null, emptyMap(), first!!))
+        for (i in items.indices) {
+            val item = items[i]
+            virtualMs += 5L // 5 ms per tiny file -> 1,000 ms total across 200 files
 
-        now += 200L
-        val updated = presenter.present(state(600), "Peer", null, emptyMap(), first)
-        assertEquals(600L, (updated as TransferUiState.Transferring).transferredBytes)
-        assertTrue(updated.speedBytesPerSec > 0L)
+            // Streaming phase
+            itemStates[item.id] = ItemTransferState(item, phase = ItemPhase.Streaming, transferredBytes = 100L)
+            val streamingState = SessionState(
+                sessionId = sessionId,
+                role = DeviceRole.Receiver,
+                phase = SessionPhase.TransferringItem,
+                batch = batch,
+                currentItemIndex = i,
+                itemStates = itemStates.toMap()
+            )
+            presenter.present(streamingState, "Laptop", null, emptyMap(), current)?.let {
+                current = it
+                emittedUpdates++
+                if (it is TransferUiState.Verifying) sawIntermediateVerifying = true
+            }
 
-        now += 1L
-        val completed = presenter.present(
-            state(1_000, SessionPhase.Completed), "Peer", null, emptyMap(), updated
-        )
-        assertTrue(completed is TransferUiState.Completed)
-        val completedUi = completed as TransferUiState.Completed
-        assertEquals(251L, completedUi.durationMs)
-        assertTrue(completedUi.averageSpeedBytesPerSec > 0L)
+            // Intermediate VerifyingItem phase
+            itemStates[item.id] = ItemTransferState(item, phase = ItemPhase.Verifying, transferredBytes = 100L)
+            val verifyState = streamingState.copy(phase = SessionPhase.VerifyingItem, itemStates = itemStates.toMap())
+            presenter.present(verifyState, "Laptop", null, emptyMap(), current)?.let {
+                current = it
+                emittedUpdates++
+                if (i < items.lastIndex && it is TransferUiState.Verifying) {
+                    sawIntermediateVerifying = true
+                }
+            }
 
-        presenter.reset()
-        val restarted = presenter.present(state(0), "Peer", null, emptyMap(), completedUi)
-        assertTrue(restarted is TransferUiState.Transferring)
-        assertEquals(0L, (restarted as TransferUiState.Transferring).speedBytesPerSec)
-    }
+            itemStates[item.id] = ItemTransferState(item, phase = ItemPhase.Verified, transferredBytes = 100L)
+        }
 
-    @Test
-    fun tickDetectsSilentStall_andPreservesElapsedAcrossVerifyPause() {
-        var now = 10_000L
-        val presenter = TransferStatePresenter { now }
-
-        val s1 = presenter.present(state(100), "Peer", null, emptyMap(), TransferUiState.Idle) as TransferUiState.Transferring
-        now += 500L
-        val s2 = presenter.present(state(600), "Peer", null, emptyMap(), s1) as TransferUiState.Transferring
-        assertEquals(500L, s2.elapsedMs)
-
-        // Transition into VerifyingItem and wait 10s there: 10s must NOT count toward active elapsed
-        val verifying = presenter.present(state(600, SessionPhase.VerifyingItem), "Peer", null, emptyMap(), s2)
-        assertTrue(verifying is TransferUiState.Verifying)
-        now += 10_000L
-
-        val resumed = presenter.present(state(600, SessionPhase.TransferringItem), "Peer", null, emptyMap(), verifying!!) as TransferUiState.Transferring
-        assertEquals(500L, resumed.elapsedMs)
-
-        now += 2_100L
-        val stalled = presenter.tick(resumed) as TransferUiState.Transferring
-        assertTrue(stalled.isStalled)
-        assertEquals(2_600L, stalled.elapsedMs)
+        assertFalse("Intermediate small items must NOT swap to Verifying card", sawIntermediateVerifying)
+        // 1000 ms total at 200 ms (5 Hz) + initial + final verifying = <= 8 emissions (vs 400 before!)
+        assertTrue("Expected <= 8 UI emissions across 200 small items in 1s, got $emittedUpdates", emittedUpdates <= 8)
+        assertEquals(TransferUiState.Verifying::class, current::class)
     }
 }

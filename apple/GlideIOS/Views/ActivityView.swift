@@ -65,11 +65,16 @@ public struct ActivityView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(viewModel.transferStatusText).font(.headline)
                         if !viewModel.currentFileName.isEmpty {
-                            Text(viewModel.currentFileName).lineLimit(1).font(.caption)
+                            Text(viewModel.currentFileName)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .font(.caption)
                         }
                         ProgressView(value: viewModel.transferProgress)
                         Text(viewModel.transferredBytesText)
-                            .font(.caption).foregroundColor(.secondary)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()

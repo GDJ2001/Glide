@@ -50,12 +50,213 @@ public final class GlideTransferEngine: @unchecked Sendable {
 
     public let historyStore: PersistentHistoryStore
     public let trustStore: PersistentTrustStore
+    public let enablePackStreaming: Bool
     private let sessionLock = NSLock()
     private var activeSessionId: String?
 
-    public init(storageDirectory: URL? = nil) {
+    public init(storageDirectory: URL? = nil, enablePackStreaming: Bool = true) {
         self.historyStore = PersistentHistoryStore(storageDirectory: storageDirectory)
         self.trustStore = PersistentTrustStore(storageDirectory: storageDirectory)
+        self.enablePackStreaming = enablePackStreaming
+    }
+
+    private final class ProgressPacer: @unchecked Sendable {
+        private static let minIntervalNs: UInt64 = 200_000_000 // 5 Hz
+        private let lock = NSLock()
+        private let callback: (@Sendable (Double, Int64, Int64, String) -> Void)?
+        private var lastEmitNs: UInt64 = 0
+        private var hasEmitted = false
+        private var lastFraction: Double = 0.0
+
+        init(callback: (@Sendable (Double, Int64, Int64, String) -> Void)?) {
+            self.callback = callback
+        }
+
+        func emit(bytesDone: Int64, totalBytes: Int64, itemName: String, force: Bool = false) {
+            guard let callback else { return }
+            let rawFraction = totalBytes > 0 ? Double(bytesDone) / Double(totalBytes) : 1.0
+            let clamped = min(1.0, max(0.0, rawFraction))
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+
+            let shouldEmit: Bool
+            let emitFraction: Double
+            lock.lock()
+            if !hasEmitted || force || (nowNs &- lastEmitNs) >= Self.minIntervalNs {
+                hasEmitted = true
+                lastEmitNs = nowNs
+                emitFraction = max(lastFraction, clamped)
+                lastFraction = emitFraction
+                shouldEmit = true
+            } else {
+                shouldEmit = false
+                emitFraction = lastFraction
+            }
+            lock.unlock()
+
+            if shouldEmit {
+                callback(emitFraction, bytesDone, totalBytes, itemName)
+            }
+        }
+    }
+
+    private final class FilePackByteSource: PackByteSource, @unchecked Sendable {
+        private let url: URL
+        private let lock = NSLock()
+        private var handle: FileHandle?
+        private var closed = false
+
+        init(url: URL) {
+            self.url = url
+        }
+
+        func read(maxLength: Int) async throws -> Data {
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return Data()
+            }
+            if handle == nil {
+                do {
+                    handle = try FileHandle(forReadingFrom: url)
+                } catch {
+                    lock.unlock()
+                    throw error
+                }
+            }
+            let activeHandle = handle
+            lock.unlock()
+
+            let chunk = try activeHandle?.read(upToCount: maxLength) ?? Data()
+            if chunk.isEmpty {
+                close()
+            }
+            return chunk
+        }
+
+        func close() {
+            lock.lock()
+            if !closed {
+                closed = true
+                let h = handle
+                handle = nil
+                lock.unlock()
+                try? h?.close()
+            } else {
+                lock.unlock()
+            }
+        }
+    }
+
+    private actor LanPackRecordWriter: PackByteSink {
+        private let channel: LanRecordChannel
+        private let bulkRef: UUID
+        private let maxChunkBytes: Int
+        private var buffer = [UInt8]()
+
+        init(channel: LanRecordChannel, bulkRef: UUID, maxChunkBytes: Int = GlideTransferEngine.streamChunkBytes) {
+            self.channel = channel
+            self.bulkRef = bulkRef
+            self.maxChunkBytes = min(max(4_096, maxChunkBytes), GlideTransferEngine.streamChunkBytes)
+            self.buffer.reserveCapacity(self.maxChunkBytes)
+        }
+
+        func write(_ data: Data) async throws {
+            let input = [UInt8](data)
+            var offset = 0
+            while offset < input.count {
+                let space = maxChunkBytes - buffer.count
+                let take = min(space, input.count - offset)
+                buffer.append(contentsOf: input[offset..<(offset + take)])
+                offset += take
+                if buffer.count == maxChunkBytes {
+                    try await flushBuffer()
+                }
+            }
+        }
+
+        func flush() async throws {
+            try await flushBuffer()
+        }
+
+        private func flushBuffer() async throws {
+            guard !buffer.isEmpty else { return }
+            let record = try LanRecord.data(bulkRef: bulkRef, chunk: Data(buffer))
+            buffer.removeAll(keepingCapacity: true)
+            try await channel.writeRecord(record)
+        }
+    }
+
+    private actor LanPackRecordReader: PackByteSource {
+        private let channel: LanRecordChannel
+        private let bulkRef: UUID
+        private let expectedStreamBytes: Int64
+        private var totalRead: Int64 = 0
+        private var buffered = [UInt8]()
+        private var bufferedOffset = 0
+        private var streamEnded = false
+
+        init(channel: LanRecordChannel, bulkRef: UUID, expectedStreamBytes: Int64) {
+            self.channel = channel
+            self.bulkRef = bulkRef
+            self.expectedStreamBytes = expectedStreamBytes
+        }
+
+        func read(maxLength: Int) async throws -> Data {
+            guard maxLength > 0 else { return Data() }
+            while bufferedOffset >= buffered.count {
+                buffered.removeAll(keepingCapacity: true)
+                bufferedOffset = 0
+                if streamEnded {
+                    return Data()
+                }
+                let record = try await channel.readRecord()
+                switch record {
+                case .data(let dataRef, let chunk):
+                    guard dataRef == bulkRef else {
+                        throw TransferError.protocolViolation("BulkRef mismatch in packed DATA record")
+                    }
+                    let (nextTotal, overflow) = totalRead.addingReportingOverflow(Int64(chunk.count))
+                    guard !overflow, nextTotal <= expectedStreamBytes else {
+                        throw TransferError.protocolViolation("Packed stream exceeded declared packedStreamBytes")
+                    }
+                    totalRead = nextTotal
+                    if !chunk.isEmpty {
+                        buffered = [UInt8](chunk)
+                        bufferedOffset = 0
+                    }
+
+                case .streamEnd(let endRef, let actualBytes):
+                    guard endRef == bulkRef else {
+                        throw TransferError.protocolViolation("BulkRef mismatch in packed STREAM_END record")
+                    }
+                    guard Int64(actualBytes) == totalRead && totalRead == expectedStreamBytes else {
+                        throw TransferError.protocolViolation(
+                            "Packed STREAM_END byte count mismatch: got \(actualBytes), read \(totalRead), expected \(expectedStreamBytes)"
+                        )
+                    }
+                    streamEnded = true
+                    return Data()
+
+                default:
+                    throw TransferError.protocolViolation("Unexpected record during packed data stream")
+                }
+            }
+
+            let take = min(maxLength, buffered.count - bufferedOffset)
+            let result = Data(buffered[bufferedOffset..<(bufferedOffset + take)])
+            bufferedOffset += take
+            if bufferedOffset >= buffered.count {
+                buffered.removeAll(keepingCapacity: true)
+                bufferedOffset = 0
+            }
+            return result
+        }
+    }
+
+    private final class PackStagerBox {
+        var current: QuarantineStagingStore?
+        var verifiedCount = 0
+        var verifiedBytes: Int64 = 0
     }
 
     private func tryAcquireSession(_ id: String) -> Bool {
@@ -647,12 +848,20 @@ public final class GlideTransferEngine: @unchecked Sendable {
 
         // 2. HELLO / HELLO_ACK
         let name = localDeviceName.isEmpty ? "Apple Device" : localDeviceName
+        var optionalCaps: [AnySendable] = [.string(LanProtocolCapabilities.folderV1)]
+        if enablePackStreaming {
+            optionalCaps.append(.string(LanProtocolCapabilities.packV1))
+        }
+        if trustedPeer != nil {
+            optionalCaps.append(.string(LanProtocolCapabilities.identityV1))
+        }
         let helloBody: [String: AnySendable] = [
             "supportedMajors": .array([.int(1)]),
-            "requiredCapabilities": .array([.string("stream-v1"), .string("sha256")]),
-            "optionalCapabilities": .array(trustedPeer == nil
-                ? [.string("folder-v1")]
-                : [.string("folder-v1"), .string("identity-v1")]),
+            "requiredCapabilities": .array([
+                .string(LanProtocolCapabilities.streamV1),
+                .string(LanProtocolCapabilities.sha256)
+            ]),
+            "optionalCapabilities": .array(optionalCaps),
             "role": .string("sender"),
             "ephemeralPeerId": .string(UUID().uuidString.lowercased()),
             "displayName": .string(name)
@@ -666,6 +875,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
 
         let helloAck = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.helloAck, sessionId: sessionId)
         let peerName = helloAck.body["displayName"]?.stringValue ?? "Peer Device"
+        let negotiatedCaps = helloAck.body["capabilities"]?.arrayValue?.compactMap { $0.stringValue } ?? []
 
         if let trustedPeer {
             guard let raw = helloAck.body["capabilities"]?.arrayValue else {
@@ -675,7 +885,13 @@ public final class GlideTransferEngine: @unchecked Sendable {
             guard negotiated.count == raw.count,
                   Set(negotiated).count == negotiated.count,
                   Set(AppleTrustedSessionAuthenticator.capabilities).isSubset(of: Set(negotiated)),
-                  Set(negotiated).isSubset(of: Set(["stream-v1", "sha256", "folder-v1", "identity-v1"])) else {
+                  Set(negotiated).isSubset(of: Set([
+                      LanProtocolCapabilities.streamV1,
+                      LanProtocolCapabilities.sha256,
+                      LanProtocolCapabilities.folderV1,
+                      LanProtocolCapabilities.packV1,
+                      LanProtocolCapabilities.identityV1
+                  ])) else {
                 throw TransferError.identityChanged
             }
             try await AppleTrustedSessionAuthenticator.authenticateSender(
@@ -685,6 +901,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
                 throw TransferError.untrustedPeer
             }
         }
+        let packV1Negotiated = enablePackStreaming && negotiatedCaps.contains(LanProtocolCapabilities.packV1)
 
         if isHostedSender, let onConfirm = onConfirmRecipient {
             let confirmed = await onConfirm(peerName)
@@ -735,6 +952,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
                 .object([
                     "itemId": .string(item.itemId),
                     "name": .string(item.name),
+                    "mime": .string("application/octet-stream"),
                     "sizeBytes": .string(String(item.sizeBytes)),
                     "relativePath": .string(item.name)
                 ])
@@ -769,76 +987,201 @@ public final class GlideTransferEngine: @unchecked Sendable {
             throw TransferError.offerRejected
         }
 
-        // 5. Stream Items
+        // 5. Stream Items (pack-v1 coalesced streaming when negotiated, single-item fallback otherwise)
+        let pacer = ProgressPacer(callback: onProgress)
+        let planItems = preparedItems.map {
+            PackPlanItem(itemId: $0.itemId, name: $0.name, sizeBytes: $0.sizeBytes)
+        }
+        let executionUnits = try BatchPackagePlanner.plan(
+            items: planItems,
+            packV1Negotiated: packV1Negotiated,
+            resumeV1Negotiated: false
+        )
+        let preparedById = Dictionary(uniqueKeysWithValues: preparedItems.map { ($0.itemId, $0) })
+
         var cumulativeBytes: Int64 = 0
         var verifiedCount = 0
 
-        for item in preparedItems {
-            let bulkRef = UUID()
-            let itemStartBody: [String: AnySendable] = [
-                "batchId": .string(batchId),
-                "itemId": .string(item.itemId),
-                "bulkRef": .string(bulkRef.uuidString.lowercased()),
-                "sizeBytes": .string(String(item.sizeBytes))
-            ]
-            let itemStartRecord = try await sequence.createRecord(
-                type: LanMessageTypes.itemStart,
-                sessionId: sessionId,
-                body: itemStartBody
-            )
-            try await channel.writeRecord(itemStartRecord)
+        for unit in executionUnits {
+            switch unit {
+            case .coalescedPack(let startIndex, let packItems, let expectedPackedStreamBytes):
+                let packId = UUID().uuidString.lowercased()
+                let bulkRef = UUID()
+                let packPayloadBytes = packItems.reduce(Int64(0)) { $0 + $1.sizeBytes }
 
-            let itemReady = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemReady, sessionId: sessionId)
-            guard itemReady.body["batchId"]?.stringValue == batchId &&
-                  itemReady.body["itemId"]?.stringValue == item.itemId else {
-                throw TransferError.protocolViolation("ItemReady mismatch")
-            }
+                let packStartRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.packStart,
+                    sessionId: sessionId,
+                    body: [
+                        "batchId": .string(batchId),
+                        "packId": .string(packId),
+                        "bulkRef": .string(bulkRef.uuidString.lowercased()),
+                        "startItemIndex": .int(Int64(startIndex)),
+                        "itemCount": .int(Int64(packItems.count)),
+                        "packedStreamBytes": .string(String(expectedPackedStreamBytes))
+                    ]
+                )
+                try await channel.writeRecord(packStartRecord)
 
-            var hasher = SHA256()
-            let handle = try FileHandle(forReadingFrom: item.url)
-            defer { try? handle.close() }
+                let packReady = try await sequence.readEnvelope(
+                    from: channel,
+                    expectedType: LanMessageTypes.packReady,
+                    sessionId: sessionId
+                )
+                guard packReady.body["batchId"]?.stringValue == batchId &&
+                      packReady.body["packId"]?.stringValue == packId else {
+                    throw TransferError.protocolViolation("PackReady mismatch")
+                }
 
-            var streamedBytes: Int64 = 0
-            while true {
-                let chunk = try handle.read(upToCount: Self.streamChunkBytes) ?? Data()
-                if chunk.isEmpty { break }
-                hasher.update(data: chunk)
-                streamedBytes += Int64(chunk.count)
-                cumulativeBytes += Int64(chunk.count)
+                let writer = LanPackRecordWriter(channel: channel, bulkRef: bulkRef)
+                let cumulativeBeforePack = cumulativeBytes
+                let writeResult = try await GlidePackStreamCodec.writePackStream(
+                    items: packItems,
+                    openSource: { planItem in
+                        guard let prepared = preparedById[planItem.itemId] else {
+                            throw TransferError.fileNotFound(planItem.name)
+                        }
+                        return FilePackByteSource(url: prepared.url)
+                    },
+                    sink: writer,
+                    onProgress: { _, planItem, packBytesSoFar in
+                        pacer.emit(
+                            bytesDone: cumulativeBeforePack + packBytesSoFar,
+                            totalBytes: totalBatchBytes,
+                            itemName: planItem.name
+                        )
+                    }
+                )
 
-                let dataRecord = try LanRecord.data(bulkRef: bulkRef, chunk: chunk)
-                try await channel.writeRecord(dataRecord)
+                guard writeResult.actualStreamBytes == expectedPackedStreamBytes else {
+                    throw TransferError.protocolViolation(
+                        "Packed stream byte mismatch: emitted \(writeResult.actualStreamBytes), expected \(expectedPackedStreamBytes)"
+                    )
+                }
 
-                let progressFraction = totalBatchBytes > 0 ? Double(cumulativeBytes) / Double(totalBatchBytes) : 1.0
-                onProgress?(progressFraction, cumulativeBytes, totalBatchBytes, item.name)
-            }
+                let streamEndRecord = try LanRecord.streamEnd(
+                    bulkRef: bulkRef,
+                    actualBytes: UInt64(writeResult.actualStreamBytes)
+                )
+                try await channel.writeRecord(streamEndRecord)
 
-            let computedDigest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-            let streamEndRecord = try LanRecord.streamEnd(bulkRef: bulkRef, actualBytes: UInt64(streamedBytes))
-            try await channel.writeRecord(streamEndRecord)
+                let packEndRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.packEnd,
+                    sessionId: sessionId,
+                    body: [
+                        "batchId": .string(batchId),
+                        "packId": .string(packId),
+                        "actualStreamBytes": .string(String(writeResult.actualStreamBytes)),
+                        "sha256": .string(writeResult.packDigestHex)
+                    ]
+                )
+                try await channel.writeRecord(packEndRecord)
 
-            let itemEndBody: [String: AnySendable] = [
-                "batchId": .string(batchId),
-                "itemId": .string(item.itemId),
-                "actualBytes": .string(String(streamedBytes)),
-                "sha256": .string(computedDigest)
-            ]
-            let itemEndRecord = try await sequence.createRecord(
-                type: LanMessageTypes.itemEnd,
-                sessionId: sessionId,
-                body: itemEndBody
-            )
-            try await channel.writeRecord(itemEndRecord)
+                let packResult = try await sequence.readEnvelope(
+                    from: channel,
+                    expectedType: LanMessageTypes.packResult,
+                    sessionId: sessionId
+                )
+                guard packResult.body["batchId"]?.stringValue == batchId &&
+                      packResult.body["packId"]?.stringValue == packId else {
+                    throw TransferError.protocolViolation("PackResult mismatch")
+                }
+                guard packResult.body["status"]?.stringValue == "verified" else {
+                    let code = packResult.body["code"]?.stringValue ?? LanWireErrorCodes.writeFailure
+                    throw TransferError.verificationFailed("Receiver rejected package (\(code))")
+                }
+                guard packResult.body["verifiedCount"]?.intValue == Int64(packItems.count),
+                      packResult.body["totalVerifiedBytes"]?.intValue == packPayloadBytes,
+                      packResult.body["sha256"]?.stringValue == writeResult.packDigestHex else {
+                    throw TransferError.verificationFailed("PackResult verification totals mismatch")
+                }
 
-            let itemResult = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemResult, sessionId: sessionId)
-            guard itemResult.body["batchId"]?.stringValue == batchId &&
-                  itemResult.body["itemId"]?.stringValue == item.itemId else {
-                throw TransferError.protocolViolation("ItemResult mismatch")
-            }
-            if itemResult.body["status"]?.stringValue == "verified" {
-                verifiedCount += 1
+                verifiedCount += packItems.count
+                cumulativeBytes += packPayloadBytes
+                pacer.emit(
+                    bytesDone: cumulativeBytes,
+                    totalBytes: totalBatchBytes,
+                    itemName: packItems.last?.name ?? "",
+                    force: cumulativeBytes == totalBatchBytes
+                )
+
+            case .singleItem(let itemIndex, _):
+                let item = preparedItems[itemIndex]
+                let bulkRef = UUID()
+                let itemStartBody: [String: AnySendable] = [
+                    "batchId": .string(batchId),
+                    "itemId": .string(item.itemId),
+                    "bulkRef": .string(bulkRef.uuidString.lowercased()),
+                    "sizeBytes": .string(String(item.sizeBytes))
+                ]
+                let itemStartRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.itemStart,
+                    sessionId: sessionId,
+                    body: itemStartBody
+                )
+                try await channel.writeRecord(itemStartRecord)
+
+                let itemReady = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemReady, sessionId: sessionId)
+                guard itemReady.body["batchId"]?.stringValue == batchId &&
+                      itemReady.body["itemId"]?.stringValue == item.itemId else {
+                    throw TransferError.protocolViolation("ItemReady mismatch")
+                }
+
+                var hasher = SHA256()
+                let handle = try FileHandle(forReadingFrom: item.url)
+                defer { try? handle.close() }
+
+                var streamedBytes: Int64 = 0
+                while true {
+                    let chunk = try handle.read(upToCount: Self.streamChunkBytes) ?? Data()
+                    if chunk.isEmpty { break }
+                    hasher.update(data: chunk)
+                    streamedBytes += Int64(chunk.count)
+                    cumulativeBytes += Int64(chunk.count)
+
+                    let dataRecord = try LanRecord.data(bulkRef: bulkRef, chunk: chunk)
+                    try await channel.writeRecord(dataRecord)
+
+                    pacer.emit(
+                        bytesDone: cumulativeBytes,
+                        totalBytes: totalBatchBytes,
+                        itemName: item.name
+                    )
+                }
+
+                let computedDigest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                let streamEndRecord = try LanRecord.streamEnd(bulkRef: bulkRef, actualBytes: UInt64(streamedBytes))
+                try await channel.writeRecord(streamEndRecord)
+
+                let itemEndBody: [String: AnySendable] = [
+                    "batchId": .string(batchId),
+                    "itemId": .string(item.itemId),
+                    "actualBytes": .string(String(streamedBytes)),
+                    "sha256": .string(computedDigest)
+                ]
+                let itemEndRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.itemEnd,
+                    sessionId: sessionId,
+                    body: itemEndBody
+                )
+                try await channel.writeRecord(itemEndRecord)
+
+                let itemResult = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemResult, sessionId: sessionId)
+                guard itemResult.body["batchId"]?.stringValue == batchId &&
+                      itemResult.body["itemId"]?.stringValue == item.itemId else {
+                    throw TransferError.protocolViolation("ItemResult mismatch")
+                }
+                if itemResult.body["status"]?.stringValue == "verified" {
+                    verifiedCount += 1
+                }
             }
         }
+        pacer.emit(
+            bytesDone: cumulativeBytes,
+            totalBytes: totalBatchBytes,
+            itemName: preparedItems.last?.name ?? "",
+            force: true
+        )
 
         // 6. BATCH_END / BATCH_RESULT
         let batchEndBody: [String: AnySendable] = ["batchId": .string(batchId)]
@@ -958,12 +1301,19 @@ public final class GlideTransferEngine: @unchecked Sendable {
         let peerName = hello.body["displayName"]?.stringValue ?? "Peer Device"
 
         let name = localDeviceName.isEmpty ? "Apple Receiver" : localDeviceName
+        let offeredOptional = hello.body["optionalCapabilities"]?.arrayValue?.compactMap { $0.stringValue } ?? []
         if trustedPeer != nil {
-            let offered = hello.body["optionalCapabilities"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-            guard offered.contains("identity-v1") else { throw TransferError.identityChanged }
+            guard offeredOptional.contains(LanProtocolCapabilities.identityV1) else {
+                throw TransferError.identityChanged
+            }
         }
-        let negotiated = trustedPeer == nil
-            ? ["sha256", "stream-v1"] : AppleTrustedSessionAuthenticator.capabilities
+        let packV1Negotiated = enablePackStreaming && offeredOptional.contains(LanProtocolCapabilities.packV1)
+        let baseCapabilities = trustedPeer == nil
+            ? [LanProtocolCapabilities.sha256, LanProtocolCapabilities.streamV1]
+            : AppleTrustedSessionAuthenticator.capabilities
+        let negotiated = Array(Set(
+            baseCapabilities + (packV1Negotiated ? [LanProtocolCapabilities.packV1] : [])
+        )).sorted()
         let helloAckBody: [String: AnySendable] = [
             "selectedMajor": .int(1),
             "capabilities": .array(negotiated.map { .string($0) }),
@@ -1056,11 +1406,13 @@ public final class GlideTransferEngine: @unchecked Sendable {
         if let trustedPeer, !trustStore.isTrusted(fingerprintHex: trustedPeer.fingerprintHex) {
             throw TransferError.untrustedPeer
         }
-        let consentBody: [String: AnySendable] = [
+        var consentBody: [String: AnySendable] = [
             "batchId": .string(batchId),
-            "accepted": .bool(consentGranted),
-            "code": .string(consentGranted ? "" : LanWireErrorCodes.userRejected)
+            "accepted": .bool(consentGranted)
         ]
+        if !consentGranted {
+            consentBody["code"] = .string(LanWireErrorCodes.userRejected)
+        }
         let decisionRecord = try await sequence.createRecord(
             type: LanMessageTypes.offerDecision,
             sessionId: sessionId,
@@ -1072,115 +1424,322 @@ public final class GlideTransferEngine: @unchecked Sendable {
             return 0
         }
 
-        // 5. Receive Items
+        // 5. Receive Items (accepts PACK_START when pack-v1 negotiated, or ITEM_START)
+        let pacer = ProgressPacer(callback: onProgress)
+        let allowedItemStarts: Set<String> = packV1Negotiated
+            ? [LanMessageTypes.packStart, LanMessageTypes.itemStart]
+            : [LanMessageTypes.itemStart]
+
         var cumulativeBytes: Int64 = 0
         var verifiedCount = 0
+        var processedItems = 0
 
-        for item in items {
-            let itemStart = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemStart, sessionId: sessionId)
-            guard itemStart.body["batchId"]?.stringValue == batchId,
-                  itemStart.body["itemId"]?.stringValue == item.itemId,
-                  let bulkRefStr = itemStart.body["bulkRef"]?.stringValue,
-                  let bulkRef = UUID(uuidString: bulkRefStr) else {
-                throw TransferError.protocolViolation("Malformed ITEM_START")
-            }
-
-            let readyBody: [String: AnySendable] = [
-                "batchId": .string(batchId),
-                "itemId": .string(item.itemId)
-            ]
-            let itemReadyRecord = try await sequence.createRecord(
-                type: LanMessageTypes.itemReady,
-                sessionId: sessionId,
-                body: readyBody
+        while processedItems < items.count {
+            let unitStart = try await sequence.readEnvelopeOneOf(
+                from: channel,
+                expectedTypes: allowedItemStarts,
+                sessionId: sessionId
             )
-            try await channel.writeRecord(itemReadyRecord)
 
-            let stager = QuarantineStagingStore(baseDirectory: destinationDirectory, sessionId: sessionId, itemId: item.itemId)
-            try stager.open()
+            if unitStart.type == LanMessageTypes.packStart {
+                guard unitStart.body["batchId"]?.stringValue == batchId,
+                      let packId = unitStart.body["packId"]?.stringValue,
+                      let bulkRefStr = unitStart.body["bulkRef"]?.stringValue,
+                      let bulkRef = UUID(uuidString: bulkRefStr),
+                      let startIndexLong = unitStart.body["startItemIndex"]?.intValue,
+                      let itemCountLong = unitStart.body["itemCount"]?.intValue,
+                      let declaredPackedBytes = unitStart.body["packedStreamBytes"]?.intValue else {
+                    throw TransferError.protocolViolation("Malformed PACK_START")
+                }
 
-            var itemReceivedBytes: Int64 = 0
-            while true {
-                let record = try await channel.readRecord()
-                switch record {
-                case .data(let dataRef, let chunk):
-                    guard dataRef == bulkRef else {
+                let startIndex = Int(startIndexLong)
+                let itemCount = Int(itemCountLong)
+                guard startIndex == processedItems,
+                      itemCount >= 1,
+                      startIndex + itemCount <= items.count else {
+                    throw TransferError.protocolViolation("PACK_START slice out of order or bounds")
+                }
+
+                let sliceOffers = Array(items[startIndex..<(startIndex + itemCount)])
+                let slicePlan = sliceOffers.map {
+                    PackPlanItem(itemId: $0.itemId, name: $0.name, sizeBytes: $0.sizeBytes)
+                }
+                let expectedPackedBytes = try GlidePackStreamCodec.expectedPackedBytes(for: slicePlan)
+                guard declaredPackedBytes == expectedPackedBytes else {
+                    throw TransferError.protocolViolation("PACK_START packedStreamBytes mismatch")
+                }
+
+                let packReadyRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.packReady,
+                    sessionId: sessionId,
+                    body: [
+                        "batchId": .string(batchId),
+                        "packId": .string(packId)
+                    ]
+                )
+                try await channel.writeRecord(packReadyRecord)
+
+                let stagerBox = PackStagerBox()
+                let offersById = Dictionary(uniqueKeysWithValues: sliceOffers.map { ($0.itemId, $0) })
+                let cumulativeBeforePack = cumulativeBytes
+                let reader = LanPackRecordReader(
+                    channel: channel,
+                    bulkRef: bulkRef,
+                    expectedStreamBytes: expectedPackedBytes
+                )
+
+                let readResult: PackReadResult
+                do {
+                    readResult = try await GlidePackStreamCodec.demuxPackStream(
+                        source: reader,
+                        expectedItems: slicePlan,
+                        openEntryStaging: { planItem in
+                            let stager = QuarantineStagingStore(
+                                baseDirectory: destinationDirectory,
+                                sessionId: sessionId,
+                                itemId: planItem.itemId
+                            )
+                            try stager.open()
+                            stagerBox.current = stager
+                        },
+                        writeEntryChunk: { _, chunk in
+                            guard let stager = stagerBox.current else {
+                                throw TransferError.protocolViolation("Quarantine stager not open for packed entry")
+                            }
+                            try stager.writeChunk(chunk)
+                        },
+                        onEntryVerified: { _, planItem, actualBytes, digestHex in
+                            guard let stager = stagerBox.current,
+                                  let offerItem = offersById[planItem.itemId] else {
+                                throw TransferError.protocolViolation("Missing quarantine stager for verified packed entry")
+                            }
+                            stagerBox.current = nil
+                            // Commit immediately so FDs are never held open across 1,000-file packs.
+                            _ = try stager.finalizeAndCommit(
+                                expectedSha256Hex: digestHex,
+                                expectedLengthBytes: actualBytes,
+                                destinationDirectory: destinationDirectory,
+                                rawFilename: offerItem.name
+                            )
+                            stagerBox.verifiedCount += 1
+                            stagerBox.verifiedBytes += actualBytes
+                        },
+                        onEntryFailed: { _, _, _ in
+                            stagerBox.current?.purge()
+                            stagerBox.current = nil
+                        },
+                        onProgress: { _, planItem, packBytesSoFar in
+                            pacer.emit(
+                                bytesDone: cumulativeBeforePack + packBytesSoFar,
+                                totalBytes: declaredTotalBytes,
+                                itemName: planItem.name
+                            )
+                        }
+                    )
+                } catch {
+                    stagerBox.current?.purge()
+                    stagerBox.current = nil
+                    let failRecord = try await sequence.createRecord(
+                        type: LanMessageTypes.packResult,
+                        sessionId: sessionId,
+                        body: [
+                            "batchId": .string(batchId),
+                            "packId": .string(packId),
+                            "status": .string("failed"),
+                            "verifiedCount": .int(Int64(stagerBox.verifiedCount)),
+                            "totalVerifiedBytes": .string(String(stagerBox.verifiedBytes)),
+                            "code": .string(LanWireErrorCodes.integrityMismatch)
+                        ]
+                    )
+                    try? await channel.writeRecord(failRecord)
+                    throw error
+                }
+
+                let packEnd = try await sequence.readEnvelope(
+                    from: channel,
+                    expectedType: LanMessageTypes.packEnd,
+                    sessionId: sessionId
+                )
+                guard packEnd.body["batchId"]?.stringValue == batchId,
+                      packEnd.body["packId"]?.stringValue == packId,
+                      packEnd.body["actualStreamBytes"]?.intValue == readResult.actualStreamBytes,
+                      let declaredPackSha = packEnd.body["sha256"]?.stringValue else {
+                    stagerBox.current?.purge()
+                    stagerBox.current = nil
+                    let failRecord = try await sequence.createRecord(
+                        type: LanMessageTypes.packResult,
+                        sessionId: sessionId,
+                        body: [
+                            "batchId": .string(batchId),
+                            "packId": .string(packId),
+                            "status": .string("failed"),
+                            "verifiedCount": .int(Int64(stagerBox.verifiedCount)),
+                            "totalVerifiedBytes": .string(String(stagerBox.verifiedBytes)),
+                            "code": .string(LanWireErrorCodes.integrityMismatch)
+                        ]
+                    )
+                    try? await channel.writeRecord(failRecord)
+                    throw TransferError.protocolViolation("Malformed PACK_END")
+                }
+
+                guard declaredPackSha == readResult.packDigestHex else {
+                    stagerBox.current?.purge()
+                    stagerBox.current = nil
+                    let failRecord = try await sequence.createRecord(
+                        type: LanMessageTypes.packResult,
+                        sessionId: sessionId,
+                        body: [
+                            "batchId": .string(batchId),
+                            "packId": .string(packId),
+                            "status": .string("failed"),
+                            "verifiedCount": .int(Int64(stagerBox.verifiedCount)),
+                            "totalVerifiedBytes": .string(String(stagerBox.verifiedBytes)),
+                            "code": .string(LanWireErrorCodes.integrityMismatch)
+                        ]
+                    )
+                    try? await channel.writeRecord(failRecord)
+                    throw TransferError.verificationFailed("PACK_END sha256 mismatch")
+                }
+
+                let packResultRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.packResult,
+                    sessionId: sessionId,
+                    body: [
+                        "batchId": .string(batchId),
+                        "packId": .string(packId),
+                        "status": .string("verified"),
+                        "verifiedCount": .int(Int64(readResult.verifiedCount)),
+                        "totalVerifiedBytes": .string(String(readResult.totalVerifiedBytes)),
+                        "sha256": .string(readResult.packDigestHex)
+                    ]
+                )
+                try await channel.writeRecord(packResultRecord)
+
+                verifiedCount += stagerBox.verifiedCount
+                cumulativeBytes += readResult.totalVerifiedBytes
+                processedItems += itemCount
+                pacer.emit(
+                    bytesDone: cumulativeBytes,
+                    totalBytes: declaredTotalBytes,
+                    itemName: sliceOffers.last?.name ?? "",
+                    force: cumulativeBytes == declaredTotalBytes
+                )
+            } else {
+                let item = items[processedItems]
+                guard unitStart.body["batchId"]?.stringValue == batchId,
+                      unitStart.body["itemId"]?.stringValue == item.itemId,
+                      let bulkRefStr = unitStart.body["bulkRef"]?.stringValue,
+                      let bulkRef = UUID(uuidString: bulkRefStr) else {
+                    throw TransferError.protocolViolation("Malformed ITEM_START")
+                }
+
+                let readyBody: [String: AnySendable] = [
+                    "batchId": .string(batchId),
+                    "itemId": .string(item.itemId)
+                ]
+                let itemReadyRecord = try await sequence.createRecord(
+                    type: LanMessageTypes.itemReady,
+                    sessionId: sessionId,
+                    body: readyBody
+                )
+                try await channel.writeRecord(itemReadyRecord)
+
+                let stager = QuarantineStagingStore(baseDirectory: destinationDirectory, sessionId: sessionId, itemId: item.itemId)
+                try stager.open()
+
+                var itemReceivedBytes: Int64 = 0
+                while true {
+                    let record = try await channel.readRecord()
+                    switch record {
+                    case .data(let dataRef, let chunk):
+                        guard dataRef == bulkRef else {
+                            stager.purge()
+                            throw TransferError.protocolViolation("BulkRef mismatch in DATA record")
+                        }
+                        try stager.writeChunk(chunk)
+                        itemReceivedBytes += Int64(chunk.count)
+                        cumulativeBytes += Int64(chunk.count)
+                        pacer.emit(
+                            bytesDone: cumulativeBytes,
+                            totalBytes: declaredTotalBytes,
+                            itemName: item.name
+                        )
+
+                    case .streamEnd(let endRef, let actualBytes):
+                        guard endRef == bulkRef else {
+                            stager.purge()
+                            throw TransferError.protocolViolation("BulkRef mismatch in STREAM_END record")
+                        }
+                        guard Int64(actualBytes) == itemReceivedBytes && itemReceivedBytes == item.sizeBytes else {
+                            stager.purge()
+                            throw TransferError.protocolViolation("STREAM_END byte count mismatch")
+                        }
+
+                    default:
                         stager.purge()
-                        throw TransferError.protocolViolation("BulkRef mismatch in DATA record")
+                        throw TransferError.protocolViolation("Unexpected record during data stream")
                     }
-                    try stager.writeChunk(chunk)
-                    itemReceivedBytes += Int64(chunk.count)
-                    cumulativeBytes += Int64(chunk.count)
-                    let fraction = declaredTotalBytes > 0 ? Double(cumulativeBytes) / Double(declaredTotalBytes) : 1.0
-                    onProgress?(fraction, cumulativeBytes, declaredTotalBytes, item.name)
 
-                case .streamEnd(let endRef, let actualBytes):
-                    guard endRef == bulkRef else {
-                        stager.purge()
-                        throw TransferError.protocolViolation("BulkRef mismatch in STREAM_END record")
+                    if case .streamEnd = record {
+                        break
                     }
-                    guard Int64(actualBytes) == itemReceivedBytes && itemReceivedBytes == item.sizeBytes else {
-                        stager.purge()
-                        throw TransferError.protocolViolation("STREAM_END byte count mismatch")
-                    }
-                    break
+                }
 
-                default:
+                let itemEnd = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemEnd, sessionId: sessionId)
+                guard itemEnd.body["batchId"]?.stringValue == batchId,
+                      itemEnd.body["itemId"]?.stringValue == item.itemId,
+                      let declaredSha = itemEnd.body["sha256"]?.stringValue else {
                     stager.purge()
-                    throw TransferError.protocolViolation("Unexpected record during data stream")
+                    throw TransferError.protocolViolation("Malformed ITEM_END")
                 }
 
-                if case .streamEnd = record {
-                    break
+                do {
+                    _ = try stager.finalizeAndCommit(
+                        expectedSha256Hex: declaredSha,
+                        expectedLengthBytes: item.sizeBytes,
+                        destinationDirectory: destinationDirectory,
+                        rawFilename: item.name
+                    )
+                    verifiedCount += 1
+
+                    let verifiedBody: [String: AnySendable] = [
+                        "batchId": .string(batchId),
+                        "itemId": .string(item.itemId),
+                        "status": .string("verified"),
+                        "sizeBytes": .string(String(item.sizeBytes)),
+                        "sha256": .string(declaredSha)
+                    ]
+                    let itemResultRecord = try await sequence.createRecord(
+                        type: LanMessageTypes.itemResult,
+                        sessionId: sessionId,
+                        body: verifiedBody
+                    )
+                    try await channel.writeRecord(itemResultRecord)
+                } catch {
+                    stager.purge()
+                    let failureBody: [String: AnySendable] = [
+                        "batchId": .string(batchId),
+                        "itemId": .string(item.itemId),
+                        "status": .string("failed"),
+                        "code": .string(LanWireErrorCodes.integrityMismatch)
+                    ]
+                    let itemResultRecord = try await sequence.createRecord(
+                        type: LanMessageTypes.itemResult,
+                        sessionId: sessionId,
+                        body: failureBody
+                    )
+                    try await channel.writeRecord(itemResultRecord)
                 }
-            }
 
-            let itemEnd = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.itemEnd, sessionId: sessionId)
-            guard itemEnd.body["batchId"]?.stringValue == batchId,
-                  itemEnd.body["itemId"]?.stringValue == item.itemId,
-                  let declaredSha = itemEnd.body["sha256"]?.stringValue else {
-                stager.purge()
-                throw TransferError.protocolViolation("Malformed ITEM_END")
-            }
-
-            do {
-                _ = try stager.finalizeAndCommit(
-                    expectedSha256Hex: declaredSha,
-                    expectedLengthBytes: item.sizeBytes,
-                    destinationDirectory: destinationDirectory,
-                    rawFilename: item.name
-                )
-                verifiedCount += 1
-
-                let verifiedBody: [String: AnySendable] = [
-                    "batchId": .string(batchId),
-                    "itemId": .string(item.itemId),
-                    "status": .string("verified"),
-                    "sizeBytes": .string(String(item.sizeBytes)),
-                    "sha256": .string(declaredSha)
-                ]
-                let itemResultRecord = try await sequence.createRecord(
-                    type: LanMessageTypes.itemResult,
-                    sessionId: sessionId,
-                    body: verifiedBody
-                )
-                try await channel.writeRecord(itemResultRecord)
-            } catch {
-                stager.purge()
-                let failureBody: [String: AnySendable] = [
-                    "batchId": .string(batchId),
-                    "itemId": .string(item.itemId),
-                    "status": .string("failed"),
-                    "code": .string(LanWireErrorCodes.integrityMismatch)
-                ]
-                let itemResultRecord = try await sequence.createRecord(
-                    type: LanMessageTypes.itemResult,
-                    sessionId: sessionId,
-                    body: failureBody
-                )
-                try await channel.writeRecord(itemResultRecord)
+                processedItems += 1
             }
         }
+        pacer.emit(
+            bytesDone: cumulativeBytes,
+            totalBytes: declaredTotalBytes,
+            itemName: items.last?.name ?? "",
+            force: true
+        )
 
         // 6. BATCH_END / BATCH_RESULT
         let batchEnd = try await sequence.readEnvelope(from: channel, expectedType: LanMessageTypes.batchEnd, sessionId: sessionId)

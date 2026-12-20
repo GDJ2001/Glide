@@ -17,11 +17,10 @@ namespace Glide.Windows.UI.Services;
 /// </summary>
 public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHotspotScanner
 {
-    private const string PassphraseAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Process? _hostProcess;
     private DesktopHotspotHostInfo? _activeHost;
+    private bool? _sixGhzSupportedCache;
     private bool _disposed;
 
     public bool IsHosting => _activeHost != null && (_activeHost.IsExternalSystemHotspot || (_hostProcess is { HasExited: false }));
@@ -30,12 +29,19 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
     public Task<DesktopHotspotHostInfo> StartHostAsync(CancellationToken cancellationToken = default)
     {
         GlideBridgeCredentials credentials = GlideHotspotBridgeCodec.CreateSessionCredentials(Environment.MachineName);
-        return StartBridgeHostAsync(credentials.Ssid, credentials.Passphrase, cancellationToken);
+        return StartBridgeHostAsync(credentials.Ssid, credentials.Passphrase, HotspotBandPreference.SmartAuto5GhzPriority, cancellationToken);
     }
+
+    public Task<DesktopHotspotHostInfo> StartBridgeHostAsync(
+        string preferredSsid,
+        string preferredPassphrase,
+        CancellationToken cancellationToken = default) =>
+        StartBridgeHostAsync(preferredSsid, preferredPassphrase, HotspotBandPreference.SmartAuto5GhzPriority, cancellationToken);
 
     public async Task<DesktopHotspotHostInfo> StartBridgeHostAsync(
         string preferredSsid,
         string preferredPassphrase,
+        HotspotBandPreference bandPreference,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -55,6 +61,13 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
 
             string ssid = preferredSsid;
             string passphrase = preferredPassphrase;
+            string bandPrefEnv = bandPreference switch
+            {
+                HotspotBandPreference.FiveGhzHighSpeed => "5G_ONLY",
+                HotspotBandPreference.TwoPointFourGhzLongRange => "2G_RANGE",
+                HotspotBandPreference.SixGhzUltra => "6G_ULTRA",
+                _ => "AUTO_5G"
+            };
 
             string script = """
                 $ErrorActionPreference = 'Stop'
@@ -66,7 +79,16 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                 $restoreOrigCfg = $false
                 $origSsid = $null
                 $origPsk = $null
+                $origBand = $null
                 $wfdDevices = New-Object System.Collections.Generic.List[object]
+                function Format-BandLabel($bandName) {
+                    switch ($bandName) {
+                        'FiveGigahertz' { return '5 GHz' }
+                        'SixGigahertz' { return '6 GHz' }
+                        'TwoPointFourGigahertz' { return '2.4 GHz' }
+                        default { return 'Auto' }
+                    }
+                }
                 try {
                     Add-Type -AssemblyName System.Runtime.WindowsRuntime
                     $asTaskOp = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
@@ -74,7 +96,15 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime] | Out-Null
                     [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
                     [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                    [Windows.Networking.NetworkOperators.TetheringWiFiBand, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
                     $opResType = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]
+
+                    $bandOrder = switch ($env:GLIDE_HS_BAND_PREF) {
+                        '5G_ONLY' { @('FiveGigahertz') }
+                        '2G_RANGE' { @('TwoPointFourGigahertz') }
+                        '6G_ULTRA' { @('SixGigahertz', 'FiveGigahertz', 'Auto') }
+                        default { @('FiveGigahertz', 'Auto', 'TwoPointFourGigahertz') }
+                    }
 
                     $candidates = New-Object System.Collections.Generic.List[object]
                     $seenIds = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -93,6 +123,11 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                         [Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
                         $sessionCfgType = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration]
                     } catch {}
+                    $perfPriorityType = $null
+                    try {
+                        [Windows.Networking.NetworkOperators.TetheringWiFiPerformancePriority, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                        $perfPriorityType = [Windows.Networking.NetworkOperators.TetheringWiFiPerformancePriority]
+                    } catch {}
 
                     foreach ($cp in $candidates) {
                         $candMgr = $null
@@ -110,39 +145,65 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                             }
 
                             $tetherSucceeded = $false
+                            $startedBandLabel = 'Auto'
                             if ($null -ne $sessionCfgType) {
-                                try {
-                                    $sessionCfg = New-Object Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration
-                                    $sessionCfg.Ssid = $env:GLIDE_HS_SSID
-                                    $sessionCfg.Passphrase = $env:GLIDE_HS_PSK
-                                    $startSessionOp = $candMgr.StartTetheringAsync($sessionCfg)
-                                    $res = $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($startSessionOp)).GetAwaiter().GetResult()
-                                    if ($res.Status -eq 'Success') {
-                                        $tetherSucceeded = $true
-                                    }
-                                } catch {}
+                                foreach ($bandName in $bandOrder) {
+                                    try {
+                                        $bandEnum = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::$bandName
+                                        $sessionCfg = New-Object Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration
+                                        if (-not $sessionCfg.IsBandSupported($bandEnum)) { continue }
+                                        $sessionCfg.Ssid = $env:GLIDE_HS_SSID
+                                        $sessionCfg.Passphrase = $env:GLIDE_HS_PSK
+                                        $sessionCfg.Band = $bandEnum
+                                        if ($null -ne $perfPriorityType) {
+                                            try {
+                                                $sessionCfg.PerformancePriority = [Windows.Networking.NetworkOperators.TetheringWiFiPerformancePriority]::TetheringOverStation
+                                            } catch {}
+                                        }
+                                        $startSessionOp = $candMgr.StartTetheringAsync($sessionCfg)
+                                        $res = $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($startSessionOp)).GetAwaiter().GetResult()
+                                        if ($res.Status -eq 'Success') {
+                                            $tetherSucceeded = $true
+                                            $startedBandLabel = Format-BandLabel $bandName
+                                            break
+                                        }
+                                    } catch {}
+                                }
                             }
 
                             if (-not $tetherSucceeded) {
                                 $cfg = $candMgr.GetCurrentAccessPointConfiguration()
                                 $prevSsid = $cfg.Ssid
                                 $prevPsk = $cfg.Passphrase
-                                $cfg.Ssid = $env:GLIDE_HS_SSID
-                                $cfg.Passphrase = $env:GLIDE_HS_PSK
-                                $cfgOp = $candMgr.ConfigureAccessPointAsync($cfg)
-                                $null = $asTaskAct.Invoke($null, @($cfgOp)).GetAwaiter().GetResult()
+                                $prevBand = $cfg.Band
+                                foreach ($bandName in $bandOrder) {
+                                    try {
+                                        $bandEnum = [Windows.Networking.NetworkOperators.TetheringWiFiBand]::$bandName
+                                        if (-not $cfg.IsBandSupported($bandEnum)) { continue }
+                                        $cfg.Ssid = $env:GLIDE_HS_SSID
+                                        $cfg.Passphrase = $env:GLIDE_HS_PSK
+                                        $cfg.Band = $bandEnum
+                                        $cfgOp = $candMgr.ConfigureAccessPointAsync($cfg)
+                                        $null = $asTaskAct.Invoke($null, @($cfgOp)).GetAwaiter().GetResult()
 
-                                $startOp = $candMgr.StartTetheringAsync()
-                                $res = $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($startOp)).GetAwaiter().GetResult()
-                                if ($res.Status -eq 'Success') {
-                                    $tetherSucceeded = $true
-                                    $restoreOrigCfg = $true
-                                    $origSsid = $prevSsid
-                                    $origPsk = $prevPsk
-                                } elseif (-not [string]::IsNullOrWhiteSpace($prevSsid) -and -not [string]::IsNullOrEmpty($prevPsk) -and $prevPsk.Length -ge 8) {
+                                        $startOp = $candMgr.StartTetheringAsync()
+                                        $res = $asTaskOp.MakeGenericMethod($opResType).Invoke($null, @($startOp)).GetAwaiter().GetResult()
+                                        if ($res.Status -eq 'Success') {
+                                            $tetherSucceeded = $true
+                                            $startedBandLabel = Format-BandLabel $bandName
+                                            $restoreOrigCfg = $true
+                                            $origSsid = $prevSsid
+                                            $origPsk = $prevPsk
+                                            $origBand = $prevBand
+                                            break
+                                        }
+                                    } catch {}
+                                }
+                                if (-not $tetherSucceeded -and -not [string]::IsNullOrWhiteSpace($prevSsid) -and -not [string]::IsNullOrEmpty($prevPsk) -and $prevPsk.Length -ge 8) {
                                     try {
                                         $cfg.Ssid = $prevSsid
                                         $cfg.Passphrase = $prevPsk
+                                        $cfg.Band = $prevBand
                                         $rc = $candMgr.ConfigureAccessPointAsync($cfg)
                                         $null = $asTaskAct.Invoke($null, @($rc)).GetAwaiter().GetResult()
                                     } catch {}
@@ -154,13 +215,13 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                                 $startedTether = $true
                                 $bSsid = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_SSID))
                                 $bPsk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_PSK))
-                                $readyLine = "READY|TETHER|$bSsid|$bPsk"
+                                $readyLine = "READY|TETHER|$bSsid|$bPsk|$startedBandLabel"
                                 break
                             }
                         } catch {}
                     }
 
-                    if ($null -eq $readyLine) {
+                    if ($null -eq $readyLine -and $env:GLIDE_HS_BAND_PREF -ne '5G_ONLY') {
                         try {
                             [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
                             [Windows.Devices.WiFiDirect.WiFiDirectConnectionListener, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
@@ -184,7 +245,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                             if ($publisher.Status -ne 'Aborted') {
                                 $bSsid = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_SSID))
                                 $bPsk = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GLIDE_HS_PSK))
-                                $readyLine = "READY|WFD|$bSsid|$bPsk"
+                                $readyLine = "READY|WFD|$bSsid|$bPsk|2.4 GHz"
                             } else {
                                 try { $publisher.Stop() } catch {}
                                 $publisher = $null
@@ -196,7 +257,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     }
 
                     if ($null -eq $readyLine) {
-                        throw 'Windows Mobile Hotspot / Wi-Fi Direct Access Point is unavailable on this adapter. Turn on Wi-Fi.'
+                        throw 'Windows Mobile Hotspot / Wi-Fi Direct Access Point is unavailable on this adapter for the selected band.'
                     }
 
                     [Console]::Out.WriteLine($readyLine)
@@ -238,6 +299,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                                 $restoreCfg = $tetherMgr.GetCurrentAccessPointConfiguration()
                                 $restoreCfg.Ssid = $origSsid
                                 $restoreCfg.Passphrase = $origPsk
+                                if ($null -ne $origBand) { $restoreCfg.Band = $origBand }
                                 $rcOp = $tetherMgr.ConfigureAccessPointAsync($restoreCfg)
                                 $null = $asTaskAct.Invoke($null, @($rcOp)).GetAwaiter().GetResult()
                             } catch {}
@@ -264,6 +326,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
             psi.ArgumentList.Add(encodedScript);
             psi.Environment["GLIDE_HS_SSID"] = ssid;
             psi.Environment["GLIDE_HS_PSK"] = passphrase;
+            psi.Environment["GLIDE_HS_BAND_PREF"] = bandPrefEnv;
 
             var process = new Process { StartInfo = psi };
             if (!process.Start())
@@ -290,7 +353,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     : err);
             }
 
-            if (!TryParseReadyLine(readyLine, ssid, passphrase, out string actualSsid, out string actualPassphrase, out _))
+            if (!TryParseReadyLine(readyLine, ssid, passphrase, out string actualSsid, out string actualPassphrase, out _, out string? actualBand))
             {
                 string err = await ReadErrorSafelyAsync(process).ConfigureAwait(false);
                 await StopHostProcessLockedAsync().ConfigureAwait(false);
@@ -299,13 +362,22 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     : err.Trim());
             }
 
+            string effectiveBand = string.IsNullOrWhiteSpace(actualBand) ? "Auto" : actualBand;
+            string? fallbackReason =
+                bandPreference == HotspotBandPreference.SmartAuto5GhzPriority &&
+                string.Equals(effectiveBand, "2.4 GHz", StringComparison.OrdinalIgnoreCase)
+                    ? "5 GHz hotspot unavailable offline; fell back to 2.4 GHz."
+                    : null;
+
             string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
             var info = new DesktopHotspotHostInfo(
                 Ssid: actualSsid,
                 Passphrase: actualPassphrase,
                 Security: HotspotInvitationCodec.SecurityWpa2,
                 IsExternalSystemHotspot: false,
-                LocalIpAddress: ip);
+                LocalIpAddress: ip,
+                ActiveBand: effectiveBand,
+                FallbackReason: fallbackReason);
             _activeHost = info;
             return info;
         }
@@ -398,10 +470,18 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         }
     }
 
-    public async Task<DesktopHotspotJoinResult> JoinHotspotAsync(
+    public Task<DesktopHotspotJoinResult> JoinHotspotAsync(
         string ssid,
         string passphrase,
         string security,
+        CancellationToken cancellationToken = default) =>
+        JoinHotspotOnInterfaceAsync(ssid, passphrase, security, interfaceName: null, cancellationToken);
+
+    public async Task<DesktopHotspotJoinResult> JoinHotspotOnInterfaceAsync(
+        string ssid,
+        string passphrase,
+        string security,
+        string? interfaceName,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -429,8 +509,11 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
             HashSet<string> saved = await GetSavedProfilesAsync(cancellationToken).ConfigureAwait(false);
             if (saved.Contains(ssid))
             {
+                string[] savedArgs = string.IsNullOrWhiteSpace(interfaceName)
+                    ? ["wlan", "connect", $"name={ssid}", $"ssid={ssid}"]
+                    : ["wlan", "connect", $"name={ssid}", $"ssid={ssid}", $"interface={interfaceName}"];
                 (int savedConnCode, string savedConnOut, string savedConnErr) = await RunNetshAsync(
-                    ["wlan", "connect", $"name={ssid}", $"ssid={ssid}"],
+                    savedArgs,
                     cancellationToken).ConfigureAwait(false);
                 if (savedConnCode != 0)
                 {
@@ -451,16 +534,122 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         ValidateCredentials(ssid, passphrase, security);
 
         DesktopHotspotJoinResult firstAttempt = await JoinWithTempProfileAsync(
-            ssid, passphrase, security, connectedSsid, previousIp, cancellationToken).ConfigureAwait(false);
+            ssid, passphrase, security, connectedSsid, previousIp, interfaceName, cancellationToken).ConfigureAwait(false);
         if (!firstAttempt.Succeeded &&
             string.Equals(security, HotspotInvitationCodec.SecurityWpa3, StringComparison.Ordinal))
         {
             return await JoinWithTempProfileAsync(
-                ssid, passphrase, HotspotInvitationCodec.SecurityWpa2, connectedSsid, previousIp, cancellationToken)
+                ssid, passphrase, HotspotInvitationCodec.SecurityWpa2, connectedSsid, previousIp, interfaceName, cancellationToken)
                 .ConfigureAwait(false);
         }
 
         return firstAttempt;
+    }
+
+    public async Task<HotspotActiveLinkTelemetry?> GetActiveLinkTelemetryAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) return null;
+        try
+        {
+            (int code, string stdout, _) = await RunNetshAsync(["wlan", "show", "interfaces"], cancellationToken)
+                .ConfigureAwait(false);
+            HotspotActiveLinkTelemetry? parsed = code == 0
+                ? HotspotScanParsers.ParseNetshActiveLinkTelemetry(stdout)
+                : null;
+
+            int wifiCount = CountUpWifiAdapters();
+            if (IsHosting && ActiveHost is { } host)
+            {
+                if (parsed == null || (!string.Equals(parsed.Ssid, host.Ssid, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(host.ActiveBand)))
+                {
+                    return new HotspotActiveLinkTelemetry(
+                        Ssid: host.Ssid,
+                        Band: string.IsNullOrWhiteSpace(host.ActiveBand) ? "Auto" : host.ActiveBand,
+                        Channel: 0,
+                        RadioType: "802.11ax",
+                        SignalPercent: 100,
+                        RssiDbm: -45,
+                        RxRateMbps: 0,
+                        TxRateMbps: 0,
+                        IsMloOrDualLink: host.ActiveBand.Contains("+", StringComparison.Ordinal),
+                        ActiveWifiAdapterCount: Math.Max(1, wifiCount),
+                        SecondaryBand: null);
+                }
+            }
+
+            return parsed != null
+                ? parsed with { ActiveWifiAdapterCount = Math.Max(parsed.ActiveWifiAdapterCount, wifiCount) }
+                : null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> IsSixGigahertzSupportedAsync(CancellationToken cancellationToken = default)
+    {
+        if (_sixGhzSupportedCache.HasValue) return _sixGhzSupportedCache.Value;
+        if (!OperatingSystem.IsWindows())
+        {
+            _sixGhzSupportedCache = false;
+            return false;
+        }
+
+        try
+        {
+            const string script = """
+                try {
+                    [Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                    [Windows.Networking.NetworkOperators.TetheringWiFiBand, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
+                    $cfg = New-Object Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration
+                    if ($cfg.IsBandSupported([Windows.Networking.NetworkOperators.TetheringWiFiBand]::SixGigahertz)) { 'TRUE' } else { 'FALSE' }
+                } catch { 'FALSE' }
+                """;
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-EncodedCommand");
+            psi.ArgumentList.Add(Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+            string output = (await proc.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).Trim();
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            bool supported = string.Equals(output, "TRUE", StringComparison.OrdinalIgnoreCase);
+            _sixGhzSupportedCache = supported;
+            return supported;
+        }
+        catch
+        {
+            _sixGhzSupportedCache = false;
+            return false;
+        }
+    }
+
+    private static int CountUpWifiAdapters()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Count(static ni =>
+                ni.OperationalStatus == OperationalStatus.Up &&
+                ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                !ni.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase));
+        }
+        catch
+        {
+            return 1;
+        }
     }
 
     public async Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
@@ -487,6 +676,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         string security,
         string? previousSsid,
         string? previousIp,
+        string? interfaceName,
         CancellationToken cancellationToken)
     {
         string tempProfile = Path.Combine(Path.GetTempPath(), $"glide-wlan-{Guid.NewGuid():N}.xml");
@@ -495,8 +685,11 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
             string xml = BuildWlanProfileXml(ssid, passphrase, security);
             await File.WriteAllTextAsync(tempProfile, xml, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
+            string[] addArgs = string.IsNullOrWhiteSpace(interfaceName)
+                ? ["wlan", "add", "profile", $"filename={tempProfile}", "user=current"]
+                : ["wlan", "add", "profile", $"filename={tempProfile}", $"interface={interfaceName}", "user=current"];
             (int addCode, string addOut, string addErr) = await RunNetshAsync(
-                ["wlan", "add", "profile", $"filename={tempProfile}", "user=current"],
+                addArgs,
                 cancellationToken).ConfigureAwait(false);
             if (addCode != 0)
             {
@@ -506,8 +699,11 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     Message: $"Could not add Wi-Fi profile for '{ssid}': {reason.Trim()}");
             }
 
+            string[] connArgs = string.IsNullOrWhiteSpace(interfaceName)
+                ? ["wlan", "connect", $"name={ssid}", $"ssid={ssid}"]
+                : ["wlan", "connect", $"name={ssid}", $"ssid={ssid}", $"interface={interfaceName}"];
             (int connCode, string connOut, string connErr) = await RunNetshAsync(
-                ["wlan", "connect", $"name={ssid}", $"ssid={ssid}"],
+                connArgs,
                 cancellationToken).ConfigureAwait(false);
             if (connCode != 0)
             {
@@ -570,11 +766,22 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         string defaultPassphrase,
         out string ssid,
         out string passphrase,
-        out string mode)
+        out string mode) =>
+        TryParseReadyLine(line, defaultSsid, defaultPassphrase, out ssid, out passphrase, out mode, out _);
+
+    public static bool TryParseReadyLine(
+        string? line,
+        string defaultSsid,
+        string defaultPassphrase,
+        out string ssid,
+        out string passphrase,
+        out string mode,
+        out string? activeBand)
     {
         ssid = defaultSsid;
         passphrase = defaultPassphrase;
         mode = "WFD";
+        activeBand = null;
 
         if (string.IsNullOrWhiteSpace(line))
         {
@@ -588,7 +795,9 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         }
 
         string[] parts = trimmed.Split('|');
-        if (parts.Length != 4 || !string.Equals(parts[0], "READY", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(parts[1]))
+        if (parts.Length is not (4 or 5) ||
+            !string.Equals(parts[0], "READY", StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(parts[1]))
         {
             return false;
         }
@@ -604,6 +813,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
             ssid = decodedSsid;
             passphrase = decodedPassphrase;
             mode = parts[1];
+            activeBand = parts.Length == 5 && !string.IsNullOrWhiteSpace(parts[4]) ? parts[4].Trim() : null;
             return true;
         }
         catch (FormatException)
@@ -826,22 +1036,6 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         {
             throw new ArgumentException("Invalid hotspot passphrase.", nameof(passphrase));
         }
-    }
-
-    private static string GenerateSsid()
-    {
-        byte[] suffix = RandomNumberGenerator.GetBytes(2);
-        return $"GLIDE-{Convert.ToHexString(suffix)}";
-    }
-
-    private static string GeneratePassphrase()
-    {
-        Span<char> chars = stackalloc char[12];
-        for (int i = 0; i < chars.Length; i++)
-        {
-            chars[i] = PassphraseAlphabet[RandomNumberGenerator.GetInt32(PassphraseAlphabet.Length)];
-        }
-        return new string(chars);
     }
 
     public void Dispose()

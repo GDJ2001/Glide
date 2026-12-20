@@ -11,6 +11,7 @@ public sealed record DesktopTransferIoOptions
     public const int DefaultQueueBufferCount = 64;
     public const long DefaultMaxProcessTransferBufferBytes = 32L * 1024 * 1024; // 32 MiB
     public const int DefaultWriteCoalesceBufferBytes = 1024 * 1024; // 1 MiB
+    public const int DefaultSocketBufferBytes = 2 * 1024 * 1024; // 2 MiB
     public static readonly TimeSpan DefaultMaxWriteBatchDelay = TimeSpan.FromMilliseconds(2);
 
     public static DesktopTransferIoOptions Default { get; } = new();
@@ -31,6 +32,8 @@ public sealed record DesktopTransferIoOptions
     public long MaxProcessTransferBufferBytes { get; init; } = DefaultMaxProcessTransferBufferBytes;
 
     public int WriteCoalesceBufferBytes { get; init; } = DefaultWriteCoalesceBufferBytes;
+
+    public int SocketBufferBytes { get; init; } = DefaultSocketBufferBytes;
 
     public TimeSpan MaxWriteBatchDelay { get; init; } = DefaultMaxWriteBatchDelay;
 
