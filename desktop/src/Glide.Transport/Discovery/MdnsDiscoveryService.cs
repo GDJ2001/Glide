@@ -70,6 +70,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
     private string _advertisedPresenceId = string.Empty;
     private bool _advertisedPairReady;
     private bool _advertisedTrustedReconnect = true;
+    private string? _advertisedBridgeSessionTag;
 
     private LanDiscoveryDiagnostics _diagnostics = new(
         LanDiscoveryDiagnosticStatus.Healthy,
@@ -697,6 +698,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 nameof(presenceId));
         }
 
+        string? bridgeSessionTag;
         lock (_advertisementLock)
         {
             _advertisedDeviceName = LanDiscoveryConstants.NormalizeDeviceName(deviceName);
@@ -705,6 +707,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             _advertisedPairReady = pairReady;
             _advertisedTrustedReconnect = trustedReconnectSupported;
             _isAdvertising = true;
+            bridgeSessionTag = _advertisedBridgeSessionTag;
         }
 
         SendAnnouncement();
@@ -713,7 +716,17 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             port,
             presenceId,
             pairReady: pairReady,
-            trustedReconnectSupported: trustedReconnectSupported);
+            trustedReconnectSupported: trustedReconnectSupported,
+            bridgeSessionTag: bridgeSessionTag);
+    }
+
+    public void SetBridgeSessionTag(string? sessionTag)
+    {
+        lock (_advertisementLock)
+        {
+            _advertisedBridgeSessionTag = string.IsNullOrWhiteSpace(sessionTag) ? null : sessionTag.Trim();
+        }
+        _presenceBeacon?.SetBridgeSessionTag(sessionTag);
     }
 
     public void SetPairReadiness(bool pairReady)
@@ -723,6 +736,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         int port = 0;
         string presenceId = string.Empty;
         bool trustedReconnect = true;
+        string? bridgeSessionTag = null;
         lock (_advertisementLock)
         {
             if (_advertisedPairReady != pairReady)
@@ -733,6 +747,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 port = _advertisedPort;
                 presenceId = _advertisedPresenceId;
                 trustedReconnect = _advertisedTrustedReconnect;
+                bridgeSessionTag = _advertisedBridgeSessionTag;
             }
         }
 
@@ -744,7 +759,8 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 port,
                 presenceId,
                 pairReady: pairReady,
-                trustedReconnectSupported: trustedReconnect);
+                trustedReconnectSupported: trustedReconnect,
+                bridgeSessionTag: bridgeSessionTag);
         }
     }
 
@@ -776,6 +792,49 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         SendMulticastPacket(multicastQuery);
         SendMulticastPacket(unicastQuery);
         TriggerSubnetBeaconProbe();
+    }
+
+    public async Task<IReadOnlyList<DiscoveredPeer>> ProbeUnicastPeerAsync(
+        IPAddress localInterfaceAddress,
+        IPAddress targetAddress,
+        TimeSpan timeout,
+        TimeSpan? interval = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return Array.Empty<DiscoveredPeer>();
+        }
+
+        LanSubnetPresenceBeacon? beacon = _presenceBeacon;
+        if (beacon == null)
+        {
+            return Array.Empty<DiscoveredPeer>();
+        }
+
+        IReadOnlyList<DiscoveredPeer> probed = await beacon
+            .ProbeUnicastAsync(localInterfaceAddress, targetAddress, timeout, interval, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        var discovered = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredPeer peer in probed)
+        {
+            if (Volatile.Read(ref _disposed) != 0) break;
+
+            bool isSelf;
+            lock (_advertisementLock)
+            {
+                isSelf = _isAdvertising &&
+                         string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
+                         peer.Port == _advertisedPort;
+            }
+            if (isSelf) continue;
+
+            UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
+            discovered[$"{peer.Host}:{peer.Port}"] = peer;
+        }
+
+        return discovered.Values.ToList();
     }
 
     public async Task<IReadOnlyList<DiscoveredPeer>> RefreshSubnetPeersAsync(

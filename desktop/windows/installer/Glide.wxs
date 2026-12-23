@@ -3,7 +3,8 @@
   Defines per-machine MSI installer package for Microsoft Store and Enterprise deployment.
   Maintained alongside desktop/windows/installer/Glide.nsi.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fire="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Name="Glide"
            Manufacturer="Glide"
            Version="$(var.Version)"
@@ -76,6 +77,36 @@
       </Component>
     </ComponentGroup>
 
+    <ComponentGroup Id="FirewallRules">
+      <Component Id="FirewallRulesComponent" Directory="INSTALLFOLDER" Guid="E6F7A2B3-C4D5-4E6F-8A7B-8C9D0E1F2A3B" Condition="Privileged">
+        <RegistryValue Root="HKLM" Key="Software\Glide" Name="FirewallRulesConfigured" Type="integer" Value="1" KeyPath="yes" />
+        <fire:FirewallException Id="GlideFirewallTcp42424"
+                                Name="Glide Direct Bridge (TCP)"
+                                Program="[INSTALLFOLDER]Glide.exe"
+                                Protocol="tcp"
+                                Port="42424"
+                                Scope="localSubnet"
+                                Profile="all"
+                                IgnoreFailure="yes" />
+        <fire:FirewallException Id="GlideFirewallUdp45848"
+                                Name="Glide Direct Bridge (UDP Beacon)"
+                                Program="[INSTALLFOLDER]Glide.exe"
+                                Protocol="udp"
+                                Port="45848"
+                                Scope="localSubnet"
+                                Profile="all"
+                                IgnoreFailure="yes" />
+        <fire:FirewallException Id="GlideFirewallUdp5353"
+                                Name="Glide Direct Bridge (UDP mDNS)"
+                                Program="[INSTALLFOLDER]Glide.exe"
+                                Protocol="udp"
+                                Port="5353"
+                                Scope="localSubnet"
+                                Profile="all"
+                                IgnoreFailure="yes" />
+      </Component>
+    </ComponentGroup>
+
     <!-- Add/Remove Programs (ARP) Metadata -->
     <Icon Id="AppIcon" SourceFile="$(var.StageDir)\glide.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
@@ -88,6 +119,7 @@
     <Feature Id="MainFeature" Title="Glide Application" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentGroupRef Id="AppShortcuts" />
+      <ComponentGroupRef Id="FirewallRules" />
     </Feature>
   </Package>
 </Wix>

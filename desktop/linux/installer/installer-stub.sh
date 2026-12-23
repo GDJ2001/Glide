@@ -285,6 +285,37 @@ do_install() {
       "$icon_root/${size}x${size}/apps/$GLIDE_APP_ID.png"
   done
 
+  if [[ -f "$src/lib/firewalld/services/glide.xml" ]]; then
+    place 0644 "$src/lib/firewalld/services/glide.xml" "$prefix/share/glide/firewalld-glide.xml"
+  fi
+  if [[ -f "$src/share/glide/ufw-glide" ]]; then
+    place 0644 "$src/share/glide/ufw-glide" "$prefix/share/glide/ufw-glide"
+  fi
+
+  if [[ "$scope" == system && "$(id -u)" -eq 0 && "$prefix" == /usr/local ]]; then
+    if [[ -d /usr/lib/firewalld/services && -f "$src/lib/firewalld/services/glide.xml" ]]; then
+      install -m 0644 "$src/lib/firewalld/services/glide.xml" /usr/lib/firewalld/services/glide.xml || true
+      if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        firewall-cmd --zone=nm-shared --add-port=42424/tcp --permanent >/dev/null 2>&1 || true
+        firewall-cmd --zone=nm-shared --add-port=45848/udp --permanent >/dev/null 2>&1 || true
+        firewall-cmd --zone=nm-shared --add-port=5353/udp --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+      fi
+    fi
+    if [[ -d /etc/ufw/applications.d && -f "$src/share/glide/ufw-glide" ]]; then
+      install -m 0644 "$src/share/glide/ufw-glide" /etc/ufw/applications.d/glide || true
+      if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+        ufw allow Glide >/dev/null 2>&1 || true
+      fi
+    fi
+  elif [[ "$cache_refresh" -eq 1 ]]; then
+    if { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; } ||
+       { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; }; then
+      log "Firewall detected. Open Glide -> Receive -> Repair firewall (or run: pkexec firewall-cmd --zone=nm-shared --add-port=42424/tcp --add-port=45848/udp --permanent && pkexec firewall-cmd --reload) to allow Direct Bridge discovery."
+    fi
+  fi
+
   if [[ "$want_service" -eq 1 ]]; then
     tr -d '\r' <"$src/lib/systemd/user/glide.service" |
       sed -e "s|^ExecStart=/usr/bin/glide |ExecStart=$bin_dir/glide |" >"$stage/glide.service"

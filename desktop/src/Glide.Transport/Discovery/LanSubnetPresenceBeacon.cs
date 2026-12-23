@@ -37,6 +37,12 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
     private CancellationTokenSource? _responderCts;
     private Task? _responderTask;
     private byte[]? _advertisedPayload;
+    private string? _bridgeSessionTag;
+    private string? _lastDeviceName;
+    private int _lastTcpPort;
+    private string? _lastPresenceId;
+    private bool _lastPairReady;
+    private bool _lastTrustedReconnect = true;
     private bool _disposed;
 
     public LanSubnetPresenceBeacon(
@@ -68,7 +74,8 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
         int tcpPort,
         string presenceId,
         bool pairReady = false,
-        bool trustedReconnectSupported = true)
+        bool trustedReconnectSupported = true,
+        string? bridgeSessionTag = null)
     {
         if (tcpPort is < 1 or > 65535)
         {
@@ -79,16 +86,28 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
             throw new ArgumentException("Presence id must be 32 lowercase hex characters.", nameof(presenceId));
         }
 
+        string? validatedTag = NormalizeBridgeSessionTag(bridgeSessionTag ?? _bridgeSessionTag);
         byte[] payload = EncodeResponse(
             tcpPort,
             deviceName,
             presenceId,
             pairReady: pairReady,
-            trustedReconnectSupported: trustedReconnectSupported);
+            trustedReconnectSupported: trustedReconnectSupported,
+            bridgeSessionTag: validatedTag);
 
         lock (_lock)
         {
             if (_disposed) return;
+
+            _lastDeviceName = deviceName;
+            _lastTcpPort = tcpPort;
+            _lastPresenceId = presenceId;
+            _lastPairReady = pairReady;
+            _lastTrustedReconnect = trustedReconnectSupported;
+            if (bridgeSessionTag != null)
+            {
+                _bridgeSessionTag = validatedTag;
+            }
 
             if (_responderClient != null && _responderTask != null && !_responderTask.IsCompleted)
             {
@@ -171,6 +190,175 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
                 if (cancellationToken.IsCancellationRequested) break;
                 try { await Task.Delay(100, cancellationToken).ConfigureAwait(false); }
                 catch { break; }
+            }
+        }
+    }
+
+    public void SetBridgeSessionTag(string? sessionTag)
+    {
+        string? normalized = NormalizeBridgeSessionTag(sessionTag);
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _bridgeSessionTag = normalized;
+            if (_responderClient != null &&
+                _responderTask != null &&
+                !_responderTask.IsCompleted &&
+                _lastDeviceName != null &&
+                _lastPresenceId != null &&
+                _lastTcpPort is >= 1 and <= 65535)
+            {
+                byte[] payload = EncodeResponse(
+                    _lastTcpPort,
+                    _lastDeviceName,
+                    _lastPresenceId,
+                    pairReady: _lastPairReady,
+                    trustedReconnectSupported: _lastTrustedReconnect,
+                    bridgeSessionTag: _bridgeSessionTag);
+                Volatile.Write(ref _advertisedPayload, payload);
+            }
+        }
+    }
+
+    public static bool IsNeighborInArpTable(IPAddress target)
+    {
+        if (target == null || target.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+        IReadOnlyList<IPAddress> neighbors = ReadOsArpNeighbors();
+        for (int i = 0; i < neighbors.Count; i++)
+        {
+            if (neighbors[i].Equals(target))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public async Task<IReadOnlyList<DiscoveredPeer>> ProbeUnicastAsync(
+        IPAddress localInterfaceAddress,
+        IPAddress targetAddress,
+        TimeSpan timeout,
+        TimeSpan? interval = null,
+        int? targetPortOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(localInterfaceAddress);
+        ArgumentNullException.ThrowIfNull(targetAddress);
+        if (Volatile.Read(ref _disposed)) return Array.Empty<DiscoveredPeer>();
+        if (localInterfaceAddress.AddressFamily != AddressFamily.InterNetwork ||
+            targetAddress.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return Array.Empty<DiscoveredPeer>();
+        }
+
+        int targetPort = targetPortOverride ?? (_beaconPort > 0 ? _beaconPort : DefaultBeaconPort);
+        if (targetPort is < 1 or > 65535)
+        {
+            return Array.Empty<DiscoveredPeer>();
+        }
+
+        List<LocalSubnetInfo> localSubnets = CollectLocalSubnets();
+        HashSet<IPAddress> ownAddresses = localSubnets.Select(static s => s.Address).ToHashSet();
+
+        UdpClient? client = null;
+        Task<UdpReceiveResult>? rxTask = null;
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            client = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = false };
+            try
+            {
+                client.Client.Bind(new IPEndPoint(localInterfaceAddress, 0));
+            }
+            catch
+            {
+                client.Dispose();
+                client = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = false };
+                client.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+            }
+
+            long sendIntervalMs = Math.Max(50L, (long)(interval ?? TimeSpan.FromMilliseconds(150)).TotalMilliseconds);
+            long deadlineMs = Environment.TickCount64 + Math.Max(150L, (long)timeout.TotalMilliseconds);
+            long nextSendMs = 0;
+            var endpoint = new IPEndPoint(targetAddress, targetPort);
+            var discovered = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
+
+            while (!probeCts.IsCancellationRequested)
+            {
+                long nowMs = Environment.TickCount64;
+                if (nowMs >= deadlineMs) break;
+
+                if (nowMs >= nextSendMs)
+                {
+                    try
+                    {
+                        await client.SendAsync(QueryBytes, endpoint, probeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Transient send error while link settles; keep retrying until deadline.
+                    }
+                    nextSendMs = nowMs + sendIntervalMs;
+                }
+
+                long remainingMs = deadlineMs - Environment.TickCount64;
+                if (remainingMs <= 0) break;
+                long waitMs = Math.Min(sendIntervalMs, remainingMs);
+
+                rxTask ??= client.ReceiveAsync(probeCts.Token).AsTask();
+                Task delayTask = Task.Delay(TimeSpan.FromMilliseconds(waitMs), probeCts.Token);
+                Task completed;
+                try
+                {
+                    completed = await Task.WhenAny(rxTask, delayTask).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (ReferenceEquals(completed, rxTask))
+                {
+                    Task<UdpReceiveResult> done = rxTask;
+                    rxTask = null;
+                    try
+                    {
+                        UdpReceiveResult res = await done.ConfigureAwait(false);
+                        if (IsValidPeerAddress(res.RemoteEndPoint.Address, ownAddresses, localSubnets) &&
+                            TryDecodeResponse(res.Buffer, res.RemoteEndPoint.Address, out DiscoveredPeer? peer) &&
+                            peer != null)
+                        {
+                            discovered[$"{peer.Host}:{peer.Port}"] = peer;
+                            return discovered.Values.ToList();
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Ignore malformed or transient replies.
+                    }
+                }
+            }
+
+            return discovered.Values.ToList();
+        }
+        finally
+        {
+            probeCts.Cancel();
+            try { client?.Dispose(); } catch { }
+            if (rxTask is not null)
+            {
+                _ = rxTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             }
         }
     }
@@ -415,7 +603,8 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
         string presenceId,
         bool pairReady = false,
         bool trustedReconnectSupported = true,
-        string deviceType = LanDiscoveryConstants.DeviceTypeDesktop)
+        string deviceType = LanDiscoveryConstants.DeviceTypeDesktop,
+        string? bridgeSessionTag = null)
     {
         if (tcpPort is < 1 or > 65535)
         {
@@ -463,6 +652,11 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
         if (trustedReconnectSupported)
         {
             WriteAttr("tr", "1");
+        }
+        string? normalizedTag = NormalizeBridgeSessionTag(bridgeSessionTag);
+        if (!string.IsNullOrEmpty(normalizedTag))
+        {
+            WriteAttr("br", normalizedTag);
         }
 
         byte[] bytes = ms.ToArray();
@@ -560,6 +754,12 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
             return false;
         }
 
+        string? bridgeSessionTag = null;
+        if (attributes.TryGetValue("br", out string? rawBr))
+        {
+            bridgeSessionTag = NormalizeBridgeSessionTag(rawBr);
+        }
+
         string deviceType = attributes.GetValueOrDefault("dt", LanDiscoveryConstants.DeviceTypeUnknown);
         peer = new DiscoveredPeer(
             DeviceName: attributes["dn"],
@@ -568,8 +768,21 @@ public sealed class LanSubnetPresenceBeacon : IDisposable
             PresenceId: attributes["p"],
             DeviceType: deviceType,
             IsPairReady: isPairReady,
-            SupportsTrustedReconnect: supportsTrusted);
+            SupportsTrustedReconnect: supportsTrusted,
+            BridgeSessionTag: bridgeSessionTag);
         return true;
+    }
+
+    private static string? NormalizeBridgeSessionTag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Length is < 1 or > 16) return null;
+        foreach (char ch in trimmed)
+        {
+            if (!char.IsAsciiLetterOrDigit(ch) && ch != '-') return null;
+        }
+        return trimmed;
     }
 
     public static bool IsQueryPacket(byte[] buffer)

@@ -1,0 +1,312 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using Glide.Desktop.Network;
+using Glide.Transport.Discovery;
+
+namespace Glide.Windows.UI.Services;
+
+public sealed record FirewallRuleSnapshot(
+    string Name,
+    string? ApplicationName,
+    bool Enabled,
+    int Direction,
+    int Action,
+    int Protocol,
+    string? LocalPorts,
+    int Profiles);
+
+/// <summary>
+/// Read-only Windows Firewall inspection via <c>HNetCfg.FwPolicy2</c> COM automation and
+/// user-initiated single-UAC repair adding LocalSubnet-scoped inbound rules for Glide
+/// (TCP 42424, UDP 45848, UDP 5353 on Private + Public profiles).
+/// </summary>
+public static class WindowsFirewallReadiness
+{
+    public const int NetFwRuleDirIn = 1;
+    public const int NetFwActionAllow = 1;
+    public const int NetFwIpProtocolTcp = 6;
+    public const int NetFwIpProtocolUdp = 17;
+    public const int NetFwIpProtocolAny = 256;
+    public const int NetFwProfile2Private = 2;
+    public const int NetFwProfile2Public = 4;
+    public const int RequiredProfileMask = NetFwProfile2Private | NetFwProfile2Public; // 6
+
+    private const string RuleTcpName = "Glide Direct Bridge (TCP)";
+    private const string RuleUdpBeaconName = "Glide Direct Bridge (UDP Beacon)";
+    private const string RuleUdpMdnsName = "Glide Direct Bridge (UDP mDNS)";
+    private const int ErrorCancelled = 1223;
+
+    public static BridgeFirewallStatus EvaluateRules(
+        IReadOnlyList<FirewallRuleSnapshot> rules,
+        string executablePath,
+        bool isPackagedApp)
+    {
+        string normalizedExe = NormalizePath(executablePath);
+        int tcpProfilesCovered = 0;
+        int udpBeaconProfilesCovered = 0;
+
+        foreach (FirewallRuleSnapshot rule in rules)
+        {
+            if (!rule.Enabled) continue;
+            if (rule.Direction != NetFwRuleDirIn) continue;
+            if (rule.Action != NetFwActionAllow) continue;
+            if (!RuleMatchesExecutable(rule, normalizedExe, isPackagedApp)) continue;
+
+            int profileBits = rule.Profiles == int.MaxValue ? RequiredProfileMask : rule.Profiles;
+            bool coversTcp = rule.Protocol is NetFwIpProtocolTcp or NetFwIpProtocolAny &&
+                             PortListCovers(rule.LocalPorts, LanDiscoveryConstants.DefaultPort);
+            bool coversUdpBeacon = rule.Protocol is NetFwIpProtocolUdp or NetFwIpProtocolAny &&
+                                   PortListCovers(rule.LocalPorts, LanSubnetPresenceBeacon.DefaultBeaconPort);
+
+            if (coversTcp) tcpProfilesCovered |= profileBits;
+            if (coversUdpBeacon) udpBeaconProfilesCovered |= profileBits;
+        }
+
+        bool tcpPrivateAndPublic = (tcpProfilesCovered & RequiredProfileMask) == RequiredProfileMask;
+        bool udpPrivateAndPublic = (udpBeaconProfilesCovered & RequiredProfileMask) == RequiredProfileMask;
+        bool publicCovered =
+            (tcpProfilesCovered & NetFwProfile2Public) != 0 &&
+            (udpBeaconProfilesCovered & NetFwProfile2Public) != 0;
+        bool ready = tcpPrivateAndPublic && udpPrivateAndPublic;
+
+        if (ready)
+        {
+            return new BridgeFirewallStatus(
+                IsReady: true,
+                IsPublicProfileCovered: true,
+                IsBeaconPortCovered: true,
+                IsTransferPortCovered: true,
+                CanRepairInApp: !isPackagedApp,
+                RepairCommandHint: null,
+                Detail: "Windows Firewall allows Glide Direct Bridge on Private and Public networks.");
+        }
+
+        var missing = new List<string>();
+        if (!udpPrivateAndPublic) missing.Add($"UDP {LanSubnetPresenceBeacon.DefaultBeaconPort} (discovery)");
+        if (!tcpPrivateAndPublic) missing.Add($"TCP {LanDiscoveryConstants.DefaultPort} (transfer)");
+        if (!publicCovered) missing.Add("Public network profile");
+
+        string detail = isPackagedApp
+            ? $"Windows Firewall is missing {string.Join(", ", missing)} for this packaged app. Update Glide from the Microsoft Store or run Repair firewall."
+            : $"Windows Firewall is missing inbound allow rules for {string.Join(", ", missing)}. Click 'Repair firewall' to add LocalSubnet-scoped rules.";
+
+        return new BridgeFirewallStatus(
+            IsReady: false,
+            IsPublicProfileCovered: publicCovered,
+            IsBeaconPortCovered: udpPrivateAndPublic,
+            IsTransferPortCovered: tcpPrivateAndPublic,
+            CanRepairInApp: true,
+            RepairCommandHint: BuildNetshRepairCommand(executablePath),
+            Detail: detail);
+    }
+
+    public static BridgeFirewallStatus CheckCurrent()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "Non-Windows host.");
+        }
+
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "Executable path unavailable.");
+        }
+
+        bool isPackaged = PackageIdentityHelper.HasPackageIdentity;
+        try
+        {
+            List<FirewallRuleSnapshot> rules = ReadLiveFirewallRules();
+            return EvaluateRules(rules, exePath, isPackaged);
+        }
+        catch (Exception ex)
+        {
+            // Never block hosting/joining purely because COM firewall inspection failed.
+            return new BridgeFirewallStatus(
+                IsReady: true,
+                IsPublicProfileCovered: true,
+                IsBeaconPortCovered: true,
+                IsTransferPortCovered: true,
+                CanRepairInApp: true,
+                RepairCommandHint: BuildNetshRepairCommand(exePath),
+                Detail: $"Could not inspect Windows Firewall rules ({ex.Message}).");
+        }
+    }
+
+    public static string BuildNetshRepairCommand(string executablePath)
+    {
+        string safeExe = executablePath.Replace("\"", string.Empty, StringComparison.Ordinal);
+        return
+            $"netsh advfirewall firewall delete rule name=\"{RuleTcpName}\" & " +
+            $"netsh advfirewall firewall delete rule name=\"{RuleUdpBeaconName}\" & " +
+            $"netsh advfirewall firewall delete rule name=\"{RuleUdpMdnsName}\" & " +
+            $"netsh advfirewall firewall add rule name=\"{RuleTcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=TCP localport={LanDiscoveryConstants.DefaultPort} remoteip=localsubnet profile=private,public & " +
+            $"netsh advfirewall firewall add rule name=\"{RuleUdpBeaconName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport={LanSubnetPresenceBeacon.DefaultBeaconPort} remoteip=localsubnet profile=private,public & " +
+            $"netsh advfirewall firewall add rule name=\"{RuleUdpMdnsName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport=5353 remoteip=localsubnet profile=private,public";
+    }
+
+    public static async Task<(bool Succeeded, string Message)> RepairAsync(
+        string? executablePath = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (false, "Windows Firewall repair is only available on Windows.");
+        }
+
+        string exe = string.IsNullOrWhiteSpace(executablePath)
+            ? Environment.ProcessPath ?? string.Empty
+            : executablePath;
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        {
+            return (false, "Could not locate Glide.exe to create firewall rules.");
+        }
+
+        string cmdBody = BuildNetshRepairCommand(exe);
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/d /s /c \"{cmdBody}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+
+            using Process? proc = Process.Start(psi);
+            if (proc == null)
+            {
+                return (false, "Could not start the elevated firewall repair command.");
+            }
+
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            if (proc.ExitCode == 0)
+            {
+                return (true, "Windows Firewall rules updated for Direct Bridge (LocalSubnet only).");
+            }
+            return (false, $"Firewall repair exited with code {proc.ExitCode}.");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
+        {
+            return (false, "Administrator permission was cancelled. Firewall rules were not changed.");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Could not update Windows Firewall: {ex.Message}");
+        }
+    }
+
+    private static List<FirewallRuleSnapshot> ReadLiveFirewallRules()
+    {
+        var snapshots = new List<FirewallRuleSnapshot>();
+        Type? policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+        if (policyType == null)
+        {
+            return snapshots;
+        }
+
+        object? policyObj = null;
+        try
+        {
+            policyObj = Activator.CreateInstance(policyType);
+            if (policyObj == null) return snapshots;
+            dynamic policy = policyObj;
+            dynamic rules = policy.Rules;
+            foreach (dynamic rule in rules)
+            {
+                try
+                {
+                    string name = (string?)rule.Name ?? string.Empty;
+                    string? app = (string?)rule.ApplicationName;
+                    bool enabled = (bool)rule.Enabled;
+                    int direction = Convert.ToInt32(rule.Direction);
+                    int action = Convert.ToInt32(rule.Action);
+                    int protocol = Convert.ToInt32(rule.Protocol);
+                    string? localPorts = (string?)rule.LocalPorts;
+                    int profiles = Convert.ToInt32(rule.Profiles);
+                    snapshots.Add(new FirewallRuleSnapshot(name, app, enabled, direction, action, protocol, localPorts, profiles));
+                }
+                catch
+                {
+                    // Skip unreadable rule entries.
+                }
+                finally
+                {
+                    try { Marshal.ReleaseComObject(rule); } catch { }
+                }
+            }
+        }
+        finally
+        {
+            if (policyObj != null)
+            {
+                try { Marshal.ReleaseComObject(policyObj); } catch { }
+            }
+        }
+
+        return snapshots;
+    }
+
+    private static bool RuleMatchesExecutable(FirewallRuleSnapshot rule, string normalizedExe, bool isPackagedApp)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.ApplicationName))
+        {
+            string ruleExe = NormalizePath(rule.ApplicationName);
+            if (string.Equals(ruleExe, normalizedExe, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (isPackagedApp &&
+            !string.IsNullOrWhiteSpace(rule.Name) &&
+            rule.Name.Contains("Glide", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(rule.ApplicationName))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool PortListCovers(string? localPorts, int targetPort)
+    {
+        if (string.IsNullOrWhiteSpace(localPorts)) return true;
+        string trimmed = localPorts.Trim();
+        if (trimmed is "*" or "Any" or "any") return true;
+
+        string[] parts = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string part in parts)
+        {
+            int dashIdx = part.IndexOf('-');
+            if (dashIdx > 0 &&
+                int.TryParse(part[..dashIdx], out int minPort) &&
+                int.TryParse(part[(dashIdx + 1)..], out int maxPort))
+            {
+                if (targetPort >= minPort && targetPort <= maxPort) return true;
+            }
+            else if (int.TryParse(part, out int exact) && exact == targetPort)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizePath(string raw)
+    {
+        try
+        {
+            string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+            return Path.GetFullPath(expanded);
+        }
+        catch
+        {
+            return raw.Trim().Trim('"');
+        }
+    }
+}

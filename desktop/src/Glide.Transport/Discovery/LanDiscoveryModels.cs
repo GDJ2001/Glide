@@ -102,7 +102,8 @@ public sealed record DiscoveredPeer(
     string PresenceId,
     string DeviceType = LanDiscoveryConstants.DeviceTypeUnknown,
     bool IsPairReady = false,
-    bool SupportsTrustedReconnect = false
+    bool SupportsTrustedReconnect = false,
+    string? BridgeSessionTag = null
 );
 
 /// <summary>

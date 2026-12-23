@@ -297,9 +297,24 @@ public static class HotspotSubnetMatcher
                (b[0] == 10 && b[1] == 42 && b[2] == 0);
     }
 
-    public static bool MatchesHotspotPeer(DiscoveredPeer peer, string? localHotspotIp)
+    public static bool MatchesHotspotPeer(DiscoveredPeer peer, string? localHotspotIp) =>
+        MatchesHotspotPeer(peer, localHotspotIp, expectedBridgeSessionTag: null);
+
+    public static bool MatchesHotspotPeer(
+        DiscoveredPeer peer,
+        string? localHotspotIp,
+        string? expectedBridgeSessionTag)
     {
         if (peer == null) return false;
+
+        if (!string.IsNullOrWhiteSpace(expectedBridgeSessionTag) &&
+            !string.IsNullOrWhiteSpace(peer.BridgeSessionTag))
+        {
+            return string.Equals(
+                peer.BridgeSessionTag.Trim(),
+                expectedBridgeSessionTag.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+        }
 
         if (TryGetIpv4Bytes(localHotspotIp, out byte[] localBytes) &&
             (localBytes[0] == 127 || !IsInvalidUnicast(localBytes)))

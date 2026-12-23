@@ -342,6 +342,45 @@
                             <StackPanel>
                                 <TextBlock Text="Direct Laptop Bridge (No Router / No RJ45)" FontWeight="SemiBold" />
                                 <TextBlock Text="{Binding DirectBridgeStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,8" AutomationProperties.LiveSetting="Polite" />
+                                <ItemsControl ItemsSource="{Binding DirectBridgeSteps}" Visibility="{Binding HasDirectBridgeSteps, Converter={StaticResource BoolToVis}}" MinHeight="34" Margin="0,0,0,8" AutomationProperties.Name="Direct Bridge progress steps">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <WrapPanel />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border CornerRadius="6" BorderThickness="1" Padding="8,4" Margin="0,0,6,6">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+                                                        <Setter Property="Background" Value="{DynamicResource SurfaceRaisedBrush}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsCompleted}" Value="True"><Setter Property="BorderBrush" Value="{DynamicResource SuccessBrush}" /><Setter Property="Background" Value="{DynamicResource SuccessSurfaceBrush}" /></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsActive}" Value="True"><Setter Property="BorderBrush" Value="{DynamicResource PrimaryBrush}" /><Setter Property="Background" Value="{DynamicResource SurfaceSelectedBrush}" /></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsWarning}" Value="True"><Setter Property="BorderBrush" Value="{DynamicResource WarningBrush}" /><Setter Property="Background" Value="{DynamicResource WarningSurfaceBrush}" /></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsFailed}" Value="True"><Setter Property="BorderBrush" Value="{DynamicResource ErrorBrush}" /><Setter Property="Background" Value="{DynamicResource ErrorSurfaceBrush}" /></DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="{Binding MarkerText}" FontWeight="Bold" FontSize="11" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                                    <TextBlock Text="{Binding Label}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Border Background="{DynamicResource WarningSurfaceBrush}" BorderBrush="{DynamicResource WarningBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10" Visibility="{Binding HasDirectBridgeFailure, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Direct Bridge fix-it card">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding DirectBridgeFailureTitle}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding DirectBridgeFailureExplanation}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,10" />
+                                        <WrapPanel>
+                                            <Button Style="{StaticResource PrimaryButtonStyle}" Content="{Binding DirectBridgeFixButtonText}" Command="{Binding ExecuteDirectBridgeFixCommand}" Visibility="{Binding HasDirectBridgeFixAction, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0" />
+                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Copy diagnostics" Command="{Binding CopyDirectBridgeDiagnosticsCommand}" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
                                 <Border BorderBrush="{DynamicResource PrimaryBrush}" BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,0,0,10" HorizontalAlignment="Left" Visibility="{Binding HasActiveBridgeLinkScore, Converter={StaticResource BoolToVis}}">
                                     <TextBlock Text="{Binding BridgeLinkScoreBadgeText}" Foreground="{DynamicResource PrimaryBrush}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                                 </Border>

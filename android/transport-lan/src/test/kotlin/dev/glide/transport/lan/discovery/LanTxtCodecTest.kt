@@ -56,6 +56,26 @@ class LanTxtCodecTest {
     }
 
     @Test
+    fun testBridgeSessionTagAttributeIgnoredSafely() {
+        val record = LanTxtRecord(
+            v = 1,
+            tv = 1,
+            q = 1,
+            p = validPresence,
+            dn = "Bridge Host",
+            dt = LanTxtRecord.DEVICE_TYPE_DESKTOP
+        )
+
+        val encoded = LanTxtCodec.encode(record).toMutableMap()
+        encoded["br"] = "7K3M".toByteArray(StandardCharsets.US_ASCII)
+
+        val decoded = LanTxtCodec.decode(encoded)
+        assertNotNull(decoded)
+        assertEquals("Bridge Host", decoded!!.dn)
+        assertEquals(LanTxtRecord.DEVICE_TYPE_DESKTOP, decoded.dt)
+    }
+
+    @Test
     fun testExceeding512ByteBudgetReturnsNull() {
         val record = LanTxtRecord(
             v = 1,

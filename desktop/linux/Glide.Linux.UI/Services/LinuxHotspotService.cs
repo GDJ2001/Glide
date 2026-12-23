@@ -13,14 +13,26 @@ namespace Glide.Linux.UI.Services;
 /// Manages offline Laptop Hotspot hosting and joining on Linux via <c>nmcli</c> (NetworkManager),
 /// with clear manual SSID/passphrase guidance if NetworkManager or Wi-Fi AP mode is unavailable.
 /// </summary>
-public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspotScanner
+public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspotScanner, IBridgeNetworkEvents
 {
     private const string ConnectionProfileName = "glide-hotspot";
     private const string SecondaryConnectionProfileName = "glide-hotspot-2g";
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private DesktopHotspotHostInfo? _activeHost;
+    private Process? _monitorProcess;
+    private CancellationTokenSource? _monitorCts;
     private bool _disposed;
+
+    public event Action? NetworkLinkChanged;
+
+    public LinuxHotspotService()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            StartNmcliMonitor();
+        }
+    }
 
     public bool IsHosting => _activeHost != null;
     public DesktopHotspotHostInfo? ActiveHost => _activeHost;
@@ -369,9 +381,248 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
 
         string? ip = await WaitForWifiIpOnSsidAsync(ssid, connectedSsid, previousIp, cancellationToken)
             .ConfigureAwait(false);
+        string? gw = TryGetCurrentWifiGatewayIp();
         return ip != null
-            ? new DesktopHotspotJoinResult(true, $"Connected to '{ssid}' ({ip}).", ip)
+            ? new DesktopHotspotJoinResult(true, $"Connected to '{ssid}' ({ip}).", ip, interfaceName, gw)
             : new DesktopHotspotJoinResult(false, $"Joined '{ssid}', but waiting for an IPv4 address timed out.");
+    }
+
+    public async Task<BridgePreflightReport> CheckPreflightAsync(bool forHosting, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        BridgeFirewallStatus fw = await CheckFirewallReadinessAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            (int radioCode, string radioOut, _) = await RunNmcliAsync(["radio", "wifi"], cancellationToken).ConfigureAwait(false);
+            if (radioCode == 0 && radioOut.Trim().Equals("disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                return new BridgePreflightReport(
+                    IsReady: false,
+                    BlockingFailure: new DirectBridgeFailure(
+                        DirectBridgeFailureCode.WifiRadioOff,
+                        "Wi-Fi is turned off",
+                        "Turn on Wi-Fi in system settings or run 'nmcli radio wifi on'.",
+                        DirectBridgeFixAction.OpenWifiSettings,
+                        "nmcli radio wifi returned 'disabled'."),
+                    FirewallStatus: fw,
+                    Supports5Ghz: false,
+                    Supports6Ghz: false,
+                    Summary: "Wi-Fi radio is disabled.");
+            }
+
+            List<string> wifiDevices = await ListWifiDeviceNamesAsync(cancellationToken).ConfigureAwait(false);
+            if (wifiDevices.Count == 0)
+            {
+                return new BridgePreflightReport(
+                    IsReady: false,
+                    BlockingFailure: new DirectBridgeFailure(
+                        DirectBridgeFailureCode.NoWifiAdapter,
+                        "No Wi-Fi adapter found",
+                        "Direct Bridge requires a Wi-Fi adapter managed by NetworkManager.",
+                        DirectBridgeFixAction.OpenWifiSettings,
+                        "nmcli reported 0 wifi devices."),
+                    FirewallStatus: fw,
+                    Supports5Ghz: false,
+                    Supports6Ghz: false,
+                    Summary: "No Wi-Fi adapter found.");
+            }
+
+            if (forHosting)
+            {
+                (int apCode, string apOut, _) = await RunNmcliAsync(
+                    ["-t", "-f", "WIFI-PROPERTIES.AP", "device", "show", wifiDevices[0]],
+                    cancellationToken).ConfigureAwait(false);
+                if (apCode == 0 && apOut.Contains(":no", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new BridgePreflightReport(
+                        IsReady: false,
+                        BlockingFailure: new DirectBridgeFailure(
+                            DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                            "Wi-Fi adapter does not support hotspot mode",
+                            $"Adapter '{wifiDevices[0]}' reports AP mode unsupported. Host the bridge from the other laptop instead.",
+                            DirectBridgeFixAction.OpenWifiSettings,
+                            $"WIFI-PROPERTIES.AP={apOut.Trim()}"),
+                        FirewallStatus: fw,
+                        Supports5Ghz: false,
+                        Supports6Ghz: false,
+                        Summary: "Adapter AP mode unsupported.");
+                }
+            }
+
+            return new BridgePreflightReport(
+                IsReady: true,
+                BlockingFailure: null,
+                FirewallStatus: fw,
+                Supports5Ghz: true,
+                Supports6Ghz: false,
+                Summary: fw.IsReady ? "Ready for Direct Bridge." : fw.Detail);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new BridgePreflightReport(
+                IsReady: true,
+                BlockingFailure: null,
+                FirewallStatus: fw,
+                Supports5Ghz: true,
+                Supports6Ghz: false,
+                Summary: $"Preflight warning: {ex.Message}");
+        }
+    }
+
+    public async Task<BridgeFirewallStatus> CheckFirewallReadinessAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            (int fwStateCode, string fwStateOut, _) = await RunCommandAsync("firewall-cmd", ["--state"], cancellationToken).ConfigureAwait(false);
+            if (fwStateCode == 0 && fwStateOut.Trim().Equals("running", StringComparison.OrdinalIgnoreCase))
+            {
+                (int listCode, string portsOut, _) = await RunCommandAsync("firewall-cmd", ["--zone=nm-shared", "--list-ports"], cancellationToken).ConfigureAwait(false);
+                return ParseFirewalldZonesAndPorts(listCode == 0 ? portsOut : string.Empty);
+            }
+        }
+        catch { }
+
+        try
+        {
+            (int ufwCode, string ufwOut, _) = await RunCommandAsync("ufw", ["status"], cancellationToken).ConfigureAwait(false);
+            if (ufwCode == 0 && ufwOut.Contains("Status: active", StringComparison.OrdinalIgnoreCase))
+            {
+                return ParseUfwStatus(ufwOut);
+            }
+        }
+        catch { }
+
+        return new BridgeFirewallStatus(true, true, true, true, false, null, "No blocking Linux firewall detected.");
+    }
+
+    public static BridgeFirewallStatus ParseFirewalldZonesAndPorts(string listPortsOutput)
+    {
+        string text = listPortsOutput ?? string.Empty;
+        bool hasTcp = text.Contains("42424/tcp", StringComparison.OrdinalIgnoreCase);
+        bool hasUdp = text.Contains("45848/udp", StringComparison.OrdinalIgnoreCase);
+        if (hasTcp && hasUdp)
+        {
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "firewalld nm-shared allows Glide Direct Bridge ports.");
+        }
+
+        const string cmd = "pkexec firewall-cmd --zone=nm-shared --add-port=42424/tcp --add-port=45848/udp --permanent && pkexec firewall-cmd --reload";
+        return new BridgeFirewallStatus(
+            IsReady: false,
+            IsPublicProfileCovered: false,
+            IsBeaconPortCovered: hasUdp,
+            IsTransferPortCovered: hasTcp,
+            CanRepairInApp: true,
+            RepairCommandHint: cmd,
+            Detail: "firewalld zone 'nm-shared' is missing Glide ports (42424/tcp, 45848/udp). Click 'Repair firewall' or run the command.");
+    }
+
+    public static BridgeFirewallStatus ParseUfwStatus(string ufwStatusOutput)
+    {
+        string text = ufwStatusOutput ?? string.Empty;
+        bool hasTcp = text.Contains("42424/tcp", StringComparison.OrdinalIgnoreCase) || text.Contains("42424 ", StringComparison.OrdinalIgnoreCase);
+        bool hasUdp = text.Contains("45848/udp", StringComparison.OrdinalIgnoreCase) || text.Contains("45848 ", StringComparison.OrdinalIgnoreCase);
+        if (hasTcp && hasUdp)
+        {
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "ufw allows Glide Direct Bridge ports.");
+        }
+
+        const string cmd = "pkexec ufw allow 42424/tcp && pkexec ufw allow 45848/udp";
+        return new BridgeFirewallStatus(
+            IsReady: false,
+            IsPublicProfileCovered: false,
+            IsBeaconPortCovered: hasUdp,
+            IsTransferPortCovered: hasTcp,
+            CanRepairInApp: true,
+            RepairCommandHint: cmd,
+            Detail: "ufw is active and missing allow rules for 42424/tcp and 45848/udp.");
+    }
+
+    public async Task<(bool Succeeded, string Message)> RepairFirewallAsync(CancellationToken cancellationToken = default)
+    {
+        BridgeFirewallStatus status = await CheckFirewallReadinessAsync(cancellationToken).ConfigureAwait(false);
+        if (status.IsReady)
+        {
+            return (true, "Firewall already allows Glide Direct Bridge.");
+        }
+
+        if (string.IsNullOrWhiteSpace(status.RepairCommandHint))
+        {
+            return (false, "No automatic firewall repair command is available.");
+        }
+
+        try
+        {
+            (int code, string stdout, string stderr) = await RunCommandAsync(
+                "sh", ["-c", status.RepairCommandHint], cancellationToken).ConfigureAwait(false);
+            if (code == 0)
+            {
+                return (true, "Firewall updated for Glide Direct Bridge.");
+            }
+            string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            return (false, $"Firewall repair failed (exit {code}): {detail.Trim()}");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Could not run firewall repair: {ex.Message}");
+        }
+    }
+
+    public async Task<PreviousNetworkSnapshot?> CapturePreviousNetworkAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            (int code, string stdout, _) = await RunNmcliAsync(
+                ["-t", "-f", "UUID,TYPE,NAME", "connection", "show", "--active"],
+                cancellationToken).ConfigureAwait(false);
+            if (code != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
+
+            foreach (string raw in stdout.Split('\n'))
+            {
+                List<string> cols = HotspotScanParsers.SplitNmcliTerseLine(raw.TrimEnd('\r'));
+                if (cols.Count >= 3 &&
+                    cols[1].Trim().Equals("802-11-wireless", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(cols[0]))
+                {
+                    string uuid = cols[0].Trim();
+                    string name = cols[2].Trim();
+                    return new PreviousNetworkSnapshot(uuid, name, null);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public async Task<(bool Succeeded, string Message)> RestorePreviousNetworkAsync(
+        PreviousNetworkSnapshot previous,
+        CancellationToken cancellationToken = default)
+    {
+        if (previous == null || string.IsNullOrWhiteSpace(previous.ProfileOrUuid))
+        {
+            return (false, "No previous Wi-Fi connection recorded.");
+        }
+
+        try
+        {
+            (int code, string stdout, string stderr) = await RunNmcliAsync(
+                ["connection", "up", "uuid", previous.ProfileOrUuid],
+                cancellationToken).ConfigureAwait(false);
+            if (code == 0)
+            {
+                return (true, $"Reconnected to {previous.Ssid ?? previous.ProfileOrUuid}.");
+            }
+            string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            return (false, $"Could not reconnect to previous Wi-Fi: {detail.Trim()}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 
     public async Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
@@ -437,13 +688,19 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         catch { }
     }
 
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunNmcliAsync(
+    private static Task<(int ExitCode, string StdOut, string StdErr)> RunNmcliAsync(
+        string[] arguments,
+        CancellationToken cancellationToken) =>
+        RunCommandAsync("nmcli", arguments, cancellationToken);
+
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunCommandAsync(
+        string fileName,
         string[] arguments,
         CancellationToken cancellationToken)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = "nmcli",
+            FileName = fileName,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
@@ -460,6 +717,86 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         Task<string> errTask = process.StandardError.ReadToEndAsync(cancellationToken);
         await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         return (process.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
+    }
+
+    private void StartNmcliMonitor()
+    {
+        try
+        {
+            var cts = new CancellationTokenSource();
+            var psi = new ProcessStartInfo
+            {
+                FileName = "nmcli",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("monitor");
+            var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                cts.Dispose();
+                return;
+            }
+            _monitorCts = cts;
+            _monitorProcess = proc;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!cts.IsCancellationRequested && !proc.HasExited)
+                    {
+                        string? line = await proc.StandardOutput.ReadLineAsync(cts.Token).ConfigureAwait(false);
+                        if (line == null) break;
+                        if (line.Contains("disconnected", StringComparison.OrdinalIgnoreCase) ||
+                            line.Contains("unavailable", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { NetworkLinkChanged?.Invoke(); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }, cts.Token);
+        }
+        catch { }
+    }
+
+    private static string? TryGetCurrentWifiGatewayIp()
+    {
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
+                IPInterfaceProperties props = ni.GetIPProperties();
+                foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                {
+                    if (gw?.Address != null &&
+                        gw.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(gw.Address) &&
+                        !gw.Address.Equals(IPAddress.Any))
+                    {
+                        return gw.Address.ToString();
+                    }
+                }
+                if (!OperatingSystem.IsMacOS())
+                {
+                    foreach (IPAddress dhcp in props.DhcpServerAddresses)
+                    {
+                        if (dhcp.AddressFamily == AddressFamily.InterNetwork &&
+                            !IPAddress.IsLoopback(dhcp) &&
+                            !dhcp.Equals(IPAddress.Any))
+                        {
+                            return dhcp.ToString();
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
     }
 
     private async Task<string?> WaitForWifiIpOnSsidAsync(
@@ -541,6 +878,12 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
     {
         if (_disposed) return;
         _disposed = true;
+        try { _monitorCts?.Cancel(); } catch { }
+        try { if (_monitorProcess is { HasExited: false }) _monitorProcess.Kill(entireProcessTree: true); } catch { }
+        try { _monitorProcess?.Dispose(); } catch { }
+        try { _monitorCts?.Dispose(); } catch { }
+        _monitorProcess = null;
+        _monitorCts = null;
         if (_activeHost != null)
         {
             _activeHost = null;

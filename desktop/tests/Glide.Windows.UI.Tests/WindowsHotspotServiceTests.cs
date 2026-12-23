@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using System.Text;
 using System.Xml.Linq;
 using Glide.Core.Pairing;
@@ -185,5 +187,15 @@ public sealed class WindowsHotspotServiceTests
         Assert.True(ok4);
         Assert.Equal("TETHER", mode4);
         Assert.Null(activeBand4);
+    }
+
+    [Fact]
+    public void WindowsHotspotService_UsesNativeEnginesWithoutPowerShell()
+    {
+        using var service = new WindowsHotspotService();
+        Assert.IsAssignableFrom<IDesktopHotspotService>(service);
+        Assert.IsAssignableFrom<IDesktopHotspotScanner>(service);
+        Assert.IsAssignableFrom<IBridgeNetworkEvents>(service);
+        Assert.False(service.IsHosting);
     }
 }

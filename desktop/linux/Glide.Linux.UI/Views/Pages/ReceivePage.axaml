@@ -64,6 +64,39 @@
         <StackPanel Spacing="12">
           <TextBlock Text="Direct Laptop Bridge (No Router / No RJ45)" Classes="h3" />
           <TextBlock Text="{Binding DirectBridgeStatusText}" Classes="secondary" TextWrapping="Wrap" />
+          <ItemsControl ItemsSource="{Binding DirectBridgeSteps}" IsVisible="{Binding HasDirectBridgeSteps}" MinHeight="34"
+                        AutomationProperties.Name="Direct Bridge progress steps">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <WrapPanel />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:LinuxBridgeStepViewModel">
+                <Border CornerRadius="6" BorderThickness="1" Padding="8,4" Margin="0,0,6,6"
+                        BorderBrush="{DynamicResource AccentPrimaryBrush}">
+                  <StackPanel Orientation="Horizontal" Spacing="5">
+                    <TextBlock Text="{Binding MarkerText}" FontWeight="Bold" FontSize="11" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding Label}" FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <Border Background="{DynamicResource StatusWarningBackgroundBrush}"
+                  BorderBrush="{DynamicResource StatusWarningBrush}" BorderThickness="1"
+                  CornerRadius="8" Padding="12" IsVisible="{Binding HasDirectBridgeFailure}"
+                  AutomationProperties.Name="Direct Bridge fix-it card">
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding DirectBridgeFailureTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding DirectBridgeFailureExplanation}" Classes="secondary" TextWrapping="Wrap" />
+              <WrapPanel>
+                <Button Content="{Binding DirectBridgeFixButtonText}" Command="{Binding ExecuteDirectBridgeFixCommand}"
+                        Classes="primary" IsVisible="{Binding HasDirectBridgeFixAction}" Margin="0,0,8,0" />
+                <Button x:Name="CopyBridgeDiagnosticsButton" Content="Copy diagnostics" Classes="secondary" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
           <Border BorderBrush="{DynamicResource AccentPrimaryBrush}" BorderThickness="1" CornerRadius="6"
                   Padding="8,4" HorizontalAlignment="Left" IsVisible="{Binding HasActiveBridgeLinkScore}">
             <TextBlock Text="{Binding BridgeLinkScoreBadgeText}"

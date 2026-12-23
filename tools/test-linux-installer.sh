@@ -33,7 +33,8 @@ ok "unsafe invocations rejected"
 "$installer" --prefix "$prefix" --no-deps-check --no-cache-refresh --enable-service >/dev/null
 for f in lib/glide/desktop/Glide.Linux.UI lib/glide/daemon/Glide.App lib/glide/SOURCE_COMMIT \
          lib/glide/install-manifest.txt lib/glide/uninstall.sh share/applications/glide-desktop.desktop \
-         share/icons/hicolor/128x128/apps/dev.glide.app.png share/icons/hicolor/512x512/apps/dev.glide.app.png; do
+         share/icons/hicolor/128x128/apps/dev.glide.app.png share/icons/hicolor/512x512/apps/dev.glide.app.png \
+         share/glide/firewalld-glide.xml share/glide/ufw-glide; do
   test -f "$prefix/$f" || fail "missing $f"
 done
 test -x "$prefix/bin/glide-desktop" && test -x "$prefix/bin/glide" && test -x "$prefix/bin/glide-uninstall" || fail "launchers not executable"

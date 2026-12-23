@@ -1,0 +1,4 @@
+[Glide]
+title=Glide Local File Sharing
+description=Glide offline peer-to-peer transfer and Direct Laptop Bridge (TCP 42424, UDP 45848, UDP 5353)
+ports=42424/tcp|45848/udp|5353/udp

@@ -16,6 +16,19 @@ public partial class ReceivePage : UserControl
 
         var copyHotspotBtn = this.FindControl<Button>("CopyHotspotLinkButton");
         if (copyHotspotBtn != null) copyHotspotBtn.Click += OnCopyHotspotClicked;
+
+        var copyBridgeDiagBtn = this.FindControl<Button>("CopyBridgeDiagnosticsButton");
+        if (copyBridgeDiagBtn != null) copyBridgeDiagBtn.Click += OnCopyBridgeDiagnosticsClicked;
+    }
+
+    private async void OnCopyBridgeDiagnosticsClicked(object? sender, RoutedEventArgs e)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel?.Clipboard == null) return;
+        if (DataContext is not LinuxMainViewModel vm) return;
+
+        await topLevel.Clipboard.SetTextAsync(vm.ExportDirectBridgeDiagnostics());
+        vm.StatusMessage = "Direct Bridge diagnostics copied to clipboard.";
     }
 
     private async void OnCopyLinkClicked(object? sender, RoutedEventArgs e)

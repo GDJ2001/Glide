@@ -158,6 +158,8 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public ObservableCollection<LinuxDiscoveredHotspotViewModel> VisibleHotspots { get; } = [];
     public ObservableCollection<LinuxHotspotPeerRowViewModel> HotspotPeers { get; } = [];
     public ObservableCollection<LinuxDirectBridgeCandidateViewModel> DirectBridgeCandidates { get; } = [];
+    public ObservableCollection<LinuxBridgeStepViewModel> DirectBridgeSteps { get; } = [];
+    private bool _lastBridgeActionWasHost;
 
     private LinuxDiscoveredPeerViewModel? _selectedPeer;
     private DesktopTrustedPeer? _selectedTrustedPeer;
@@ -674,6 +676,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public AsyncRelayCommand DisconnectDirectBridgeCommand { get; }
     public RelayCommand StartBridgePairReadyCommand { get; }
     public RelayCommand ToggleManualHotspotFallbackCommand { get; }
+    public AsyncRelayCommand ExecuteDirectBridgeFixCommand { get; }
 
     public bool ShowManualHotspotFallback
     {
@@ -753,7 +756,10 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             string rateText = score.EstimatedGoodputMbps > 0
                 ? $" · ~{Math.Round(score.EstimatedGoodputMbps)} Mbps"
                 : string.Empty;
-            return $"{score.BandSummaryLabel}{rateText} · Score {score.Score}/100 ({score.QualityRating})";
+            string rssiText = _directBridgeSnapshot.ActiveLinkTelemetry is { RssiDbm: < 0 } t
+                ? $" · {t.RssiDbm} dBm"
+                : string.Empty;
+            return $"{score.BandSummaryLabel}{rssiText}{rateText} · Score {score.Score}/100 ({score.QualityRating})";
         }
     }
 
@@ -762,6 +768,20 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public bool IsDirectBridgeActive => _directBridgeSnapshot.IsActive;
     public bool IsDirectBridgeClientConnected => _directBridgeSnapshot.IsActive && !_directBridgeSnapshot.IsHosting;
     public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
+    public bool HasDirectBridgeSteps => DirectBridgeSteps.Count > 0;
+    public bool HasDirectBridgeFailure => _directBridgeSnapshot.Failure is not null;
+    public string DirectBridgeFailureTitle => _directBridgeSnapshot.Failure?.Title ?? string.Empty;
+    public string DirectBridgeFailureExplanation => _directBridgeSnapshot.Failure?.Explanation ?? string.Empty;
+    public bool HasDirectBridgeFixAction => _directBridgeSnapshot.Failure?.Fix is not null;
+    public string DirectBridgeFixButtonText => _directBridgeSnapshot.Failure?.Fix switch
+    {
+        DirectBridgeFixAction.OpenWifiSettings => "Open Wi-Fi Settings",
+        DirectBridgeFixAction.RepairFirewall => "Repair firewall",
+        DirectBridgeFixAction.SwitchTo24Ghz => "Switch to 2.4 GHz",
+        DirectBridgeFixAction.Retry => "Retry",
+        _ => "Retry"
+    };
+    public string ExportDirectBridgeDiagnostics() => _directBridge.ExportDiagnostics();
     public string DirectBridgeStatusText => _directBridgeSnapshot.StatusMessage;
     public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop Direct Bridge" : "Host Direct Bridge";
 
@@ -994,7 +1014,11 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             (IDesktopHotspotScanner)_hotspotService,
             (localIp, timeout, ct) => _mdnsDiscovery.RefreshSubnetPeersAsync(localIp, timeout, ct),
             () => _mdnsDiscovery.Snapshot.Peers,
-            isTransferBusy: () => IsTransferActive || _runtime.IsBusy || Transfer.IsPaused);
+            isTransferBusy: () => IsTransferActive || _runtime.IsBusy || Transfer.IsPaused,
+            probeUnicastPeerAsync: (localIp, targetIp, timeout, interval, ct) =>
+                _mdnsDiscovery.ProbeUnicastPeerAsync(localIp, targetIp, timeout, interval, ct),
+            onBridgeSessionTagChanged: tag => _mdnsDiscovery.SetBridgeSessionTag(tag),
+            isNeighborReachable: LanSubnetPresenceBeacon.IsNeighborInArpTable);
         _directBridge.SnapshotChanged += snapshot => OnUi(() => ApplyDirectBridgeSnapshot(snapshot));
         DesktopPersistentState persisted = _stateStore.Load();
         _downloadDirectory = persisted.Settings.ReceiveDirectory;
@@ -1055,6 +1079,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             _ = _pairing.StartReadyAsync(_lifetimeCts.Token);
         });
         ToggleManualHotspotFallbackCommand = new RelayCommand(() => ShowManualHotspotFallback = !ShowManualHotspotFallback);
+        ExecuteDirectBridgeFixCommand = new AsyncRelayCommand(ExecuteDirectBridgeFixSafelyAsync);
         ScanHotspotsCommand = new AsyncRelayCommand(async () =>
         {
             ShowManualHotspotFallback = true;
@@ -1864,6 +1889,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 return;
             }
 
+            _lastBridgeActionWasHost = true;
             PcHotspotStatusText = "Starting Direct Bridge host...";
             DesktopHotspotHostInfo? info = await _directBridge.StartHostingBridgeAsync(DeviceName, _lifetimeCts.Token);
             if (info == null)
@@ -1935,6 +1961,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     {
         try
         {
+            _lastBridgeActionWasHost = false;
             bool bridged = await _directBridge.FindAndAutoBridgeAsync(
                 autoConnectSingleBridge: true,
                 cancellationToken: _lifetimeCts.Token);
@@ -1975,7 +2002,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             ShowHostManualCredentials = false;
             PcHotspotSsid = "";
             PcHotspotPassphrase = "";
-            PcHotspotStatusText = "Direct Bridge stopped.";
+            PcHotspotStatusText = _directBridge.Snapshot.RestoredNetworkMessage ?? "Direct Bridge stopped.";
             OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
             _runtime.UpdateAdaptiveIoOptions(DesktopTransferIoOptions.Default);
             if (_listenerSupervisor.Listener is { } listener)
@@ -2015,6 +2042,51 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         }
     }
 
+    private async Task ExecuteDirectBridgeFixSafelyAsync()
+    {
+        DirectBridgeFixAction? fix = _directBridgeSnapshot.Failure?.Fix;
+        try
+        {
+            switch (fix)
+            {
+                case DirectBridgeFixAction.RepairFirewall:
+                    (bool ok, string msg) = await _hotspotService.RepairFirewallAsync(_lifetimeCts.Token);
+                    StatusMessage = msg;
+                    if (ok && _directBridgeSnapshot.IsActive)
+                    {
+                        await _directBridge.ProbeBridgedPeersAsync(_lifetimeCts.Token);
+                    }
+                    break;
+                case DirectBridgeFixAction.SwitchTo24Ghz:
+                    SelectedBridgeBandMode = HotspotBandPreference.TwoPointFourGhzLongRange;
+                    if (!IsDirectBridgeHosting)
+                    {
+                        await ExecuteToggleDirectBridgeHostAsync();
+                    }
+                    break;
+                case DirectBridgeFixAction.Retry:
+                default:
+                    if (_directBridgeSnapshot.IsActive && !_directBridgeSnapshot.IsHosting)
+                    {
+                        await _directBridge.ProbeBridgedPeersAsync(_lifetimeCts.Token);
+                    }
+                    else if (_lastBridgeActionWasHost)
+                    {
+                        await ExecuteToggleDirectBridgeHostAsync();
+                    }
+                    else
+                    {
+                        await ExecuteJoinDirectBridgeSafelyAsync();
+                    }
+                    break;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StatusMessage = $"Could not apply fix: {ex.Message}";
+        }
+    }
+
     private void ApplyDirectBridgeSnapshot(DirectBridgeSnapshot snapshot)
     {
         _directBridgeSnapshot = snapshot;
@@ -2028,6 +2100,21 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         OnPropertyChanged(nameof(HasActiveBridgeLinkScore));
         OnPropertyChanged(nameof(BridgeActiveBandLabel));
         OnPropertyChanged(nameof(BridgeLinkScoreBadgeText));
+        OnPropertyChanged(nameof(HasDirectBridgeFailure));
+        OnPropertyChanged(nameof(DirectBridgeFailureTitle));
+        OnPropertyChanged(nameof(DirectBridgeFailureExplanation));
+        OnPropertyChanged(nameof(HasDirectBridgeFixAction));
+        OnPropertyChanged(nameof(DirectBridgeFixButtonText));
+
+        DirectBridgeSteps.Clear();
+        if (snapshot.Steps != null)
+        {
+            foreach (BridgeStep step in snapshot.Steps)
+            {
+                DirectBridgeSteps.Add(new LinuxBridgeStepViewModel(step));
+            }
+        }
+        OnPropertyChanged(nameof(HasDirectBridgeSteps));
 
         DesktopTransferIoOptions tuned = snapshot.IsActive
             ? AdaptiveLinkTransportTuner.CreateIoOptions(snapshot.ActiveLinkScore)

@@ -94,8 +94,18 @@ if (-not (Test-Path -LiteralPath $installerScript)) {
 }
 
 # 3. Build WiX v5 MSI
+Write-Host "Ensuring WixToolset.Firewall.wixext is available..." -ForegroundColor Cyan
+$extList = (& $WixCompiler extension list --global 2>&1) -join "`n"
+if ($extList -notmatch 'WixToolset\.Firewall\.wixext') {
+    & $WixCompiler extension add -g WixToolset.Firewall.wixext/5.0.2
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install WixToolset.Firewall.wixext/5.0.2."
+    }
+}
+
 Write-Host "Building WiX v5 MSI package: $msiOutput..." -ForegroundColor Cyan
 & $WixCompiler build -arch x64 `
+    -ext WixToolset.Firewall.wixext `
     -d "Version=$Version" `
     -d "StageDir=$StageDirectory" `
     -o "$msiOutput" `

@@ -131,6 +131,9 @@ public static class GlideHotspotBridgeCodec
         return true;
     }
 
+    public static string? TryGetSessionTag(string? ssid) =>
+        TryParseBridgeSsid(ssid, out GlideBridgeBeaconInfo info) ? info.SessionNonce : null;
+
     public static string DeriveBridgePassphrase(string bridgeSsid)
     {
         if (!TryParseBridgeSsid(bridgeSsid, out _))

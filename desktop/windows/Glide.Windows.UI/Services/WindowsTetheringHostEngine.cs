@@ -1,0 +1,798 @@
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
+using Glide.Core.Pairing;
+using Glide.Desktop.Network;
+using Windows.Devices.WiFiDirect;
+using Windows.Foundation.Metadata;
+using Windows.Networking.Connectivity;
+using Windows.Networking.NetworkOperators;
+using Windows.Security.Credentials;
+
+namespace Glide.Windows.UI.Services;
+
+/// <summary>
+/// Pure native in-process WinRT hotspot host engine for Direct Laptop Bridge on Windows.
+/// Eliminates PowerShell subprocesses, temp scripts, and reflection-based <c>AsTask</c> calls,
+/// producing typed <see cref="DirectBridgeFailure"/> diagnostics for every capability/operation status.
+/// </summary>
+public sealed class WindowsTetheringHostEngine : IDisposable
+{
+    private readonly List<WiFiDirectDevice> _wfdDevices = [];
+    private readonly Lock _wfdLock = new();
+    private WiFiDirectAdvertisementPublisher? _publisher;
+    private WiFiDirectConnectionListener? _listener;
+    private NetworkOperatorTetheringManager? _tetherManager;
+    private bool _startedTether;
+    private bool _restoreOriginalConfig;
+    private string? _origSsid;
+    private string? _origPassphrase;
+    private TetheringWiFiBand? _origBand;
+    private bool? _sixGhzCache;
+    private bool _disposed;
+
+    public bool IsActive => _startedTether || _publisher != null;
+
+    public static DirectBridgeFailure MapTetheringCapability(string capabilityName) => capabilityName switch
+    {
+        nameof(TetheringCapability.DisabledByGroupPolicy) => new(
+            DirectBridgeFailureCode.HotspotDisabledByPolicy,
+            "Mobile Hotspot blocked by policy",
+            "Your organization's group policy disables Windows Mobile Hotspot on this PC.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}"),
+        nameof(TetheringCapability.DisabledByHardwareLimitation) => new(
+            DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+            "Wi-Fi adapter cannot host a hotspot",
+            "This PC's Wi-Fi hardware or driver does not support hosting an offline hotspot.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}"),
+        nameof(TetheringCapability.DisabledByOperator) => new(
+            DirectBridgeFailureCode.HotspotDisabledByPolicy,
+            "Mobile Hotspot disabled by carrier",
+            "Mobile operator settings block hotspot sharing on this connection profile.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}"),
+        nameof(TetheringCapability.DisabledBySku) => new(
+            DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+            "Mobile Hotspot unavailable on this Windows edition",
+            "This edition of Windows does not allow hosting a Mobile Hotspot.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}"),
+        nameof(TetheringCapability.DisabledByRequiredAppNotInstalled) => new(
+            DirectBridgeFailureCode.HelperUnavailable,
+            "Hotspot component missing",
+            "A required Windows hotspot component is missing or disabled.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}"),
+        _ => new(
+            DirectBridgeFailureCode.HotspotNoShareableConnection,
+            "No hotspot-capable connection profile",
+            "Turn on Wi-Fi (or check Mobile Hotspot settings) and try hosting again.",
+            DirectBridgeFixAction.OpenMobileHotspotSettings,
+            $"TetheringCapability={capabilityName}")
+    };
+
+    public static DirectBridgeFailure MapTetheringOperationResult(string statusName, string? additionalMessage)
+    {
+        string detail = string.IsNullOrWhiteSpace(additionalMessage)
+            ? $"TetheringOperationStatus={statusName}"
+            : $"TetheringOperationStatus={statusName}; {additionalMessage.Trim()}";
+
+        return statusName switch
+        {
+            nameof(TetheringOperationStatus.WiFiDeviceOff) => new(
+                DirectBridgeFailureCode.WifiRadioOff,
+                "Wi-Fi is turned off",
+                "Turn on Wi-Fi to host a Direct Laptop Bridge.",
+                DirectBridgeFixAction.OpenWifiSettings,
+                detail),
+            nameof(TetheringOperationStatus.BandInterference) or nameof(TetheringOperationStatus.OperationInProgress) => new(
+                DirectBridgeFailureCode.BandUnsupported,
+                "Requested Wi-Fi band is unavailable",
+                "Your Wi-Fi adapter is busy or cannot host on this band right now. Try 2.4 GHz Long-Range or retry.",
+                DirectBridgeFixAction.SwitchTo24Ghz,
+                detail),
+            nameof(TetheringOperationStatus.EntitlementCheckFailure) => new(
+                DirectBridgeFailureCode.HotspotDisabledByPolicy,
+                "Hotspot entitlement check failed",
+                "Windows could not authorize Mobile Hotspot on this connection profile.",
+                DirectBridgeFixAction.OpenMobileHotspotSettings,
+                detail),
+            nameof(TetheringOperationStatus.BluetoothDeviceOff) => new(
+                DirectBridgeFailureCode.WifiRadioOff,
+                "Wireless radio is turned off",
+                "Enable Wi-Fi on this PC and try again.",
+                DirectBridgeFixAction.OpenWifiSettings,
+                detail),
+            _ => new(
+                DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                "Could not start hotspot",
+                string.IsNullOrWhiteSpace(additionalMessage)
+                    ? "Windows could not start the offline Wi-Fi hotspot on this adapter."
+                    : additionalMessage.Trim(),
+                DirectBridgeFixAction.OpenMobileHotspotSettings,
+                detail)
+        };
+    }
+
+    public Task<BridgePreflightReport> CheckPreflightAsync(CancellationToken cancellationToken = default)
+    {
+        BridgeFirewallStatus fw = WindowsFirewallReadiness.CheckCurrent();
+        bool supports6Ghz = IsSixGigahertzSupported();
+        bool supports5Ghz = true;
+
+        try
+        {
+            IReadOnlyList<ConnectionProfile> profiles = OrderCandidateProfiles();
+            if (profiles.Count == 0)
+            {
+                return Task.FromResult(new BridgePreflightReport(
+                    IsReady: false,
+                    BlockingFailure: new DirectBridgeFailure(
+                        DirectBridgeFailureCode.HotspotNoShareableConnection,
+                        "No network profiles found",
+                        "Turn on Wi-Fi or connect a network adapter to host a Direct Bridge.",
+                        DirectBridgeFixAction.OpenWifiSettings,
+                        "NetworkInformation.GetConnectionProfiles() returned 0 entries."),
+                    FirewallStatus: fw,
+                    Supports5Ghz: false,
+                    Supports6Ghz: false,
+                    Summary: "No network profiles found."));
+            }
+
+            bool anyEnabled = false;
+            TetheringCapability? lastDenied = null;
+            foreach (ConnectionProfile profile in profiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    TetheringCapability cap = NetworkOperatorTetheringManager.GetTetheringCapabilityFromConnectionProfile(profile);
+                    if (cap == TetheringCapability.Enabled)
+                    {
+                        anyEnabled = true;
+                        supports5Ghz = CheckFiveGigahertzSupportedSafe(profile);
+                        break;
+                    }
+                    lastDenied ??= cap;
+                }
+                catch { }
+            }
+
+            if (!anyEnabled)
+            {
+                // Still allow Wi-Fi Direct fallback if a Wi-Fi adapter exists; surface capability detail in summary.
+                DirectBridgeFailure failure = MapTetheringCapability((lastDenied ?? TetheringCapability.DisabledDueToUnknownCause).ToString());
+                return Task.FromResult(new BridgePreflightReport(
+                    IsReady: true,
+                    BlockingFailure: null,
+                    FirewallStatus: fw,
+                    Supports5Ghz: false,
+                    Supports6Ghz: false,
+                    Summary: $"Mobile Hotspot reported {failure.Code}; will attempt Wi-Fi Direct legacy AP fallback."));
+            }
+
+            string summary = fw.IsReady
+                ? "Ready to host Direct Bridge."
+                : fw.Detail;
+            return Task.FromResult(new BridgePreflightReport(
+                IsReady: true,
+                BlockingFailure: null,
+                FirewallStatus: fw,
+                Supports5Ghz: supports5Ghz,
+                Supports6Ghz: supports6Ghz,
+                Summary: summary));
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Task.FromResult(new BridgePreflightReport(
+                IsReady: true,
+                BlockingFailure: null,
+                FirewallStatus: fw,
+                Supports5Ghz: supports5Ghz,
+                Supports6Ghz: supports6Ghz,
+                Summary: $"Preflight warning: {ex.Message}"));
+        }
+    }
+
+    public async Task<DesktopHotspotHostInfo> StartAsync(
+        string ssid,
+        string passphrase,
+        HotspotBandPreference bandPreference,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await StopAsync().ConfigureAwait(false);
+
+        TetheringWiFiBand[] bandOrder = BuildBandOrder(bandPreference);
+        IReadOnlyList<ConnectionProfile> profiles = OrderCandidateProfiles();
+        DirectBridgeFailure? lastFailure = null;
+        string activeBandLabel = "Auto";
+        bool tetherStarted = false;
+        string? bridgeInterfaceId = null;
+
+        foreach (ConnectionProfile profile in profiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            NetworkOperatorTetheringManager? mgr;
+            try
+            {
+                TetheringCapability cap = NetworkOperatorTetheringManager.GetTetheringCapabilityFromConnectionProfile(profile);
+                if (cap != TetheringCapability.Enabled)
+                {
+                    lastFailure ??= MapTetheringCapability(cap.ToString());
+                    continue;
+                }
+                mgr = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+            }
+            catch (Exception ex)
+            {
+                lastFailure ??= new DirectBridgeFailure(
+                    DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                    "Could not create hotspot manager",
+                    ex.Message,
+                    DirectBridgeFixAction.OpenMobileHotspotSettings,
+                    ex.ToString());
+                continue;
+            }
+
+            try
+            {
+                if (mgr.TetheringOperationalState == TetheringOperationalState.On)
+                {
+                    _ = await mgr.StopTetheringAsync().AsTask(cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(350, cancellationToken).ConfigureAwait(false);
+                }
+
+                // Prefer Windows 11 session-scoped AP config (never overwrites user's saved Mobile Hotspot SSID/PSK).
+                if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100) && IsSessionAccessPointConfigSupported())
+                {
+                    (bool ok, string bandLabel, DirectBridgeFailure? fail) =
+                        await TryStartWithSessionConfigAsync(mgr, ssid, passphrase, bandOrder, cancellationToken)
+                            .ConfigureAwait(false);
+                    if (ok)
+                    {
+                        _tetherManager = mgr;
+                        _startedTether = true;
+                        _restoreOriginalConfig = false;
+                        activeBandLabel = bandLabel;
+                        tetherStarted = true;
+                        bridgeInterfaceId = profile.NetworkAdapter?.NetworkAdapterId.ToString();
+                        break;
+                    }
+                    lastFailure = fail ?? lastFailure;
+                }
+
+                if (!tetherStarted)
+                {
+                    (bool ok, string bandLabel, DirectBridgeFailure? fail) =
+                        await TryStartWithLegacyConfigAsync(mgr, ssid, passphrase, bandOrder, cancellationToken)
+                            .ConfigureAwait(false);
+                    if (ok)
+                    {
+                        _tetherManager = mgr;
+                        _startedTether = true;
+                        activeBandLabel = bandLabel;
+                        tetherStarted = true;
+                        bridgeInterfaceId = profile.NetworkAdapter?.NetworkAdapterId.ToString();
+                        break;
+                    }
+                    lastFailure = fail ?? lastFailure;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastFailure = new DirectBridgeFailure(
+                    DirectBridgeFailureCode.Unknown,
+                    "Hotspot start error",
+                    ex.Message,
+                    DirectBridgeFixAction.OpenMobileHotspotSettings,
+                    ex.ToString());
+            }
+        }
+
+        // Fallback to in-process Wi-Fi Direct Legacy Access Point (2.4 GHz) unless user pinned 5 GHz only.
+        if (!tetherStarted && bandPreference != HotspotBandPreference.FiveGhzHighSpeed)
+        {
+            (bool wfdOk, DirectBridgeFailure? wfdFail) = await TryStartWifiDirectLegacyApAsync(ssid, passphrase, cancellationToken)
+                .ConfigureAwait(false);
+            if (wfdOk)
+            {
+                tetherStarted = true;
+                activeBandLabel = "2.4 GHz";
+            }
+            else
+            {
+                lastFailure ??= wfdFail;
+            }
+        }
+
+        if (!tetherStarted)
+        {
+            DirectBridgeFailure finalFailure = lastFailure ?? new DirectBridgeFailure(
+                DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                "Direct Bridge hotspot unavailable",
+                "Windows Mobile Hotspot and Wi-Fi Direct Access Point are unavailable on this adapter for the selected band.",
+                bandPreference == HotspotBandPreference.FiveGhzHighSpeed
+                    ? DirectBridgeFixAction.SwitchTo24Ghz
+                    : DirectBridgeFixAction.OpenMobileHotspotSettings,
+                $"Tried {profiles.Count} connection profile(s) with preference {bandPreference}.");
+            return new DesktopHotspotHostInfo(
+                Ssid: ssid,
+                Passphrase: passphrase,
+                Security: HotspotInvitationCodec.SecurityWpa2,
+                IsExternalSystemHotspot: false,
+                LocalIpAddress: null,
+                ActiveBand: "Auto",
+                FallbackReason: null,
+                BridgeInterfaceId: null,
+                Failure: finalFailure);
+        }
+
+        string? fallbackReason =
+            bandPreference == HotspotBandPreference.SmartAuto5GhzPriority &&
+            string.Equals(activeBandLabel, "2.4 GHz", StringComparison.OrdinalIgnoreCase)
+                ? "5 GHz hotspot unavailable offline; fell back to 2.4 GHz."
+                : null;
+
+        string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
+        return new DesktopHotspotHostInfo(
+            Ssid: ssid,
+            Passphrase: passphrase,
+            Security: HotspotInvitationCodec.SecurityWpa2,
+            IsExternalSystemHotspot: false,
+            LocalIpAddress: ip,
+            ActiveBand: activeBandLabel,
+            FallbackReason: fallbackReason,
+            BridgeInterfaceId: bridgeInterfaceId);
+    }
+
+    public async Task StopAsync()
+    {
+        List<WiFiDirectDevice> toDispose;
+        lock (_wfdLock)
+        {
+            toDispose = [.. _wfdDevices];
+            _wfdDevices.Clear();
+        }
+        foreach (WiFiDirectDevice dev in toDispose)
+        {
+            try { dev.Dispose(); } catch { }
+        }
+
+        WiFiDirectConnectionListener? listener = _listener;
+        _listener = null;
+        if (listener != null)
+        {
+            try { listener.ConnectionRequested -= OnWiFiDirectConnectionRequested; } catch { }
+        }
+
+        WiFiDirectAdvertisementPublisher? publisher = _publisher;
+        _publisher = null;
+        if (publisher != null)
+        {
+            try { publisher.Stop(); } catch { }
+        }
+
+        NetworkOperatorTetheringManager? mgr = _tetherManager;
+        bool started = _startedTether;
+        bool restore = _restoreOriginalConfig;
+        string? origSsid = _origSsid;
+        string? origPsk = _origPassphrase;
+        TetheringWiFiBand? origBand = _origBand;
+
+        _tetherManager = null;
+        _startedTether = false;
+        _restoreOriginalConfig = false;
+        _origSsid = null;
+        _origPassphrase = null;
+        _origBand = null;
+
+        if (started && mgr != null)
+        {
+            try
+            {
+                _ = await mgr.StopTetheringAsync().AsTask().ConfigureAwait(false);
+            }
+            catch { }
+
+            if (restore &&
+                !string.IsNullOrWhiteSpace(origSsid) &&
+                !string.IsNullOrEmpty(origPsk) &&
+                origPsk.Length >= 8)
+            {
+                try
+                {
+                    NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
+                    cfg.Ssid = origSsid;
+                    cfg.Passphrase = origPsk;
+                    if (origBand.HasValue) cfg.Band = origBand.Value;
+                    await mgr.ConfigureAccessPointAsync(cfg).AsTask().ConfigureAwait(false);
+                }
+                catch { }
+            }
+        }
+    }
+
+    public bool IsSixGigahertzSupported()
+    {
+        if (_sixGhzCache.HasValue) return _sixGhzCache.Value;
+        try
+        {
+            bool supported =
+                OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100) &&
+                IsSessionAccessPointConfigSupported() &&
+                ApiInformation.IsEnumNamedValuePresent(
+                    "Windows.Networking.NetworkOperators.TetheringWiFiBand",
+                    "SixGigahertz") &&
+                CheckSixGigahertzSupportedCore();
+            _sixGhzCache = supported;
+            return supported;
+        }
+        catch
+        {
+            _sixGhzCache = false;
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows10.0.26100.0")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool CheckSixGigahertzSupportedCore()
+    {
+        var cfg = new NetworkOperatorTetheringSessionAccessPointConfiguration();
+        return cfg.IsBandSupported(TetheringWiFiBand.SixGigahertz);
+    }
+
+    private static bool CheckFiveGigahertzSupportedSafe(ConnectionProfile profile)
+    {
+        try
+        {
+            NetworkOperatorTetheringManager mgr = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+            NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
+            return cfg.IsBandSupported(TetheringWiFiBand.FiveGigahertz);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsSessionAccessPointConfigSupported()
+    {
+        try
+        {
+            return ApiInformation.IsTypePresent(
+                "Windows.Networking.NetworkOperators.NetworkOperatorTetheringSessionAccessPointConfiguration");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows10.0.26100.0")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<(bool Ok, string BandLabel, DirectBridgeFailure? Failure)> TryStartWithSessionConfigAsync(
+        NetworkOperatorTetheringManager mgr,
+        string ssid,
+        string passphrase,
+        TetheringWiFiBand[] bandOrder,
+        CancellationToken cancellationToken)
+    {
+        bool hasPerfPriority = ApiInformation.IsTypePresent(
+            "Windows.Networking.NetworkOperators.TetheringWiFiPerformancePriority");
+        DirectBridgeFailure? lastFail = null;
+
+        foreach (TetheringWiFiBand band in bandOrder)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var sessionCfg = new NetworkOperatorTetheringSessionAccessPointConfiguration();
+                if (!sessionCfg.IsBandSupported(band)) continue;
+
+                sessionCfg.Ssid = ssid;
+                sessionCfg.Passphrase = passphrase;
+                sessionCfg.Band = band;
+                if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100) && hasPerfPriority)
+                {
+                    TryApplyPerformancePriority(sessionCfg);
+                }
+
+                NetworkOperatorTetheringOperationResult result = await mgr
+                    .StartTetheringAsync(sessionCfg)
+                    .AsTask(cancellationToken)
+                    .ConfigureAwait(false);
+                if (result.Status == TetheringOperationStatus.Success)
+                {
+                    return (true, FormatBandLabel(band), null);
+                }
+
+                lastFail = MapTetheringOperationResult(result.Status.ToString(), result.AdditionalErrorMessage);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastFail = new DirectBridgeFailure(
+                    DirectBridgeFailureCode.Unknown,
+                    "Could not start hotspot session",
+                    ex.Message,
+                    DirectBridgeFixAction.OpenMobileHotspotSettings,
+                    ex.ToString());
+            }
+        }
+
+        return (false, "Auto", lastFail);
+    }
+
+    [SupportedOSPlatform("windows10.0.26100.0")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void TryApplyPerformancePriority(NetworkOperatorTetheringSessionAccessPointConfiguration cfg)
+    {
+        try
+        {
+            cfg.PerformancePriority = TetheringWiFiPerformancePriority.TetheringOverStation;
+        }
+        catch { }
+    }
+
+    private async Task<(bool Ok, string BandLabel, DirectBridgeFailure? Failure)> TryStartWithLegacyConfigAsync(
+        NetworkOperatorTetheringManager mgr,
+        string ssid,
+        string passphrase,
+        TetheringWiFiBand[] bandOrder,
+        CancellationToken cancellationToken)
+    {
+        NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
+        string? prevSsid = cfg.Ssid;
+        string? prevPsk = cfg.Passphrase;
+        TetheringWiFiBand prevBand = cfg.Band;
+        DirectBridgeFailure? lastFail = null;
+
+        foreach (TetheringWiFiBand band in bandOrder)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (!cfg.IsBandSupported(band)) continue;
+                cfg.Ssid = ssid;
+                cfg.Passphrase = passphrase;
+                cfg.Band = band;
+                await mgr.ConfigureAccessPointAsync(cfg).AsTask(cancellationToken).ConfigureAwait(false);
+
+                NetworkOperatorTetheringOperationResult res = await mgr
+                    .StartTetheringAsync()
+                    .AsTask(cancellationToken)
+                    .ConfigureAwait(false);
+                if (res.Status == TetheringOperationStatus.Success)
+                {
+                    _restoreOriginalConfig = true;
+                    _origSsid = prevSsid;
+                    _origPassphrase = prevPsk;
+                    _origBand = prevBand;
+                    return (true, FormatBandLabel(band), null);
+                }
+
+                lastFail = MapTetheringOperationResult(res.Status.ToString(), res.AdditionalErrorMessage);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastFail = new DirectBridgeFailure(
+                    DirectBridgeFailureCode.Unknown,
+                    "Could not configure hotspot",
+                    ex.Message,
+                    DirectBridgeFixAction.OpenMobileHotspotSettings,
+                    ex.ToString());
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(prevSsid) &&
+            !string.IsNullOrEmpty(prevPsk) &&
+            prevPsk.Length >= 8)
+        {
+            try
+            {
+                cfg.Ssid = prevSsid;
+                cfg.Passphrase = prevPsk;
+                cfg.Band = prevBand;
+                await mgr.ConfigureAccessPointAsync(cfg).AsTask().ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        return (false, "Auto", lastFail);
+    }
+
+    private async Task<(bool Ok, DirectBridgeFailure? Failure)> TryStartWifiDirectLegacyApAsync(
+        string ssid,
+        string passphrase,
+        CancellationToken cancellationToken)
+    {
+        WiFiDirectAdvertisementPublisher? publisher = null;
+        WiFiDirectConnectionListener? listener = null;
+        try
+        {
+            publisher = new WiFiDirectAdvertisementPublisher();
+            listener = new WiFiDirectConnectionListener();
+            listener.ConnectionRequested += OnWiFiDirectConnectionRequested;
+
+            publisher.Advertisement.IsAutonomousGroupOwnerEnabled = true;
+            publisher.Advertisement.ListenStateDiscoverability = WiFiDirectAdvertisementListenStateDiscoverability.Normal;
+            publisher.Advertisement.LegacySettings.IsEnabled = true;
+            publisher.Advertisement.LegacySettings.Ssid = ssid;
+            publisher.Advertisement.LegacySettings.Passphrase = new PasswordCredential { Password = passphrase };
+            publisher.Start();
+
+            await Task.Delay(350, cancellationToken).ConfigureAwait(false);
+            if (publisher.Status != WiFiDirectAdvertisementPublisherStatus.Aborted)
+            {
+                _publisher = publisher;
+                _listener = listener;
+                return (true, null);
+            }
+
+            listener.ConnectionRequested -= OnWiFiDirectConnectionRequested;
+            try { publisher.Stop(); } catch { }
+            return (false, new DirectBridgeFailure(
+                DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                "Wi-Fi Direct Access Point aborted",
+                "This Wi-Fi driver aborted starting a Wi-Fi Direct legacy hotspot.",
+                DirectBridgeFixAction.OpenMobileHotspotSettings,
+                $"WiFiDirectAdvertisementPublisher.Status={publisher.Status}"));
+        }
+        catch (OperationCanceledException)
+        {
+            if (listener != null)
+            {
+                try { listener.ConnectionRequested -= OnWiFiDirectConnectionRequested; } catch { }
+            }
+            if (publisher != null)
+            {
+                try { publisher.Stop(); } catch { }
+            }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (listener != null)
+            {
+                try { listener.ConnectionRequested -= OnWiFiDirectConnectionRequested; } catch { }
+            }
+            if (publisher != null)
+            {
+                try { publisher.Stop(); } catch { }
+            }
+            return (false, new DirectBridgeFailure(
+                DirectBridgeFailureCode.HotspotUnsupportedByHardware,
+                "Wi-Fi Direct Access Point unavailable",
+                ex.Message,
+                DirectBridgeFixAction.OpenMobileHotspotSettings,
+                ex.ToString()));
+        }
+    }
+
+    private void OnWiFiDirectConnectionRequested(
+        WiFiDirectConnectionListener sender,
+        WiFiDirectConnectionRequestedEventArgs args)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                WiFiDirectConnectionRequest? req = args.GetConnectionRequest();
+                if (req == null) return;
+                WiFiDirectDevice? dev = await WiFiDirectDevice
+                    .FromIdAsync(req.DeviceInformation.Id)
+                    .AsTask()
+                    .ConfigureAwait(false);
+                if (dev == null) return;
+                lock (_wfdLock)
+                {
+                    if (_disposed || _publisher == null)
+                    {
+                        dev.Dispose();
+                        return;
+                    }
+                    _wfdDevices.Add(dev);
+                }
+            }
+            catch { }
+        });
+    }
+
+    private static IReadOnlyList<ConnectionProfile> OrderCandidateProfiles()
+    {
+        var candidates = new List<ConnectionProfile>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<ConnectionProfile> all = NetworkInformation.GetConnectionProfiles();
+        NetworkConnectivityLevel[] order =
+        [
+            NetworkConnectivityLevel.InternetAccess,
+            NetworkConnectivityLevel.LocalAccess,
+            NetworkConnectivityLevel.ConstrainedInternetAccess,
+            NetworkConnectivityLevel.None
+        ];
+
+        foreach (NetworkConnectivityLevel target in order)
+        {
+            foreach (ConnectionProfile profile in all)
+            {
+                NetworkConnectivityLevel lvl;
+                try { lvl = profile.GetNetworkConnectivityLevel(); }
+                catch { continue; }
+                if (lvl != target) continue;
+                string key = profile.NetworkAdapter != null
+                    ? profile.NetworkAdapter.NetworkAdapterId.ToString()
+                    : profile.ProfileName;
+                if (seen.Add(key))
+                {
+                    candidates.Add(profile);
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private static TetheringWiFiBand[] BuildBandOrder(HotspotBandPreference pref) => pref switch
+    {
+        HotspotBandPreference.FiveGhzHighSpeed => [TetheringWiFiBand.FiveGigahertz],
+        HotspotBandPreference.TwoPointFourGhzLongRange => [TetheringWiFiBand.TwoPointFourGigahertz],
+        HotspotBandPreference.SixGhzUltra =>
+            OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100) &&
+            ApiInformation.IsEnumNamedValuePresent("Windows.Networking.NetworkOperators.TetheringWiFiBand", "SixGigahertz")
+                ? BuildSixGhzBandOrder()
+                : [TetheringWiFiBand.FiveGigahertz, TetheringWiFiBand.Auto],
+        _ => [TetheringWiFiBand.FiveGigahertz, TetheringWiFiBand.Auto, TetheringWiFiBand.TwoPointFourGigahertz]
+    };
+
+    [SupportedOSPlatform("windows10.0.26100.0")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static TetheringWiFiBand[] BuildSixGhzBandOrder() =>
+        [TetheringWiFiBand.SixGigahertz, TetheringWiFiBand.FiveGigahertz, TetheringWiFiBand.Auto];
+
+    private static string FormatBandLabel(TetheringWiFiBand band) => band.ToString() switch
+    {
+        nameof(TetheringWiFiBand.FiveGigahertz) => "5 GHz",
+        nameof(TetheringWiFiBand.TwoPointFourGigahertz) => "2.4 GHz",
+        "SixGigahertz" => "6 GHz",
+        _ => "Auto"
+    };
+
+    private static async Task<string?> WaitForHotspotIpAsync(CancellationToken cancellationToken)
+    {
+        long deadline = Environment.TickCount64 + 8_000;
+        while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
+        {
+            string? ip = WindowsHotspotService.FindActiveWindowsHotspotIp();
+            if (ip != null) return ip;
+            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+        }
+        return null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { StopAsync().GetAwaiter().GetResult(); } catch { }
+    }
+}

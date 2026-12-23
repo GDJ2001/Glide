@@ -89,6 +89,11 @@ Section "un.Uninstall"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${PRODUCT_REGKEY}"
 
+  ; Best-effort cleanup of any Direct Bridge firewall rules added via in-app repair.
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (TCP)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (UDP Beacon)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (UDP mDNS)"'
+
   ; Delete only known installer-owned files. Do not recursively delete $INSTDIR: users may
   ; have placed unrelated files there after installation.
   Delete "$INSTDIR\Glide.exe"

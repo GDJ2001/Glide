@@ -48,7 +48,11 @@ for rid in "$@"; do
   mkdir -p "$gui" "$daemon" "$root/usr/lib/glide/desktop" \
     "$root/usr/lib/glide/daemon" "$root/usr/bin" \
     "$root/usr/share/applications" \
-    "$root/usr/lib/systemd/user" "$root/DEBIAN"
+    "$root/usr/lib/systemd/user" \
+    "$root/usr/lib/firewalld/services" \
+    "$root/usr/share/glide" \
+    "$root/etc/ufw/applications.d" \
+    "$root/DEBIAN"
 
   dotnet publish "$repo/desktop/linux/Glide.Linux.UI/Glide.Linux.UI.csproj" \
     -c Release -r "$rid" --self-contained true \
@@ -72,6 +76,12 @@ for rid in "$@"; do
     "$root/usr/share/applications/glide-desktop.desktop"
   install -m 0644 "$repo/desktop/linux/glide.service" \
     "$root/usr/lib/systemd/user/glide.service"
+  install -m 0644 "$repo/desktop/linux/firewall/glide.xml" \
+    "$root/usr/lib/firewalld/services/glide.xml"
+  install -m 0644 "$repo/desktop/linux/firewall/glide-ufw" \
+    "$root/usr/share/glide/ufw-glide"
+  install -m 0644 "$repo/desktop/linux/firewall/glide-ufw" \
+    "$root/etc/ufw/applications.d/glide"
   for size in 16 32 64 128 256 512; do
     mkdir -p "$root/usr/share/icons/hicolor/${size}x${size}/apps"
     install -m 0644 "$repo/assets/platforms/desktop/glide-${size}.png" \
@@ -101,9 +111,55 @@ Architecture: $deb_arch
 Maintainer: Glide Developers
 Installed-Size: $installed_kb
 Depends: ca-certificates, libc6, libgcc-s1, libgssapi-krb5-2, $deb_icu, libssl3t64, libstdc++6, tzdata, zlib1g, libx11-6, libice6, libsm6, libfontconfig1, xdg-utils
+Recommends: network-manager, polkitd | policykit-1
 Description: Glide native local file sharing
  Offline authenticated file transfers with a desktop GUI and optional daemon.
 EOF
+
+  printf '%s\n' '/etc/ufw/applications.d/glide' > "$root/DEBIAN/conffiles"
+
+  cat > "$root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --reload >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=42424/tcp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=45848/udp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=5353/udp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+  ufw allow Glide >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+  chmod 0755 "$root/DEBIAN/postinst"
+
+  cat > "$root/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --zone=nm-shared --remove-port=42424/tcp --permanent >/dev/null 2>&1 || true
+    firewall-cmd --zone=nm-shared --remove-port=45848/udp --permanent >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+fi
+exit 0
+EOF
+  chmod 0755 "$root/DEBIAN/postrm"
 
   portable="$out/glide-${version}-${rid}.tar.gz"
   deb="$out/glide_${version}_${deb_arch}.deb"
@@ -142,6 +198,41 @@ cp -a "$root/usr" %{buildroot}/
 /usr/share/applications/glide-desktop.desktop
 /usr/share/icons/hicolor/*/apps/dev.glide.app.png
 /usr/lib/systemd/user/glide.service
+/usr/lib/firewalld/services/glide.xml
+/usr/share/glide/ufw-glide
+
+%post
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --reload >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=42424/tcp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=45848/udp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --zone=nm-shared --add-port=5353/udp --permanent >/dev/null 2>&1 || true
+  firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+  ufw allow Glide >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+
+%postun
+if [ "\$1" -eq 0 ]; then
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --zone=nm-shared --remove-port=42424/tcp --permanent >/dev/null 2>&1 || true
+    firewall-cmd --zone=nm-shared --remove-port=45848/udp --permanent >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+fi
 EOF
   rpmbuild -bb --define "_topdir $rpm_top" --target "$rpm_arch" "$spec"
   cp "$rpm_top/RPMS/$rpm_arch/glide-${version}-1.${rpm_arch}.rpm" "$rpm"
@@ -168,6 +259,8 @@ EOF
     grep -Fq 'Icon=/usr/share/icons/hicolor/128x128/apps/dev.glide.app.png' \
       "$extracted/usr/share/applications/glide-desktop.desktop"
     test -s "$extracted/usr/share/icons/hicolor/128x128/apps/dev.glide.app.png"
+    test -s "$extracted/usr/lib/firewalld/services/glide.xml"
+    test -s "$extracted/usr/share/glide/ufw-glide"
   done
 
   # The installer's embedded payload must match the portable archive, and the
@@ -177,6 +270,8 @@ EOF
   "$installer" --extract "$installer_extract" >/dev/null
   cmp "$gui/Glide.Linux.UI" "$installer_extract/usr/lib/glide/desktop/Glide.Linux.UI"
   cmp "$daemon/Glide.App" "$installer_extract/usr/lib/glide/daemon/Glide.App"
+  test -s "$installer_extract/usr/lib/firewalld/services/glide.xml"
+  test -s "$installer_extract/usr/share/glide/ufw-glide"
   bash "$repo/tools/test-linux-installer.sh" "$installer"
 
   for artifact in "$portable" "$deb" "$rpm" "$installer"; do test -s "$artifact"; done
