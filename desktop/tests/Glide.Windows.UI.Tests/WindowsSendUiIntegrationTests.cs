@@ -106,6 +106,16 @@ public sealed class WindowsSendUiIntegrationTests
                 window.UpdateLayout();
                 var receiveButton = Assert.IsType<Button>(window.FindName("ReceiveControlButton"));
                 var receivePage = Assert.IsType<ScrollViewer>(window.FindName("ReceivePage"));
+                var pairDevicesPage = Assert.IsType<ScrollViewer>(window.FindName("PairDevicesPage"));
+                var directBridgeCard = Assert.IsType<Border>(window.FindName("DirectBridgeCard"));
+                Assert.Contains(directBridgeCard, Descendants(pairDevicesPage));
+                Assert.DoesNotContain(directBridgeCard, Descendants(receivePage));
+                Assert.NotNull(window.FindName("SendDirectBridgeShortcutButton"));
+                Assert.NotNull(window.FindName("ReceiveDirectBridgeShortcutButton"));
+                viewModel.OpenDirectBridgeCommand.Execute(null);
+                Assert.Equal("Pair devices", viewModel.CurrentTab);
+                viewModel.CurrentTab = "Receive";
+                window.UpdateLayout();
                 Assert.True(receiveButton.ActualWidth <= receivePage.ViewportWidth);
                 Button showQr = Assert.IsType<Button>(window.FindName("ReceiveShowQrButton"));
                 Button copyLink = Assert.IsType<Button>(window.FindName("ReceiveCopyLinkButton"));

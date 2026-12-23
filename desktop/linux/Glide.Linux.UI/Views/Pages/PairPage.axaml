@@ -3,6 +3,29 @@
              xmlns:vm="using:Glide.Linux.UI.ViewModels"
              x:Class="Glide.Linux.UI.Views.Pages.PairPage"
              x:DataType="vm:LinuxMainViewModel">
+  <UserControl.Styles>
+    <Style Selector="Border.bridge-step">
+      <Setter Property="Background" Value="{DynamicResource SurfaceRaisedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtleBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="Margin" Value="0,0,6,6" />
+    </Style>
+    <Style Selector="Border.bridge-step.active">
+      <Setter Property="Background" Value="{DynamicResource SurfaceActiveBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentPrimaryBrush}" />
+    </Style>
+    <Style Selector="TextBlock.bridge-step-text">
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.bridge-step-text.highlighted">
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+    </Style>
+  </UserControl.Styles>
+
   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <StackPanel Spacing="16" Margin="0,0,8,0">
       <StackPanel Spacing="4">
@@ -23,11 +46,7 @@
             <Button Content="Enter pairing link" Command="{Binding ShowPairLinkCommand}"
                     Classes="secondary" Margin="0,0,8,8" />
             <Button Content="Pair by address" Command="{Binding ShowPairAddressCommand}"
-                    Classes="secondary" Margin="0,0,8,8" />
-            <Button x:Name="PairFindHotspotButton" Content="Direct Bridge"
-                    Command="{Binding OpenHotspotDiscoveryCommand}"
-                    Classes="secondary" Margin="0,0,0,8"
-                    AutomationProperties.Name="Join nearby Glide Direct Bridge" />
+                    Classes="secondary" Margin="0,0,0,8" />
           </WrapPanel>
 
           <StackPanel Spacing="10" IsVisible="{Binding IsPairDiscovery}">
@@ -155,6 +174,217 @@
             </Expander>
           </StackPanel>
 
+        </StackPanel>
+      </Border>
+
+      <Border x:Name="DirectBridgeCard" Classes="card">
+        <StackPanel Spacing="12">
+          <StackPanel Spacing="4">
+            <TextBlock Text="Direct bridge (no router)" Classes="h3" />
+            <TextBlock Text="{Binding DirectBridgeStatusText}" Classes="secondary" TextWrapping="Wrap"
+                       IsVisible="{Binding !IsDirectBridgeConnectedBarVisible}" />
+          </StackPanel>
+
+          <ItemsControl ItemsSource="{Binding DirectBridgeSteps}" IsVisible="{Binding IsDirectBridgeStepsVisible}"
+                        AutomationProperties.Name="Direct Bridge progress steps">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <WrapPanel />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:LinuxBridgeStepViewModel">
+                <Border Classes="bridge-step" Classes.active="{Binding IsActive}">
+                  <StackPanel Orientation="Horizontal" Spacing="5">
+                    <TextBlock Text="{Binding MarkerText}" Classes="bridge-step-text"
+                               Classes.highlighted="{Binding !IsPending}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding Label}" Classes="bridge-step-text"
+                               Classes.highlighted="{Binding !IsPending}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <Border Classes="trusted-peer-row" IsVisible="{Binding HasDirectBridgeFailure}"
+                  AutomationProperties.Name="Direct Bridge fix-it card">
+            <StackPanel Spacing="6">
+              <TextBlock Text="{Binding DirectBridgeFailureTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding DirectBridgeFailureExplanation}" Classes="secondary" TextWrapping="Wrap" />
+              <WrapPanel>
+                <Button Content="{Binding DirectBridgeFixButtonText}" Command="{Binding ExecuteDirectBridgeFixCommand}"
+                        Classes="primary" IsVisible="{Binding HasDirectBridgeFixAction}" Margin="0,0,8,0" />
+                <Button x:Name="CopyBridgeDiagnosticsButton" Content="Copy diagnostics" Classes="secondary" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <WrapPanel IsVisible="{Binding IsDirectBridgeIdleActionsVisible}">
+            <Button x:Name="FindHotspotsButton" Content="Join bridge"
+                    Command="{Binding JoinDirectBridgeCommand}"
+                    Classes="primary" Margin="0,0,8,8"
+                    AutomationProperties.Name="Join nearby Glide Direct Bridge without password" />
+            <Button x:Name="TogglePcHotspotButton" Content="{Binding DirectBridgeHostButtonText}"
+                    Command="{Binding ToggleDirectBridgeHostCommand}"
+                    Classes="secondary" Margin="0,0,8,8"
+                    AutomationProperties.Name="Toggle offline PC Wi-Fi hotspot" />
+          </WrapPanel>
+
+          <WrapPanel IsVisible="{Binding IsDirectBridgeCancelVisible}">
+            <Button Content="Cancel" Command="{Binding DisconnectDirectBridgeCommand}" Classes="secondary" />
+          </WrapPanel>
+
+          <Border Classes="trusted-peer-row" IsVisible="{Binding IsDirectBridgeConnectedBarVisible}"
+                  AutomationProperties.Name="Direct Bridge active connection summary">
+            <StackPanel Spacing="10">
+              <StackPanel Spacing="2">
+                <TextBlock Text="{Binding DirectBridgeConnectedTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding DirectBridgeConnectedMetaText}" Classes="muted" TextWrapping="Wrap" />
+              </StackPanel>
+              <WrapPanel>
+                <Button Content="Show 6-digit pair code" Command="{Binding StartBridgePairReadyCommand}"
+                        Classes="secondary" Margin="0,0,8,4"
+                        IsVisible="{Binding IsDirectBridgeHosting}" />
+                <Button Content="Stop bridge" Command="{Binding ToggleDirectBridgeHostCommand}"
+                        Classes="secondary" Margin="0,0,8,4"
+                        IsVisible="{Binding IsDirectBridgeHosting}" />
+                <Button Content="Disconnect" Command="{Binding DisconnectDirectBridgeCommand}"
+                        Classes="secondary" Margin="0,0,8,4"
+                        IsVisible="{Binding IsDirectBridgeClientConnected}" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <StackPanel Spacing="8" IsVisible="{Binding HasDirectBridgeCandidates}">
+            <TextBlock Text="Choose a nearby Glide laptop" FontWeight="SemiBold" />
+            <ItemsControl ItemsSource="{Binding DirectBridgeCandidates}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxDirectBridgeCandidateViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding HostDisplayName}" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding DetailsText}" Classes="muted" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding ActionText}" Classes="primary"
+                              Command="{Binding $parent[ItemsControl].DataContext.ConnectDirectBridgeCandidateCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <StackPanel Spacing="8" IsVisible="{Binding HasConnectedOrHostedHotspot}">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0" Text="Devices on this bridge" FontWeight="SemiBold" VerticalAlignment="Center" />
+              <Button Grid.Column="1" Content="Refresh" Command="{Binding RefreshHotspotPeersCommand}"
+                      Classes="secondary" MinHeight="34" Padding="12,6" />
+            </Grid>
+            <TextBlock Text="No Glide devices detected on this bridge yet. Open Glide on the other laptop and click Refresh."
+                       Classes="secondary" TextWrapping="Wrap" IsVisible="{Binding HasNoHotspotPeers}" />
+            <ItemsControl ItemsSource="{Binding HotspotPeers}" IsVisible="{Binding HasHotspotPeers}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxHotspotPeerRowViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding SubtitleText}" Classes="muted" TextWrapping="Wrap" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding ActionText}" Classes="primary"
+                              Command="{Binding $parent[ItemsControl].DataContext.ConnectHotspotPeerCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <Expander Header="Options &amp; phone hotspot" IsExpanded="False" HorizontalAlignment="Stretch">
+            <StackPanel Spacing="10" Margin="0,10,0,0">
+              <WrapPanel>
+                <TextBlock Text="Wi-Fi band:" Classes="secondary" VerticalAlignment="Center" Margin="0,0,8,4" />
+                <ComboBox x:Name="BridgeBandModeComboBox"
+                          ItemsSource="{Binding BridgeBandOptions}"
+                          SelectedItem="{Binding SelectedBridgeBandOption}"
+                          MinWidth="210" Margin="0,0,8,4"
+                          AutomationProperties.Name="Direct Bridge Wi-Fi band mode" />
+              </WrapPanel>
+
+              <StackPanel Spacing="6" IsVisible="{Binding HasPcHotspotCredentials}">
+                <WrapPanel>
+                  <Button x:Name="CopyHotspotLinkButton" Content="Copy hotspot link" Classes="secondary"
+                          Margin="0,0,10,4" IsVisible="{Binding IsPcHotspotActive}" />
+                  <CheckBox Content="Show manual Wi-Fi details" IsChecked="{Binding ShowHostManualCredentials}"
+                            VerticalAlignment="Center" />
+                </WrapPanel>
+                <StackPanel Spacing="4" IsVisible="{Binding ShowHostManualCredentials}">
+                  <TextBlock Text="{Binding PcHotspotSsid, StringFormat='{}Wi-Fi Network: {0}'}" FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding PcHotspotPassphrase, StringFormat='{}Password: {0}'}"
+                             FontFamily="{DynamicResource FontFamilyMonospace}" FontWeight="SemiBold" />
+                </StackPanel>
+              </StackPanel>
+
+              <CheckBox Content="Connect to a phone or custom Wi-Fi hotspot"
+                        IsChecked="{Binding ShowManualHotspotFallback}" />
+
+              <StackPanel Spacing="8" IsVisible="{Binding ShowManualHotspotFallback}">
+                <WrapPanel>
+                  <Button Content="Scan Wi-Fi hotspots" Command="{Binding ScanHotspotsCommand}"
+                          Classes="secondary" Margin="0,0,12,4" />
+                  <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}"
+                            VerticalAlignment="Center" Margin="0,0,0,4" />
+                </WrapPanel>
+                <TextBlock Text="{Binding HotspotDiscoveryStatusText}" Classes="secondary" TextWrapping="Wrap" />
+
+                <Border Classes="trusted-peer-row" IsVisible="{Binding IsHotspotPassphrasePromptVisible}">
+                  <StackPanel Spacing="8">
+                    <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='{}Enter password for {0}'}"
+                               FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBox x:Name="HotspotPassphraseInput" Text="{Binding HotspotJoinPassphrase}"
+                             PlaceholderText="Enter hotspot password"
+                             AutomationProperties.Name="Hotspot Wi-Fi password" />
+                    <WrapPanel>
+                      <Button Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}"
+                              Classes="primary" Margin="0,0,8,0" />
+                      <Button Content="Cancel" Command="{Binding CancelJoinHotspotCommand}"
+                              Classes="secondary" />
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+
+                <ItemsControl ItemsSource="{Binding VisibleHotspots}" IsVisible="{Binding HasVisibleHotspots}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LinuxDiscoveredHotspotViewModel">
+                      <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <WrapPanel>
+                              <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                              <TextBlock Text="{Binding BadgeText}" Classes="muted"
+                                         FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
+                              <TextBlock Text="{Binding StatusTag}" Classes="muted" VerticalAlignment="Center"
+                                         IsVisible="{Binding HasStatusTag}" />
+                            </WrapPanel>
+                            <TextBlock Text="{Binding DetailsText}" Classes="muted" TextWrapping="Wrap" />
+                          </StackPanel>
+                          <Button Grid.Column="1" Content="{Binding ActionText}" Classes="secondary"
+                                  Command="{Binding $parent[ItemsControl].DataContext.SelectHotspotToJoinCommand}"
+                                  CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </StackPanel>
+          </Expander>
         </StackPanel>
       </Border>
 

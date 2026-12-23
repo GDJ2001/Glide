@@ -218,6 +218,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     public RelayCommand ToggleManualHotspotFallbackCommand { get; }
     public RelayCommand ExecuteDirectBridgeFixCommand { get; }
     public RelayCommand CopyDirectBridgeDiagnosticsCommand { get; }
+    public RelayCommand OpenDirectBridgeCommand { get; }
+    public RelayCommand SelectBridgedTrustedPeerCommand { get; }
 
     public ObservableCollection<DiscoveredHotspotViewModel> VisibleHotspots { get; } = [];
     public ObservableCollection<HotspotPeerRowViewModel> HotspotPeers { get; } = [];
@@ -302,9 +304,69 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     public bool IsDirectBridgeHosting => _directBridgeSnapshot.IsHosting;
     public bool IsDirectBridgeBusy => _directBridgeSnapshot.IsBusy || IsPcHotspotBusy;
     public bool IsDirectBridgeActive => _directBridgeSnapshot.IsActive;
+    public bool IsDirectBridgeIdleActionsVisible => !IsDirectBridgeActive && !IsDirectBridgeBusy;
+    public bool IsDirectBridgeCancelVisible => IsDirectBridgeBusy && !IsDirectBridgeActive;
+    public bool IsDirectBridgeConnectedBarVisible => IsDirectBridgeActive;
     public bool IsDirectBridgeClientConnected => _directBridgeSnapshot.IsActive && !_directBridgeSnapshot.IsHosting;
     public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
     public bool HasDirectBridgeSteps => DirectBridgeSteps.Count > 0;
+    public bool IsDirectBridgeStepsVisible => HasDirectBridgeSteps && _directBridgeSnapshot.Phase != DirectBridgePhase.Bridged;
+    public string DirectBridgeConnectedTitle
+    {
+        get
+        {
+            if (_directBridgeSnapshot.Phase == DirectBridgePhase.Bridged && _directBridgeSnapshot.BridgedPeers.Count > 0)
+            {
+                return $"Connected to {_directBridgeSnapshot.BridgedPeers[0].DeviceName}";
+            }
+            if (IsDirectBridgeHosting)
+            {
+                return "Hosting Direct Bridge";
+            }
+            if (!string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
+            {
+                return $"Connected to {_directBridgeSnapshot.ActiveHostDisplayName}";
+            }
+            return "Direct Bridge active";
+        }
+    }
+    public string DirectBridgeConnectedMetaText
+    {
+        get
+        {
+            var parts = new List<string>(3);
+            string? band = !string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveBand) &&
+                           !string.Equals(_directBridgeSnapshot.ActiveBand, "Auto", StringComparison.OrdinalIgnoreCase)
+                ? _directBridgeSnapshot.ActiveBand
+                : _directBridgeSnapshot.ActiveLinkScore?.BandSummaryLabel;
+            if (!string.IsNullOrWhiteSpace(band))
+            {
+                parts.Add(band);
+            }
+
+            string? ip = _directBridgeSnapshot.Phase == DirectBridgePhase.Bridged && _directBridgeSnapshot.BridgedPeers.Count > 0
+                ? _directBridgeSnapshot.BridgedPeers[0].Host
+                : _directBridgeSnapshot.ActiveLocalIp;
+            if (!string.IsNullOrWhiteSpace(ip))
+            {
+                parts.Add(ip);
+            }
+
+            if (_directBridgeSnapshot.ActiveLinkScore is { EstimatedGoodputMbps: > 0 } score)
+            {
+                parts.Add($"~{Math.Round(score.EstimatedGoodputMbps)} Mbps");
+            }
+
+            return parts.Count > 0 ? string.Join(" · ", parts) : DirectBridgeStatusText;
+        }
+    }
+    public bool HasBridgedTrustedSendShortcut => IsDirectBridgeActive && FindPrimaryBridgedTrustedPeer() is not null;
+    public string PrimaryBridgedTrustedPeerName => FindPrimaryBridgedTrustedPeer()?.DisplayName ?? string.Empty;
+    public bool IsPrimaryBridgedTrustedPeerSelected =>
+        FindPrimaryBridgedTrustedPeer() is { } p &&
+        _selectedTrustedDevice?.FingerprintHex == p.FingerprintHex &&
+        SendMethod == SendMethodChoice.Trusted;
+    public string PrimaryBridgedTrustedPeerActionText => IsPrimaryBridgedTrustedPeerSelected ? "Selected" : "Select";
     public bool HasDirectBridgeFailure => _directBridgeSnapshot.Failure is not null;
     public string DirectBridgeFailureTitle => _directBridgeSnapshot.Failure?.Title ?? string.Empty;
     public string DirectBridgeFailureExplanation => _directBridgeSnapshot.Failure?.Explanation ?? string.Empty;
@@ -320,7 +382,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         _ => "Retry"
     };
     public string DirectBridgeStatusText => _directBridgeSnapshot.StatusMessage;
-    public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop Direct Bridge" : "Host Direct Bridge";
+    public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop bridge" : "Host bridge";
 
     public bool ShowAllWifiHotspots
     {
@@ -402,6 +464,9 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         {
             if (SetProperty(ref _isPcHotspotBusy, value))
             {
+                OnPropertyChanged(nameof(IsDirectBridgeBusy));
+                OnPropertyChanged(nameof(IsDirectBridgeIdleActionsVisible));
+                OnPropertyChanged(nameof(IsDirectBridgeCancelVisible));
                 CommandManager.InvalidateRequerySuggested();
             }
         }
@@ -624,14 +689,17 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             IsHotspotDiscoveryExpanded = true;
             _ = ScanHotspotsSafelyAsync();
         }, () => !IsHotspotScanning && !IsHotspotJoining);
-        OpenHotspotDiscoveryCommand = new RelayCommand(() =>
+        OpenDirectBridgeCommand = new RelayCommand(() => CurrentTab = "Pair devices");
+        SelectBridgedTrustedPeerCommand = new RelayCommand(() =>
         {
-            CurrentTab = "Receive";
-            if (!IsDirectBridgeHosting && !IsDirectBridgeBusy)
-            {
-                _ = JoinDirectBridgeSafelyAsync();
-            }
+            TrustedDeviceViewModel? trusted = FindPrimaryBridgedTrustedPeer();
+            if (trusted is null) return;
+            SelectTrustedDeviceCommand?.Execute(trusted);
+            StatusMessage = SelectedFiles.Count > 0
+                ? $"{trusted.DisplayName} selected on this bridge ({SelectedFiles.Count} file(s) ready). Click Send."
+                : $"{trusted.DisplayName} selected on this bridge. Add files to send.";
         });
+        OpenHotspotDiscoveryCommand = new RelayCommand(() => CurrentTab = "Pair devices");
         SelectHotspotToJoinCommand = new RelayCommand(param =>
         {
             if (param is not DiscoveredHotspotViewModel row || IsHotspotScanning || IsHotspotJoining) return;
@@ -1450,6 +1518,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(SelectedSendMethodText));
         OnPropertyChanged(nameof(HasSelectedSendMethodText));
         OnPropertyChanged(nameof(SendActionText));
+        OnPropertyChanged(nameof(IsPrimaryBridgedTrustedPeerSelected));
+        OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerActionText));
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -3201,7 +3271,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(IsDirectBridgeHosting));
         OnPropertyChanged(nameof(IsDirectBridgeBusy));
         OnPropertyChanged(nameof(IsDirectBridgeActive));
+        OnPropertyChanged(nameof(IsDirectBridgeIdleActionsVisible));
+        OnPropertyChanged(nameof(IsDirectBridgeCancelVisible));
+        OnPropertyChanged(nameof(IsDirectBridgeConnectedBarVisible));
         OnPropertyChanged(nameof(IsDirectBridgeClientConnected));
+        OnPropertyChanged(nameof(DirectBridgeConnectedTitle));
+        OnPropertyChanged(nameof(DirectBridgeConnectedMetaText));
         OnPropertyChanged(nameof(DirectBridgeStatusText));
         OnPropertyChanged(nameof(DirectBridgeHostButtonText));
         OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
@@ -3223,6 +3298,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             }
         }
         OnPropertyChanged(nameof(HasDirectBridgeSteps));
+        OnPropertyChanged(nameof(IsDirectBridgeStepsVisible));
 
         DesktopTransferIoOptions tuned = snapshot.IsActive
             ? AdaptiveLinkTransportTuner.CreateIoOptions(snapshot.ActiveLinkScore)
@@ -3322,6 +3398,27 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(HasHotspotPeers));
         OnPropertyChanged(nameof(HasNoHotspotPeers));
         OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+        OnPropertyChanged(nameof(DirectBridgeConnectedTitle));
+        OnPropertyChanged(nameof(DirectBridgeConnectedMetaText));
+        OnPropertyChanged(nameof(HasBridgedTrustedSendShortcut));
+        OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerName));
+        OnPropertyChanged(nameof(IsPrimaryBridgedTrustedPeerSelected));
+        OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerActionText));
+    }
+
+    private TrustedDeviceViewModel? FindPrimaryBridgedTrustedPeer()
+    {
+        foreach (DiscoveredPeer peer in _directBridgeSnapshot.BridgedPeers)
+        {
+            TrustedDeviceViewModel? trusted = FindTrustedDeviceForPeer(peer);
+            if (trusted is not null) return trusted;
+        }
+        foreach (HotspotPeerRowViewModel row in HotspotPeers)
+        {
+            TrustedDeviceViewModel? trusted = FindTrustedDeviceForPeer(row.Peer);
+            if (trusted is not null) return trusted;
+        }
+        return null;
     }
 
     private TrustedDeviceViewModel? FindTrustedDeviceForPeer(DiscoveredPeer peer)

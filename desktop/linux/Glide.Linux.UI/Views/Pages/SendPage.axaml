@@ -103,6 +103,21 @@
         <StackPanel Spacing="16">
           <TextBlock Text="Choose a device" Classes="h3" />
 
+          <Border Classes="trusted-peer-row" IsVisible="{Binding HasBridgedTrustedSendShortcut}"
+                  AutomationProperties.Name="Bridged laptop shortcut">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
+                <TextBlock Text="{Binding PrimaryBridgedTrustedPeerName}" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="Connected via Direct Bridge · Paired device" Classes="muted" TextWrapping="Wrap" />
+              </StackPanel>
+              <Button Grid.Column="1" Content="{Binding PrimaryBridgedTrustedPeerActionText}"
+                      Command="{Binding SelectBridgedTrustedPeerCommand}"
+                      IsEnabled="{Binding HasStagedItems}"
+                      Classes="secondary" MinHeight="34" Padding="12,6" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+
           <!-- Method Segmented Buttons -->
           <Grid ColumnDefinitions="*,*">
             <Button Grid.Column="0"
@@ -177,6 +192,18 @@
             </Border>
 
           </StackPanel>
+
+          <Border BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,1,0,0"
+                  Padding="0,12,0,0" IsVisible="{Binding !IsDirectBridgeActive}">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0" Text="No Wi-Fi router nearby? Connect two laptops directly."
+                         Classes="muted" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
+              <Button x:Name="SendDirectBridgeShortcutButton" Grid.Column="1" Content="Direct bridge"
+                      Command="{Binding OpenDirectBridgeCommand}" Classes="secondary"
+                      MinHeight="34" Padding="12,6" VerticalAlignment="Center"
+                      AutomationProperties.Name="Open Direct bridge on Pair devices" />
+            </Grid>
+          </Border>
 
         </StackPanel>
       </Border>

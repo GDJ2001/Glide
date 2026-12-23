@@ -344,6 +344,53 @@ public sealed class DirectBridgeV2Tests
         Assert.Equal(BridgeStepState.Completed, service.Snapshot.Steps![0].State);
     }
 
+    [Fact]
+    public async Task DirectBridgeCandidates_ClearedOnBridged_AndRestoredOnJoinFailure()
+    {
+        GlideBridgeCredentials bridge1 = GlideHotspotBridgeCodec.CreateSessionCredentials("LAPTOP-ONE", "2B4D");
+        GlideBridgeCredentials bridge2 = GlideHotspotBridgeCodec.CreateSessionCredentials("LAPTOP-TWO", "6F8H");
+        bool shouldFailJoin = true;
+        var hostPeer = new DiscoveredPeer("LAPTOP-TWO", "192.168.137.1", 42424, new string('e', 32), LanDiscoveryConstants.DeviceTypeDesktop, BridgeSessionTag: "6F8H");
+
+        var fake = new FakeV2Backend
+        {
+            ScanProvider = () =>
+            [
+                new DiscoveredHotspotNetwork(bridge1.Ssid, HotspotInvitationCodec.SecurityWpa2, 90, "5 GHz"),
+                new DiscoveredHotspotNetwork(bridge2.Ssid, HotspotInvitationCodec.SecurityWpa2, 84, "5 GHz")
+            ],
+            JoinHandler = (_, _, _) => shouldFailJoin
+                ? new DesktopHotspotJoinResult(false, "Association timed out")
+                : new DesktopHotspotJoinResult(true, "Connected", "192.168.137.42", "iface-1", "192.168.137.1")
+        };
+
+        using var service = new DesktopDirectBridgeService(
+            fake, fake,
+            (_, _, _) => Task.FromResult<IReadOnlyList<DiscoveredPeer>>([hostPeer]),
+            () => Array.Empty<DiscoveredPeer>(),
+            maxHandshakeAttempts: 1,
+            probeTimeout: TimeSpan.FromMilliseconds(20),
+            handshakeTimeout: TimeSpan.FromMilliseconds(40),
+            hostWatchInterval: TimeSpan.FromSeconds(10));
+
+        Assert.False(await service.FindAndAutoBridgeAsync(autoConnectSingleBridge: true));
+        Assert.Equal(DirectBridgePhase.BridgesFound, service.Snapshot.Phase);
+        Assert.Equal(2, service.Snapshot.Candidates.Count);
+
+        // Failed join restores candidates so user can try the other bridge.
+        DirectBridgeCandidate second = service.Snapshot.Candidates[1];
+        Assert.False(await service.ConnectToBridgeAsync(second));
+        Assert.Equal(DirectBridgePhase.Error, service.Snapshot.Phase);
+        Assert.Equal(2, service.Snapshot.Candidates.Count);
+
+        // Successful bridge clears stale candidates so no duplicate [Bridge] + [Send] rows appear.
+        shouldFailJoin = false;
+        Assert.True(await service.ConnectToBridgeAsync(second));
+        Assert.Equal(DirectBridgePhase.Bridged, service.Snapshot.Phase);
+        Assert.Empty(service.Snapshot.Candidates);
+        Assert.Single(service.Snapshot.BridgedPeers);
+    }
+
     private sealed class FakeV2Backend : IDesktopHotspotService, IDesktopHotspotScanner, IBridgeNetworkEvents
     {
         public event Action? NetworkLinkChanged;

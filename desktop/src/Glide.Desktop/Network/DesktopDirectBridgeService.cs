@@ -1105,7 +1105,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             ActiveHostDisplayName = candidate.HostDisplayName,
             ActiveLocalIp = null,
             GatewayIp = null,
-            Candidates = retainedCandidates,
+            Candidates = Array.Empty<DirectBridgeCandidate>(),
             BridgedPeers = Array.Empty<DiscoveredPeer>(),
             Failure = null,
             StatusMessage = $"Bridging to '{candidate.HostDisplayName}'...",
@@ -1134,6 +1134,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 UpdateSnapshot(s => s with
                 {
                     Phase = DirectBridgePhase.Error,
+                    Candidates = retainedCandidates,
                     StatusMessage = joinResult.Message,
                     Diagnostic = failure.TechnicalDetail,
                     Failure = failure,
@@ -1183,6 +1184,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                     ActiveBand = string.IsNullOrWhiteSpace(activeBand) ? s.ActiveBand : activeBand,
                     ActiveLinkTelemetry = telemetry,
                     ActiveLinkScore = score,
+                    Candidates = Array.Empty<DirectBridgeCandidate>(),
                     BridgedPeers = matched,
                     Failure = null,
                     StatusMessage = $"Bridged with {matched[0].DeviceName} ({matched[0].Host}).",

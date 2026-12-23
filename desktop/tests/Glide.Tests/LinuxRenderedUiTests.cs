@@ -760,6 +760,47 @@ public sealed class LinuxRenderedUiTests
         }, CancellationToken.None);
     }
 
+    [Fact]
+    public async Task DirectBridgeCard_LivesOnPairPage_AndShortcutsNavigateCleanlyWithoutOverflow()
+    {
+        var session = HeadlessSetup.GetSession();
+        await session.Dispatch(() =>
+        {
+            using var vm = new LinuxMainViewModel();
+            var window = new MainWindow { DataContext = vm, Width = 760, Height = 520 };
+            window.Show();
+            try
+            {
+                var sendPage = window.GetVisualDescendants().OfType<SendPage>().Single();
+                var receivePage = window.GetVisualDescendants().OfType<ReceivePage>().Single();
+                var pairPage = window.GetVisualDescendants().OfType<PairPage>().Single();
+
+                Assert.NotNull(pairPage.FindControl<Border>("DirectBridgeCard"));
+                Assert.Null(receivePage.FindControl<Border>("DirectBridgeCard"));
+                Assert.NotNull(sendPage.FindControl<Button>("SendDirectBridgeShortcutButton"));
+                Assert.NotNull(receivePage.FindControl<Button>("ReceiveDirectBridgeShortcutButton"));
+
+                vm.SwitchTabCommand.Execute("Receive");
+                vm.OpenDirectBridgeCommand.Execute(null);
+                Assert.Equal("Pair", vm.CurrentTab);
+                window.UpdateLayout();
+
+                var pairScroll = pairPage.GetVisualDescendants().OfType<ScrollViewer>().First();
+                var pairContent = Assert.IsType<StackPanel>(pairScroll.Content);
+                Assert.True(pairContent.Bounds.Width <= pairScroll.Bounds.Width + 1,
+                    $"Pair content overflows at 760 DIP: {pairContent.Bounds.Width} > {pairScroll.Bounds.Width}");
+
+                Assert.True(vm.IsDirectBridgeIdleActionsVisible);
+                Assert.False(vm.IsDirectBridgeStepsVisible);
+                Assert.False(vm.IsDirectBridgeConnectedBarVisible);
+            }
+            finally
+            {
+                window.Close();
+            }
+        }, CancellationToken.None);
+    }
+
     private sealed class TestNetworkSnapshotProvider : Glide.Desktop.Network.IDesktopNetworkSnapshotProvider
     {
         private List<Glide.Desktop.Network.DesktopNetworkInterface> _interfaces = new();
