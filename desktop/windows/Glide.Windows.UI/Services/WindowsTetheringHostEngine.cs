@@ -25,6 +25,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
     private WiFiDirectAdvertisementPublisher? _publisher;
     private WiFiDirectConnectionListener? _listener;
     private NetworkOperatorTetheringManager? _tetherManager;
+    private HotspotDhcpResponder? _dhcpResponder;
     private bool _startedTether;
     private bool _restoreOriginalConfig;
     private string? _origSsid;
@@ -120,7 +121,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
 
     public Task<BridgePreflightReport> CheckPreflightAsync(CancellationToken cancellationToken = default)
     {
-        BridgeFirewallStatus fw = WindowsFirewallReadiness.CheckCurrent();
+        BridgeFirewallStatus fw = WindowsFirewallReadiness.CheckCurrent(requireDhcpServerPort: true);
         bool supports6Ghz = IsSixGigahertzSupported();
         bool supports5Ghz = true;
 
@@ -347,6 +348,18 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                 : null;
 
         string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
+        if (IPAddress.TryParse(ip, out IPAddress? hostIp))
+        {
+            if (_publisher == null &&
+                !HotspotDhcpResponder.IsSystemDhcpListeningOn(hostIp) &&
+                !HotspotDhcpResponder.IsAnyOtherDhcpListenerActive(hostIp))
+            {
+                await Task.Delay(350, cancellationToken).ConfigureAwait(false);
+            }
+
+            _dhcpResponder = HotspotDhcpResponder.TryStart(hostIp);
+        }
+
         return new DesktopHotspotHostInfo(
             Ssid: ssid,
             Passphrase: passphrase,
@@ -360,6 +373,10 @@ public sealed class WindowsTetheringHostEngine : IDisposable
 
     public async Task StopAsync()
     {
+        HotspotDhcpResponder? dhcp = _dhcpResponder;
+        _dhcpResponder = null;
+        try { dhcp?.Dispose(); } catch { }
+
         List<WiFiDirectDevice> toDispose;
         lock (_wfdLock)
         {

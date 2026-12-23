@@ -19,11 +19,12 @@ public sealed record FirewallRuleSnapshot(
 
 /// <summary>
 /// Read-only Windows Firewall inspection via <c>HNetCfg.FwPolicy2</c> COM automation and
-/// user-initiated single-UAC repair adding LocalSubnet-scoped inbound rules for Glide
-/// (TCP 42424, UDP 45848, UDP 5353 on Private + Public profiles).
+/// user-initiated single-UAC repair adding inbound rules for Glide
+/// (TCP 42424, UDP 45848, UDP 5353 LocalSubnet-scoped, and UDP 67 for bridge DHCP on Private + Public profiles).
 /// </summary>
 public static class WindowsFirewallReadiness
 {
+    public const int DhcpServerPort = HotspotDhcpResponder.DefaultServerPort;
     public const int NetFwRuleDirIn = 1;
     public const int NetFwActionAllow = 1;
     public const int NetFwIpProtocolTcp = 6;
@@ -36,40 +37,48 @@ public static class WindowsFirewallReadiness
     private const string RuleTcpName = "Glide Direct Bridge (TCP)";
     private const string RuleUdpBeaconName = "Glide Direct Bridge (UDP Beacon)";
     private const string RuleUdpMdnsName = "Glide Direct Bridge (UDP mDNS)";
+    private const string RuleUdpDhcpName = "Glide Direct Bridge (UDP DHCP)";
     private const int ErrorCancelled = 1223;
 
     public static BridgeFirewallStatus EvaluateRules(
         IReadOnlyList<FirewallRuleSnapshot> rules,
         string executablePath,
-        bool isPackagedApp)
+        bool isPackagedApp,
+        bool requireDhcpServerPort = false)
     {
         string normalizedExe = NormalizePath(executablePath);
         int tcpProfilesCovered = 0;
         int udpBeaconProfilesCovered = 0;
+        int udpDhcpProfilesCovered = 0;
 
         foreach (FirewallRuleSnapshot rule in rules)
         {
             if (!rule.Enabled) continue;
             if (rule.Direction != NetFwRuleDirIn) continue;
             if (rule.Action != NetFwActionAllow) continue;
-            if (!RuleMatchesExecutable(rule, normalizedExe, isPackagedApp)) continue;
+            if (!RuleMatchesExecutable(rule, normalizedExe)) continue;
 
             int profileBits = rule.Profiles == int.MaxValue ? RequiredProfileMask : rule.Profiles;
             bool coversTcp = rule.Protocol is NetFwIpProtocolTcp or NetFwIpProtocolAny &&
                              PortListCovers(rule.LocalPorts, LanDiscoveryConstants.DefaultPort);
             bool coversUdpBeacon = rule.Protocol is NetFwIpProtocolUdp or NetFwIpProtocolAny &&
                                    PortListCovers(rule.LocalPorts, LanSubnetPresenceBeacon.DefaultBeaconPort);
+            bool coversUdpDhcp = rule.Protocol is NetFwIpProtocolUdp or NetFwIpProtocolAny &&
+                                 PortListCovers(rule.LocalPorts, DhcpServerPort);
 
             if (coversTcp) tcpProfilesCovered |= profileBits;
             if (coversUdpBeacon) udpBeaconProfilesCovered |= profileBits;
+            if (coversUdpDhcp) udpDhcpProfilesCovered |= profileBits;
         }
 
         bool tcpPrivateAndPublic = (tcpProfilesCovered & RequiredProfileMask) == RequiredProfileMask;
         bool udpPrivateAndPublic = (udpBeaconProfilesCovered & RequiredProfileMask) == RequiredProfileMask;
+        bool dhcpPrivateAndPublic = (udpDhcpProfilesCovered & RequiredProfileMask) == RequiredProfileMask;
         bool publicCovered =
             (tcpProfilesCovered & NetFwProfile2Public) != 0 &&
-            (udpBeaconProfilesCovered & NetFwProfile2Public) != 0;
-        bool ready = tcpPrivateAndPublic && udpPrivateAndPublic;
+            (udpBeaconProfilesCovered & NetFwProfile2Public) != 0 &&
+            (!requireDhcpServerPort || (udpDhcpProfilesCovered & NetFwProfile2Public) != 0);
+        bool ready = tcpPrivateAndPublic && udpPrivateAndPublic && (!requireDhcpServerPort || dhcpPrivateAndPublic);
 
         if (ready)
         {
@@ -80,17 +89,19 @@ public static class WindowsFirewallReadiness
                 IsTransferPortCovered: true,
                 CanRepairInApp: !isPackagedApp,
                 RepairCommandHint: null,
-                Detail: "Windows Firewall allows Glide Direct Bridge on Private and Public networks.");
+                Detail: "Windows Firewall allows Glide Direct Bridge on Private and Public networks.",
+                IsDhcpPortCovered: dhcpPrivateAndPublic);
         }
 
         var missing = new List<string>();
         if (!udpPrivateAndPublic) missing.Add($"UDP {LanSubnetPresenceBeacon.DefaultBeaconPort} (discovery)");
         if (!tcpPrivateAndPublic) missing.Add($"TCP {LanDiscoveryConstants.DefaultPort} (transfer)");
+        if (requireDhcpServerPort && !dhcpPrivateAndPublic) missing.Add($"UDP {DhcpServerPort} (bridge DHCP)");
         if (!publicCovered) missing.Add("Public network profile");
 
         string detail = isPackagedApp
             ? $"Windows Firewall is missing {string.Join(", ", missing)} for this packaged app. Update Glide from the Microsoft Store or run Repair firewall."
-            : $"Windows Firewall is missing inbound allow rules for {string.Join(", ", missing)}. Click 'Repair firewall' to add LocalSubnet-scoped rules.";
+            : $"Windows Firewall is missing inbound allow rules for {string.Join(", ", missing)}. Click 'Repair firewall' to add the required rules.";
 
         return new BridgeFirewallStatus(
             IsReady: false,
@@ -99,27 +110,28 @@ public static class WindowsFirewallReadiness
             IsTransferPortCovered: tcpPrivateAndPublic,
             CanRepairInApp: true,
             RepairCommandHint: BuildNetshRepairCommand(executablePath),
-            Detail: detail);
+            Detail: detail,
+            IsDhcpPortCovered: dhcpPrivateAndPublic);
     }
 
-    public static BridgeFirewallStatus CheckCurrent()
+    public static BridgeFirewallStatus CheckCurrent(bool requireDhcpServerPort = false)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return new BridgeFirewallStatus(true, true, true, true, false, null, "Non-Windows host.");
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "Non-Windows host.", true);
         }
 
         string? exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath))
         {
-            return new BridgeFirewallStatus(true, true, true, true, false, null, "Executable path unavailable.");
+            return new BridgeFirewallStatus(true, true, true, true, false, null, "Executable path unavailable.", true);
         }
 
         bool isPackaged = PackageIdentityHelper.HasPackageIdentity;
         try
         {
             List<FirewallRuleSnapshot> rules = ReadLiveFirewallRules();
-            return EvaluateRules(rules, exePath, isPackaged);
+            return EvaluateRules(rules, exePath, isPackaged, requireDhcpServerPort);
         }
         catch (Exception ex)
         {
@@ -131,7 +143,8 @@ public static class WindowsFirewallReadiness
                 IsTransferPortCovered: true,
                 CanRepairInApp: true,
                 RepairCommandHint: BuildNetshRepairCommand(exePath),
-                Detail: $"Could not inspect Windows Firewall rules ({ex.Message}).");
+                Detail: $"Could not inspect Windows Firewall rules ({ex.Message}).",
+                IsDhcpPortCovered: true);
         }
     }
 
@@ -142,9 +155,11 @@ public static class WindowsFirewallReadiness
             $"netsh advfirewall firewall delete rule name=\"{RuleTcpName}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleUdpBeaconName}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleUdpMdnsName}\" & " +
+            $"netsh advfirewall firewall delete rule name=\"{RuleUdpDhcpName}\" & " +
             $"netsh advfirewall firewall add rule name=\"{RuleTcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=TCP localport={LanDiscoveryConstants.DefaultPort} remoteip=localsubnet profile=private,public & " +
             $"netsh advfirewall firewall add rule name=\"{RuleUdpBeaconName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport={LanSubnetPresenceBeacon.DefaultBeaconPort} remoteip=localsubnet profile=private,public & " +
-            $"netsh advfirewall firewall add rule name=\"{RuleUdpMdnsName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport=5353 remoteip=localsubnet profile=private,public";
+            $"netsh advfirewall firewall add rule name=\"{RuleUdpMdnsName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport=5353 remoteip=localsubnet profile=private,public & " +
+            $"netsh advfirewall firewall add rule name=\"{RuleUdpDhcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport={DhcpServerPort} remoteport={HotspotDhcpResponder.DefaultClientPort} profile=private,public";
     }
 
     public static async Task<(bool Succeeded, string Message)> RepairAsync(
@@ -250,7 +265,7 @@ public static class WindowsFirewallReadiness
         return snapshots;
     }
 
-    private static bool RuleMatchesExecutable(FirewallRuleSnapshot rule, string normalizedExe, bool isPackagedApp)
+    private static bool RuleMatchesExecutable(FirewallRuleSnapshot rule, string normalizedExe)
     {
         if (!string.IsNullOrWhiteSpace(rule.ApplicationName))
         {
@@ -259,14 +274,6 @@ public static class WindowsFirewallReadiness
             {
                 return true;
             }
-        }
-
-        if (isPackagedApp &&
-            !string.IsNullOrWhiteSpace(rule.Name) &&
-            rule.Name.Contains("Glide", StringComparison.OrdinalIgnoreCase) &&
-            string.IsNullOrWhiteSpace(rule.ApplicationName))
-        {
-            return true;
         }
 
         return false;

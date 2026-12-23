@@ -14,7 +14,8 @@ public sealed record BridgeFirewallStatus(
     bool IsTransferPortCovered,
     bool CanRepairInApp,
     string? RepairCommandHint,
-    string Detail);
+    string Detail,
+    bool IsDhcpPortCovered = true);
 
 public sealed record BridgePreflightReport(
     bool IsReady,

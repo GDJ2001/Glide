@@ -381,7 +381,18 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 ? DirectBridgePhase.Bridged
                 : DirectBridgePhase.HostingWaitingForPeer;
 
-            _diagnostics.Record(_timeProvider.GetUtcNow(), "host", "ready", $"ssid={hostInfo.Ssid};band={activeBand};ip={hostInfo.LocalIpAddress ?? "none"}");
+            DirectBridgeFailure? hostWarning =
+                readyPhase == DirectBridgePhase.HostingWaitingForPeer &&
+                preflight.FirewallStatus is { IsReady: false } fw
+                    ? new DirectBridgeFailure(
+                        DirectBridgeFailureCode.FirewallBlockedLocal,
+                        "Firewall rule needed for Direct Bridge",
+                        fw.Detail,
+                        fw.CanRepairInApp ? DirectBridgeFixAction.RepairFirewall : null,
+                        fw.RepairCommandHint ?? fw.Detail)
+                    : null;
+
+            _diagnostics.Record(_timeProvider.GetUtcNow(), "host", "ready", $"ssid={hostInfo.Ssid};band={activeBand};ip={hostInfo.LocalIpAddress ?? "none"};fwReady={hostWarning == null}");
 
             UpdateSnapshot(s => s with
             {
@@ -397,13 +408,13 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 ActiveBand = activeBand,
                 ActiveLinkTelemetry = telemetry,
                 ActiveLinkScore = score,
-                Failure = null,
+                Failure = hostWarning,
                 AutoDownshiftedTo24Ghz = !string.IsNullOrWhiteSpace(hostInfo.FallbackReason) || s.AutoDownshiftedTo24Ghz,
                 StatusMessage = initialPeers.Count > 0
                     ? $"Bridged with {initialPeers[0].DeviceName}{bandSuffix}{ipSuffix}."
                     : $"Bridge ready as '{credentials.HostDisplayName}'{bandSuffix}{ipSuffix}{fallbackSuffix}. Click 'Join Direct Bridge' on the other laptop.",
                 Diagnostic = null,
-                Steps = BuildHostSteps(readyPhase, hostInfo.Ssid, hostInfo.LocalIpAddress, null),
+                Steps = BuildHostSteps(readyPhase, hostInfo.Ssid, hostInfo.LocalIpAddress, hostWarning),
                 TimestampUtc = _timeProvider.GetUtcNow()
             });
 
@@ -813,6 +824,20 @@ public sealed class DesktopDirectBridgeService : IDisposable
             }
         }
 
+        bool clearHostFirewallWarning = false;
+        if (current.IsHosting && current.Failure?.Code == DirectBridgeFailureCode.FirewallBlockedLocal)
+        {
+            try
+            {
+                BridgeFirewallStatus fwStatus = await _hotspotService.CheckFirewallReadinessAsync(cancellationToken).ConfigureAwait(false);
+                if (fwStatus.IsReady)
+                {
+                    clearHostFirewallWarning = true;
+                }
+            }
+            catch { }
+        }
+
         UpdateSnapshot(s =>
         {
             DirectBridgePhase nextPhase = s.Phase switch
@@ -838,7 +863,10 @@ public sealed class DesktopDirectBridgeService : IDisposable
                                 " — waiting for Glide on the other laptop…"
                             : s.StatusMessage;
 
-            DirectBridgeFailure? nextFailure = nextPhase == DirectBridgePhase.Bridged ? null : s.Failure;
+            DirectBridgeFailure? nextFailure =
+                nextPhase == DirectBridgePhase.Bridged || clearHostFirewallWarning
+                    ? null
+                    : s.Failure;
             IReadOnlyList<BridgeStep> steps = s.IsHosting
                 ? BuildHostSteps(nextPhase, s.ActiveBridgeSsid, s.ActiveLocalIp, nextFailure)
                 : BuildJoinSteps(nextPhase, s.ActiveBridgeSsid, s.ActiveLocalIp, nextFailure);
@@ -1505,7 +1533,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             ],
             DirectBridgePhase.HostingWaitingForPeer =>
             [
-                new("check", "Check", BridgeStepState.Completed),
+                new("check", "Check", failure != null ? BridgeStepState.Warning : BridgeStepState.Completed, failure?.Title),
                 new("start", "Start hotspot", BridgeStepState.Completed, ssid),
                 new("link", "Wi-Fi linked", BridgeStepState.Completed, localIp),
                 new("glide", "Glide found", BridgeStepState.Active, "Waiting for laptop"),

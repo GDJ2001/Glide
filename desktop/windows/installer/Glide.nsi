@@ -93,6 +93,7 @@ Section "un.Uninstall"
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (TCP)"'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (UDP Beacon)"'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (UDP mDNS)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="Glide Direct Bridge (UDP DHCP)"'
 
   ; Delete only known installer-owned files. Do not recursively delete $INSTDIR: users may
   ; have placed unrelated files there after installation.

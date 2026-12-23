@@ -289,6 +289,61 @@ public sealed class DirectBridgeV2Tests
         Assert.Contains("[REDACTED]", exported, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task DirectBridgeHost_SurfacesFirewallWarning_AndClearsAfterRepair()
+    {
+        var fake = new FakeV2Backend
+        {
+            PreflightResult = new BridgePreflightReport(
+                IsReady: true,
+                BlockingFailure: null,
+                FirewallStatus: new BridgeFirewallStatus(
+                    IsReady: false,
+                    IsPublicProfileCovered: false,
+                    IsBeaconPortCovered: true,
+                    IsTransferPortCovered: true,
+                    CanRepairInApp: true,
+                    RepairCommandHint: "netsh ...",
+                    Detail: "Missing UDP 67 (bridge DHCP).",
+                    IsDhcpPortCovered: false),
+                Supports5Ghz: true,
+                Supports6Ghz: false,
+                Summary: "Missing UDP 67"),
+            FirewallResult = new BridgeFirewallStatus(
+                IsReady: false,
+                IsPublicProfileCovered: false,
+                IsBeaconPortCovered: true,
+                IsTransferPortCovered: true,
+                CanRepairInApp: true,
+                RepairCommandHint: "netsh ...",
+                Detail: "Missing UDP 67 (bridge DHCP).",
+                IsDhcpPortCovered: false)
+        };
+
+        using var service = new DesktopDirectBridgeService(
+            fake, fake,
+            (_, _, _) => Task.FromResult<IReadOnlyList<DiscoveredPeer>>(Array.Empty<DiscoveredPeer>()),
+            () => Array.Empty<DiscoveredPeer>(),
+            hostWatchInterval: TimeSpan.FromSeconds(10));
+
+        DesktopHotspotHostInfo? info = await service.StartHostingBridgeAsync("MY-HOST");
+        Assert.NotNull(info);
+        Assert.Equal(DirectBridgePhase.HostingWaitingForPeer, service.Snapshot.Phase);
+        Assert.Equal(DirectBridgeFailureCode.FirewallBlockedLocal, service.Snapshot.Failure?.Code);
+        Assert.Equal(DirectBridgeFixAction.RepairFirewall, service.Snapshot.Failure?.Fix);
+        Assert.Equal(BridgeStepState.Warning, service.Snapshot.Steps![0].State);
+
+        // Still blocked -> warning stays visible.
+        await service.ProbeBridgedPeersAsync();
+        Assert.Equal(DirectBridgeFailureCode.FirewallBlockedLocal, service.Snapshot.Failure?.Code);
+
+        // Repaired -> warning clears cleanly.
+        fake.FirewallResult = new BridgeFirewallStatus(true, true, true, true, false, null, "Ready", true);
+        await service.ProbeBridgedPeersAsync();
+        Assert.Null(service.Snapshot.Failure);
+        Assert.Equal(BridgeStepState.Completed, service.Snapshot.Steps![0].State);
+    }
+
     private sealed class FakeV2Backend : IDesktopHotspotService, IDesktopHotspotScanner, IBridgeNetworkEvents
     {
         public event Action? NetworkLinkChanged;

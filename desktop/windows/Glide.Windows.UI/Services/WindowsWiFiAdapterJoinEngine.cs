@@ -300,9 +300,9 @@ public sealed class WindowsWiFiAdapterJoinEngine
                 var noIpFail = new DirectBridgeFailure(
                     DirectBridgeFailureCode.NoIpAddress,
                     "Connected to Wi-Fi, waiting for IP address",
-                    $"Joined '{ssid}', but DHCP did not assign an IPv4 address on this adapter in time.",
+                    $"Joined '{ssid}', but the host laptop did not assign an IPv4 address in time. Make sure Glide is up to date (and firewall rules are allowed) on the host laptop, then retry.",
                     DirectBridgeFixAction.Retry,
-                    $"Adapter={adapterGuid}; DHCP timeout after 12s.");
+                    $"Adapter={adapterGuid}; DHCP timeout after 16s.");
                 return new DesktopHotspotJoinResult(
                     Succeeded: false,
                     Message: noIpFail.Explanation,
@@ -371,7 +371,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
         Guid adapterGuid,
         CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + 12_000;
+        long deadline = Environment.TickCount64 + 16_000;
         while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
         {
             (string? ip, string? gw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(adapterGuid);

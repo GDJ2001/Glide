@@ -109,7 +109,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
     public Task<BridgeFirewallStatus> CheckFirewallReadinessAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return Task.FromResult(WindowsFirewallReadiness.CheckCurrent());
+        return Task.FromResult(WindowsFirewallReadiness.CheckCurrent(requireDhcpServerPort: IsHosting));
     }
 
     public Task<(bool Succeeded, string Message)> RepairFirewallAsync(CancellationToken cancellationToken = default)

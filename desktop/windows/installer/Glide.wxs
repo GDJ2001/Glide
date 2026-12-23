@@ -104,6 +104,14 @@
                                 Scope="localSubnet"
                                 Profile="all"
                                 IgnoreFailure="yes" />
+        <fire:FirewallException Id="GlideFirewallUdp67"
+                                Name="Glide Direct Bridge (UDP DHCP)"
+                                Program="[INSTALLFOLDER]Glide.exe"
+                                Protocol="udp"
+                                Port="67"
+                                Scope="any"
+                                Profile="all"
+                                IgnoreFailure="yes" />
       </Component>
     </ComponentGroup>
 
