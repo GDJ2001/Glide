@@ -225,7 +225,7 @@ class LanHotspotInterfaceTest {
     fun persistentBridgeClientSurvivesTransferTeardownUntilCancelJoin() {
         var releaseCount = 0
         val ssid = "GLIDE-BR1-HC89-LAPTOP-H99OPQFQ"
-        AndroidHotspotConnections.setPersistentBridgeClientForTesting(ssid) { releaseCount++ }
+        AndroidHotspotConnections.setPersistentBridgeClientForTesting(ssid, release = { releaseCount++ })
         try {
             assertTrue(AndroidHotspotConnections.hasPersistentBridgeClient())
             assertEquals(ssid, AndroidHotspotConnections.activePersistentBridgeSsid.value)
@@ -245,6 +245,28 @@ class LanHotspotInterfaceTest {
             assertEquals(1, releaseCount)
             assertFalse(AndroidHotspotConnections.hasPersistentBridgeClient())
             assertEquals(null, AndroidHotspotConnections.activePersistentBridgeSsid.value)
+        } finally {
+            AndroidHotspotConnections.cancelJoin()
+        }
+    }
+
+    @Test
+    fun enrichEndpointsWithActiveGateway_prependsLiveHotspotGatewayAheadOfRouterEndpoints() {
+        AndroidHotspotConnections.setPersistentBridgeClientForTesting(
+            ssid = "GLIDE-BR1-HC89-LAPTOP",
+            release = {},
+            gatewayAddress = "192.168.137.1"
+        )
+        try {
+            val routerOnly = listOf(dev.glide.core.pairing.LanEndpoint("192.168.0.105", 42424))
+            val enriched = AndroidHotspotConnections.enrichEndpointsWithActiveGateway(routerOnly)
+            assertEquals(
+                listOf(
+                    dev.glide.core.pairing.LanEndpoint("192.168.137.1", 42424),
+                    dev.glide.core.pairing.LanEndpoint("192.168.0.105", 42424)
+                ),
+                enriched
+            )
         } finally {
             AndroidHotspotConnections.cancelJoin()
         }

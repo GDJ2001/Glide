@@ -54,13 +54,15 @@ object AndroidHotspotConnections {
         val release: () -> Unit,
         val localAddresses: Set<String> = emptySet(),
         val isPersistentBridge: Boolean = false,
-        val ssid: String? = null
+        val ssid: String? = null,
+        val gatewayAddress: String? = null
     )
     @Volatile var host: Host? = null
         private set
     @Volatile private var client: Client? = null
     val preferredNetwork: Network? get() = client?.network
     val clientAddresses: Set<String> get() = client?.localAddresses.orEmpty()
+    val activeClientGatewayIp: String? get() = client?.gatewayAddress
     private val _activePersistentBridgeSsid = MutableStateFlow<String?>(null)
     val activePersistentBridgeSsid: StateFlow<String?> = _activePersistentBridgeSsid.asStateFlow()
     private var claimedHost: Host? = null
@@ -177,15 +179,39 @@ object AndroidHotspotConnections {
         client?.isPersistentBridge == true || claimedClient?.isPersistentBridge == true
 
     @Synchronized
-    internal fun setPersistentBridgeClientForTesting(ssid: String, release: () -> Unit) {
+    internal fun setPersistentBridgeClientForTesting(
+        ssid: String,
+        release: () -> Unit,
+        gatewayAddress: String? = null
+    ) {
         releaseAllClientsLocked()
         client = Client(
             network = null,
             release = release,
             isPersistentBridge = true,
-            ssid = ssid
+            ssid = ssid,
+            gatewayAddress = gatewayAddress
         )
         _activePersistentBridgeSsid.value = ssid
+    }
+
+    /**
+     * Prioritizes or prepends the active Hotspot Share DHCP gateway IPv4 address when a QR code
+     * was minted on a multi-NIC host or while the host's virtual hotspot adapter was still dormant.
+     */
+    fun enrichEndpointsWithActiveGateway(endpoints: List<LanEndpoint>): List<LanEndpoint> {
+        val gateway = activeClientGatewayIp?.takeIf { it.isNotBlank() } ?: return endpoints
+        val defaultPort = endpoints.firstOrNull { it.port > 0 }?.port ?: return endpoints
+        val result = ArrayList<LanEndpoint>(4)
+        val existingGateway = endpoints.firstOrNull { it.address.equals(gateway, ignoreCase = true) }
+        result.add(existingGateway ?: LanEndpoint(gateway, defaultPort))
+        for (ep in endpoints) {
+            if (result.size >= 4) break
+            if (!ep.address.equals(gateway, ignoreCase = true)) {
+                result.add(ep)
+            }
+        }
+        return result
     }
 
     @Synchronized
@@ -729,13 +755,17 @@ object AndroidHotspotConnections {
                 lateinit var callback: ConnectivityManager.NetworkCallback
                 val release = { runCatching { cm.unregisterNetworkCallback(callback) }; Unit }
                 fun completeIfMatched(network: Network, lp: LinkProperties? = cm.getLinkProperties(network)) {
-                    if (continuation.isActive && matchesTargetSubnet(cm, network, lp, targetEndpoints)) {
+                    if (continuation.isActive &&
+                        matchesTargetSubnet(cm, network, lp, targetEndpoints, exactSsidGuaranteed = true)
+                    ) {
+                        val gateway = extractIpv4Gateway(lp)
                         continuation.resume(
                             Client(
                                 network = network,
                                 release = release,
                                 isPersistentBridge = persistentBridge,
-                                ssid = ssid
+                                ssid = ssid,
+                                gatewayAddress = gateway
                             )
                         ) { _, value, _ -> value.release() }
                     }
@@ -1037,11 +1067,30 @@ object AndroidHotspotConnections {
             .toSet()
     }.getOrDefault(emptySet())
 
+    private fun extractIpv4Gateway(lp: LinkProperties?): String? {
+        if (lp == null) return null
+        val prefixes = lp.linkAddresses.mapNotNull { la ->
+            val v4 = la.address as? Inet4Address ?: return@mapNotNull null
+            if (v4.isLoopbackAddress || v4.isLinkLocalAddress) return@mapNotNull null
+            val plen = if (la.prefixLength in 1..32) la.prefixLength else 24
+            SubnetPrefix(v4, plen)
+        }
+        for (route in lp.routes) {
+            val gw = route.gateway as? Inet4Address ?: continue
+            if (gw.isLoopbackAddress || gw.isAnyLocalAddress || gw.isLinkLocalAddress) continue
+            if (prefixes.isEmpty() || prefixes.any { it.matches(gw) }) {
+                return gw.hostAddress
+            }
+        }
+        return null
+    }
+
     private fun matchesTargetSubnet(
         cm: ConnectivityManager,
         network: Network,
         linkProperties: LinkProperties?,
-        targetEndpoints: List<LanEndpoint>
+        targetEndpoints: List<LanEndpoint>,
+        exactSsidGuaranteed: Boolean = false
     ): Boolean {
         val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return false
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
@@ -1054,12 +1103,16 @@ object AndroidHotspotConnections {
         }
         if (prefixes.isEmpty()) return false
         if (targetEndpoints.isEmpty()) return true
-        return targetEndpoints.any { ep ->
+        val directMatch = targetEndpoints.any { ep ->
             LanAddressValidator.validateAddress(
                 rawAddress = ep.address,
                 activeSubnets = prefixes
             ) == LanAddressValidationResult.Valid
         }
+        if (directMatch) return true
+        // When WifiNetworkSpecifier already matched the exact target SSID + passphrase, accept once
+        // DHCP assigns an IPv4 lease and gateway even if the host minted its QR before its virtual adapter came Up.
+        return exactSsidGuaranteed && extractIpv4Gateway(lp) != null
     }
 
     private fun externalSoftApAddresses(wifiStaEnabled: Boolean): Set<String> = runCatching {

@@ -71,18 +71,24 @@ public static class HotspotBandScorer
             isMloOrDualLink: isMlo);
     }
 
+    public static bool HasMeasuredSignal(HotspotActiveLinkTelemetry? telemetry) =>
+        telemetry is not null && (telemetry.SignalPercent > 0 || telemetry.RssiDbm < 0);
+
     public static HotspotBandScoreResult EvaluateActiveLink(HotspotActiveLinkTelemetry telemetry)
     {
         ArgumentNullException.ThrowIfNull(telemetry);
 
-        int signal = telemetry.SignalPercent > 0
-            ? Math.Clamp(telemetry.SignalPercent, 0, 100)
+        bool hasMeasuredSignal = HasMeasuredSignal(telemetry);
+        int signal = !hasMeasuredSignal
+            ? 80
+            : telemetry.SignalPercent > 0
+                ? Math.Clamp(telemetry.SignalPercent, 0, 100)
+                : Math.Clamp(2 * (telemetry.RssiDbm + 100), 0, 100);
+        int rssi = !hasMeasuredSignal
+            ? -60
             : telemetry.RssiDbm < 0
-                ? Math.Clamp(2 * (telemetry.RssiDbm + 100), 0, 100)
-                : 0;
-        int rssi = telemetry.RssiDbm < 0
-            ? telemetry.RssiDbm
-            : EstimateRssiFromSignal(signal);
+                ? telemetry.RssiDbm
+                : EstimateRssiFromSignal(signal);
         string band = NormalizeBand(telemetry.Band, telemetry.Channel);
         string radio = telemetry.RadioType?.Trim() ?? string.Empty;
         bool isMloOrDual = telemetry.IsMloOrDualLink || IsWifi7Mlo(radio);
@@ -111,7 +117,8 @@ public static class HotspotBandScorer
             signalPercent: signal,
             rssiDbm: rssi,
             capacityMbps: capacityMbps,
-            isMloOrDualLink: isMloOrDual);
+            isMloOrDualLink: isMloOrDual,
+            hasMeasuredSignal: hasMeasuredSignal);
     }
 
     public static DiscoveredHotspotNetwork? CompareAndSelectBestCandidate(
@@ -197,7 +204,8 @@ public static class HotspotBandScorer
         int signalPercent,
         int rssiDbm,
         double capacityMbps,
-        bool isMloOrDualLink)
+        bool isMloOrDualLink,
+        bool hasMeasuredSignal = true)
     {
         bool isHighBand = IsHighFrequencyBand(band);
         double stability = ComputeStabilityFactor(isHighBand, signalPercent, rssiDbm);
@@ -213,14 +221,15 @@ public static class HotspotBandScorer
             bandBonus = 10;
         }
 
-        int cliffPenalty = !isMloOrDualLink && isHighBand && rssiDbm <= LongRangeRssiThresholdDbm
+        int cliffPenalty = hasMeasuredSignal && !isMloOrDualLink && isHighBand && rssiDbm <= LongRangeRssiThresholdDbm
             ? 22
             : 0;
 
         double rawScore = (19.0 * Math.Log(1.0 + (estimatedGoodput / 14.0))) + bandBonus - cliffPenalty;
         int score = Math.Clamp((int)Math.Round(rawScore), 0, 100);
 
-        bool recommendFallback = !isMloOrDualLink &&
+        bool recommendFallback = hasMeasuredSignal &&
+                                 !isMloOrDualLink &&
                                  isHighBand &&
                                  (score < LongRangeDownshiftScoreThreshold || rssiDbm <= LongRangeRssiThresholdDbm);
 

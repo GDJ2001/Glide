@@ -806,8 +806,17 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
     public bool IsOfflineHotspotActive => IsDirectBridgeActive || IsPhoneHotspotConnected;
     public bool IsDirectBridgeIdleActionsVisible => !IsOfflineHotspotActive && !IsDirectBridgeBusy && !IsHotspotJoining;
     public bool IsDirectBridgeCancelVisible => (IsDirectBridgeBusy || IsHotspotJoining) && !IsOfflineHotspotActive;
-    public bool IsDirectBridgeConnectedBarVisible => IsOfflineHotspotActive;
-    public bool IsDirectBridgeClientConnected => (IsDirectBridgeActive && !_directBridgeSnapshot.IsHosting) || IsPhoneHotspotConnected;
+    public bool IsDirectBridgeConnectedBarVisible =>
+        (_directBridgeSnapshot.IsHosting &&
+         _directBridgeSnapshot.Phase is DirectBridgePhase.HostingWaitingForPeer or DirectBridgePhase.Bridged) ||
+        IsDirectBridgeClientConnected;
+    public bool IsDirectBridgeClientConnected =>
+        (!_directBridgeSnapshot.IsHosting &&
+         _directBridgeSnapshot.Phase is DirectBridgePhase.Bridged
+             or DirectBridgePhase.BridgedWaitingForGlide
+             or DirectBridgePhase.FirewallSuspected
+             or DirectBridgePhase.Recovering) ||
+        IsPhoneHotspotConnected;
     public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
     public bool HasDirectBridgeSteps => DirectBridgeSteps.Count > 0;
     public bool IsDirectBridgeStepsVisible => HasDirectBridgeSteps && _directBridgeSnapshot.Phase != DirectBridgePhase.Bridged;
@@ -829,7 +838,9 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
             {
                 return "PC Hotspot active";
             }
-            if (!string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
+            if (!IsDirectBridgeHosting &&
+                _directBridgeSnapshot.Phase != DirectBridgePhase.StartingHost &&
+                !string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
             {
                 return $"Connected to {_directBridgeSnapshot.ActiveHostDisplayName}";
             }
@@ -1043,7 +1054,12 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         _diagnosticSink = new BoundedTransferDiagnosticSink(
             Path.Combine(LinuxEnvironment.DataHome, "logs", "glide-diagnostics.jsonl"));
         _runtime = new DesktopTransferRuntime(new DesktopTransferEngine(diagnostics: _diagnosticSink));
-        _invitationManager = new DesktopInvitationManager(networkSnapshotProvider);
+        _invitationManager = new DesktopInvitationManager(networkSnapshotProvider)
+        {
+            HostedHotspotAddressProvider = () => _hotspotService.ActiveHost?.LocalIpAddress ?? _directBridgeSnapshot.ActiveLocalIp,
+            PreferHostedHotspotOnly = true,
+            PreserveOnNetworkChangePredicate = () => IsPcHotspotActive || _directBridgeSnapshot.IsActive || _hotspotDiscoverySnapshot.IsConnectedToHotspot
+        };
         _networkReadiness = _invitationManager.AssessReadiness();
         try
         {
@@ -1840,6 +1856,12 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
                 }
                 _mdnsDiscovery.NotifyNetworkInterfacesChanged();
                 RefreshNetworkReadiness();
+                if (hotspot.IsPairOnly && hotspot.PairOnlyPairing is not null)
+                {
+                    await _superGlidePairing.PairWithLinkAsync(
+                        InvitationCodec.EncodePairV2(hotspot.PairOnlyPairing));
+                    return;
+                }
                 invitation = hotspot.Pairing;
             }
             else
@@ -1927,7 +1949,7 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         if (!IsListening) await ExecuteToggleListenerAsync();
         if (!IsListening || _listenerSupervisor.Listener == null) return;
 
-        RefreshInvitation();
+        RefreshInvitation(announceReady: true, overrideHostRole: HotspotInvitationCodec.RoleSender);
         var invitation = _invitationManager.ActiveInvitation;
         if (invitation == null) return;
 
@@ -2610,9 +2632,9 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         });
     }
 
-    public void RefreshInvitation() => RefreshInvitation(announceReady: true);
+    public void RefreshInvitation() => RefreshInvitation(announceReady: true, overrideHostRole: null);
 
-    private void RefreshInvitation(bool announceReady)
+    private void RefreshInvitation(bool announceReady, string? overrideHostRole = null)
     {
         var listener = _listenerSupervisor.Listener;
         if (listener == null) return;
@@ -2631,7 +2653,23 @@ public sealed partial class LinuxMainViewModel : ViewModelBase, IDesktopTransfer
         try
         {
             var invitation = _invitationManager.CreateReceiverInvitation(listener, DeviceName, listener.BoundPort);
-            CurrentInvitationUri = DesktopInvitationManager.EncodeInvitation(invitation);
+            string encodedUri = DesktopInvitationManager.EncodeInvitation(invitation);
+            if (IsPcHotspotActive &&
+                !string.IsNullOrWhiteSpace(PcHotspotSsid) &&
+                !string.IsNullOrWhiteSpace(PcHotspotPassphrase))
+            {
+                try
+                {
+                    string role = overrideHostRole ??
+                                  (_hostedSendRequest != null
+                                      ? HotspotInvitationCodec.RoleSender
+                                      : HotspotInvitationCodec.RoleReceiver);
+                    encodedUri = HotspotInvitationCodec.Encode(
+                        new HotspotInvitation(PcHotspotSsid, PcHotspotPassphrase, invitation, role));
+                }
+                catch { }
+            }
+            CurrentInvitationUri = encodedUri;
             ConnectionDetailsText = $"Available on {string.Join(", ", invitation.Endpoints.Select(e => $"{e.Address}:{e.Port}"))}";
             _mdnsDiscovery.StartAdvertising(DeviceName, listener.BoundPort, _pairing.ActiveWindowPresenceId ?? invitation.Presence, pairReady: _pairing.IsReadyWindowActive, trustedReconnectSupported: true);
             if (_hostedSendRequest != null)

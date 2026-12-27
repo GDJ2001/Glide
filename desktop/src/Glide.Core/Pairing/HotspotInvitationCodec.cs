@@ -9,9 +9,26 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
 {
     public string Ssid { get; }
     public string Passphrase { get; }
-    public LanInvitation Pairing { get; }
+    public LanInvitation? TransferPairing { get; }
+    public LanPairV2Invitation? PairOnlyPairing { get; }
     public string HostRole { get; }
     public string Security { get; }
+
+    public bool IsPairOnly => PairOnlyPairing is not null;
+
+    /// <summary>
+    /// Transfer invitation payload for <see cref="HotspotInvitationCodec.RoleSender"/> or
+    /// <see cref="HotspotInvitationCodec.RoleReceiver"/> hotspot invitations.
+    /// </summary>
+    public LanInvitation Pairing =>
+        TransferPairing ?? throw new InvalidOperationException(
+            "This Hotspot Share invitation is pair-only (glide://pair/v2); use PairOnlyPairing instead.");
+
+    public string InvitationId => PairOnlyPairing?.InvitationId ?? TransferPairing!.InvitationId;
+    public string PeerDisplayName => PairOnlyPairing?.Name ?? TransferPairing!.Name;
+    public string ExpiresAt => PairOnlyPairing?.ExpiresAt ?? TransferPairing!.ExpiresAt;
+    public string SpkiSha256 => PairOnlyPairing?.SpkiSha256 ?? TransferPairing!.SpkiSha256;
+    public IReadOnlyList<LanEndpoint> TargetEndpoints => PairOnlyPairing?.Endpoints ?? TransferPairing!.Endpoints;
 
     public HotspotInvitation(
         string ssid,
@@ -19,8 +36,48 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
         LanInvitation pairing,
         string hostRole = HotspotInvitationCodec.RoleReceiver,
         string security = HotspotInvitationCodec.SecurityWpa2)
+        : this(
+            ssid,
+            passphrase,
+            transferPairing: pairing ?? throw new ArgumentNullException(nameof(pairing)),
+            pairOnlyPairing: null,
+            hostRole: hostRole,
+            security: security)
     {
-        ArgumentNullException.ThrowIfNull(pairing);
+        if (hostRole is not (HotspotInvitationCodec.RoleSender or HotspotInvitationCodec.RoleReceiver))
+        {
+            throw new ArgumentException($"Unsupported transfer hotspot host role '{hostRole}'.", nameof(hostRole));
+        }
+    }
+
+    public static HotspotInvitation ForPairOnly(
+        string ssid,
+        string passphrase,
+        LanPairV2Invitation pairOnlyPairing,
+        string security = HotspotInvitationCodec.SecurityWpa2)
+    {
+        ArgumentNullException.ThrowIfNull(pairOnlyPairing);
+        return new HotspotInvitation(
+            ssid,
+            passphrase,
+            transferPairing: null,
+            pairOnlyPairing: pairOnlyPairing,
+            hostRole: HotspotInvitationCodec.RolePairOnly,
+            security: security);
+    }
+
+    private HotspotInvitation(
+        string ssid,
+        string passphrase,
+        LanInvitation? transferPairing,
+        LanPairV2Invitation? pairOnlyPairing,
+        string hostRole,
+        string security)
+    {
+        if ((transferPairing is null) == (pairOnlyPairing is null))
+        {
+            throw new ArgumentException("Exactly one of transferPairing or pairOnlyPairing must be specified.");
+        }
 
         if (string.IsNullOrWhiteSpace(ssid) ||
             ssid.Any(char.IsControl) ||
@@ -29,7 +86,7 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
             throw new ArgumentException("Hotspot SSID must be 1..32 UTF-8 bytes without control characters.", nameof(ssid));
         }
 
-        if (hostRole is not (HotspotInvitationCodec.RoleSender or HotspotInvitationCodec.RoleReceiver))
+        if (hostRole is not (HotspotInvitationCodec.RoleSender or HotspotInvitationCodec.RoleReceiver or HotspotInvitationCodec.RolePairOnly))
         {
             throw new ArgumentException($"Unsupported hotspot host role '{hostRole}'.", nameof(hostRole));
         }
@@ -58,7 +115,8 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
 
         Ssid = ssid;
         Passphrase = passphrase;
-        Pairing = pairing;
+        TransferPairing = transferPairing;
+        PairOnlyPairing = pairOnlyPairing;
         HostRole = hostRole;
         Security = security;
     }
@@ -69,7 +127,8 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
         if (ReferenceEquals(this, other)) return true;
         return string.Equals(Ssid, other.Ssid, StringComparison.Ordinal) &&
                string.Equals(Passphrase, other.Passphrase, StringComparison.Ordinal) &&
-               Equals(Pairing, other.Pairing) &&
+               Equals(TransferPairing, other.TransferPairing) &&
+               Equals(PairOnlyPairing, other.PairOnlyPairing) &&
                string.Equals(HostRole, other.HostRole, StringComparison.Ordinal) &&
                string.Equals(Security, other.Security, StringComparison.Ordinal);
     }
@@ -77,7 +136,7 @@ public sealed class HotspotInvitation : IEquatable<HotspotInvitation>
     public override bool Equals(object? obj) => Equals(obj as HotspotInvitation);
 
     public override int GetHashCode() =>
-        HashCode.Combine(Ssid, Passphrase, Pairing, HostRole, Security);
+        HashCode.Combine(Ssid, Passphrase, TransferPairing, PairOnlyPairing, HostRole, Security);
 
     public override string ToString() => "HotspotInvitation(credentials=redacted, pairing=redacted)";
 }
@@ -87,6 +146,7 @@ public static class HotspotInvitationCodec
     public const string Prefix = "glide://hotspot/v1#";
     public const string RoleSender = "sender";
     public const string RoleReceiver = "receiver";
+    public const string RolePairOnly = "pair";
     public const string SecurityWpa2 = "wpa2";
     public const string SecurityWpa3 = "wpa3";
     public const string SecurityOpen = "open";
@@ -106,12 +166,16 @@ public static class HotspotInvitationCodec
     {
         ArgumentNullException.ThrowIfNull(invitation);
 
+        string encodedPair = invitation.IsPairOnly
+            ? InvitationCodec.EncodePairV2(invitation.PairOnlyPairing!)
+            : InvitationCodec.Encode(invitation.TransferPairing!);
+
         var root = new JsonObject
         {
             ["v"] = 1,
             ["ssid"] = invitation.Ssid,
             ["psk"] = invitation.Passphrase,
-            ["pair"] = InvitationCodec.Encode(invitation.Pairing)
+            ["pair"] = encodedPair
         };
 
         if (!string.Equals(invitation.HostRole, RoleReceiver, StringComparison.Ordinal))
@@ -201,20 +265,46 @@ public static class HotspotInvitationCodec
             throw new InvitationException($"Invalid string field '{key}'.");
         }
 
-        LanInvitation pairing = InvitationCodec.Decode(ReadRequiredString(json, "pair"));
+        string pairRaw = ReadRequiredString(json, "pair");
+        string ssid = ReadRequiredString(json, "ssid");
+        string psk = ReadRequiredString(json, "psk");
+        string? rawRole = ReadOptionalString(json, "role");
+        string sec = ReadOptionalString(json, "sec") ??
+                     (psk.Length == 0 ? SecurityOpen : SecurityWpa2);
         long nowUnix = (now ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds();
+
+        if (pairRaw.StartsWith(InvitationCodec.UriPrefixV2, StringComparison.Ordinal))
+        {
+            if (rawRole is not null && !string.Equals(rawRole, RolePairOnly, StringComparison.Ordinal))
+            {
+                throw new InvitationException($"Pair-only hotspot payload cannot carry transfer role '{rawRole}'.");
+            }
+
+            LanPairV2Invitation pairV2 = InvitationCodec.DecodePairV2(pairRaw);
+            if (!long.TryParse(pairV2.ExpiresAt, out long v2ExpiresAt) ||
+                v2ExpiresAt + clockSkewGraceSeconds <= nowUnix)
+            {
+                throw new InvitationException("This hotspot invitation has expired.");
+            }
+
+            try
+            {
+                return HotspotInvitation.ForPairOnly(ssid, psk, pairV2, sec);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new InvitationException(ex.Message, ex);
+            }
+        }
+
+        LanInvitation pairing = InvitationCodec.Decode(pairRaw);
         if (!long.TryParse(pairing.ExpiresAt, out long expiresAt) ||
             expiresAt + clockSkewGraceSeconds <= nowUnix)
         {
             throw new InvitationException("This hotspot invitation has expired.");
         }
 
-        string ssid = ReadRequiredString(json, "ssid");
-        string psk = ReadRequiredString(json, "psk");
-        string role = ReadOptionalString(json, "role") ?? RoleReceiver;
-        string sec = ReadOptionalString(json, "sec") ??
-                     (psk.Length == 0 ? SecurityOpen : SecurityWpa2);
-
+        string role = rawRole ?? RoleReceiver;
         try
         {
             return new HotspotInvitation(ssid, psk, pairing, role, sec);

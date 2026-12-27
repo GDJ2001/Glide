@@ -62,6 +62,27 @@ public sealed class HotspotInvitationCodecTests
             endpoints: [new LanEndpoint("192.168.43.1", 45847)],
             spkiSha256: new string('b', 64));
         Assert.IsType<ParsedGlideInvitation.PairOnlyV2>(InvitationCodec.DecodeAny(InvitationCodec.EncodePairV2(v2)));
+
+        HotspotInvitation pairOnlyHotspot = HotspotInvitation.ForPairOnly(
+            ssid: "GLIDE-BR1-7K3M-LAPTOP",
+            passphrase: "glide-bridge-psk-99",
+            pairOnlyPairing: v2,
+            security: HotspotInvitationCodec.SecurityWpa2);
+        string pairOnlyHotspotUri = HotspotInvitationCodec.Encode(pairOnlyHotspot);
+        Assert.StartsWith(HotspotInvitationCodec.Prefix, pairOnlyHotspotUri, StringComparison.Ordinal);
+
+        HotspotInvitation decodedPairOnly = HotspotInvitationCodec.Decode(pairOnlyHotspotUri);
+        Assert.True(decodedPairOnly.IsPairOnly);
+        Assert.Equal(HotspotInvitationCodec.RolePairOnly, decodedPairOnly.HostRole);
+        Assert.Equal("GLIDE-BR1-7K3M-LAPTOP", decodedPairOnly.Ssid);
+        Assert.Equal("glide-bridge-psk-99", decodedPairOnly.Passphrase);
+        Assert.NotNull(decodedPairOnly.PairOnlyPairing);
+        Assert.Equal(v2.InvitationId, decodedPairOnly.InvitationId);
+        Assert.Equal("Phone", decodedPairOnly.PeerDisplayName);
+        Assert.Equal(v2.Endpoints, decodedPairOnly.TargetEndpoints);
+
+        var anyPairOnly = Assert.IsType<ParsedGlideInvitation.HotspotV1>(InvitationCodec.DecodeAny(pairOnlyHotspotUri));
+        Assert.True(anyPairOnly.Invitation.IsPairOnly);
     }
 
     [Fact]

@@ -308,7 +308,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             UpdateSnapshot(s => s with
             {
                 Phase = DirectBridgePhase.StartingHost,
-                IsHosting = false,
+                IsHosting = isRehostWhileActive,
                 ActiveBridgeSsid = credentials.Ssid,
                 ActiveHostDisplayName = credentials.HostDisplayName,
                 ActiveLocalIp = null,
@@ -804,7 +804,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
         string? activeHostName;
         HotspotBandPreference activePref;
         bool alreadyDownshifted;
-        if (score != null)
+        if (score != null && HotspotBandScorer.HasMeasuredSignal(telemetry))
         {
             lock (_gate)
             {

@@ -204,9 +204,13 @@ public enum InvitationCodec {
         return uri
     }
 
-    /// Decodes either a v1 transfer invitation (`glide://pair/v1#`) or a v2 pair-only invitation (`glide://pair/v2#`).
+    /// Decodes a v1 transfer invitation (`glide://pair/v1#`), a v2 pair-only invitation (`glide://pair/v2#`),
+    /// or a Hotspot Share invitation (`glide://hotspot/v1#`).
     public static func decodeAny(_ uriString: String, currentEpochSeconds: Int64? = nil) throws -> ParsedGlideInvitation {
         let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(HotspotInvitationCodec.prefix) {
+            return .hotspotV1(try HotspotInvitationCodec.decode(trimmed, currentEpochSeconds: currentEpochSeconds))
+        }
         if trimmed.hasPrefix(uriPrefix) {
             return .transferV1(try decode(trimmed, currentEpochSeconds: currentEpochSeconds))
         }

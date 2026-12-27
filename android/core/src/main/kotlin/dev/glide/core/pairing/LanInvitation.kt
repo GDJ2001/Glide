@@ -228,5 +228,6 @@ data class LanPairV2Invitation(
 sealed interface ParsedGlideInvitation {
     data class TransferV1(val invitation: LanInvitation) : ParsedGlideInvitation
     data class PairOnlyV2(val invitation: LanPairV2Invitation) : ParsedGlideInvitation
+    data class HotspotV1(val invitation: HotspotInvitation) : ParsedGlideInvitation
 }
 

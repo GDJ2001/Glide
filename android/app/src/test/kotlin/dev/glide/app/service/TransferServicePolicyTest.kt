@@ -205,4 +205,48 @@ class TransferServicePolicyTest {
         )
         assertTrue("Nearby on API 34 must detect Bluetooth revocation", nearbyRevoked34)
     }
+
+    @Test
+    fun isBusyWithForegroundTransferOrPairing_allowsIdleReceiverAndTeardownDuringHotspotKeepAlive() {
+        assertFalse(
+            TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+                foreground = true,
+                hotspotKeepAliveOnly = true,
+                sessionActive = false,
+                pairingBusy = false
+            )
+        )
+        assertTrue(
+            TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+                foreground = true,
+                hotspotKeepAliveOnly = false,
+                sessionActive = false,
+                pairingBusy = false
+            )
+        )
+        assertTrue(
+            TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+                foreground = true,
+                hotspotKeepAliveOnly = true,
+                sessionActive = true,
+                pairingBusy = false
+            )
+        )
+        assertTrue(
+            TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+                foreground = true,
+                hotspotKeepAliveOnly = true,
+                sessionActive = false,
+                pairingBusy = true
+            )
+        )
+        assertFalse(
+            TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+                foreground = false,
+                hotspotKeepAliveOnly = false,
+                sessionActive = false,
+                pairingBusy = false
+            )
+        )
+    }
 }

@@ -685,13 +685,63 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         return null;
     }
 
-    public static string? FindActiveWindowsHotspotIp()
+    public const string DefaultWindowsIcsHostIp = "192.168.137.1";
+
+    public static string? FindActiveWindowsHotspotIp() =>
+        FindWindowsHotspotIpCore(requireOperationalUp: true);
+
+    public static string? FindDormantWindowsHotspotIp() =>
+        FindWindowsHotspotIpCore(requireOperationalUp: false);
+
+    /// <summary>
+    /// Resolves the Windows Mobile Hotspot host IPv4 address even before the first Wi-Fi station
+    /// associates (when <c>Microsoft Wi-Fi Direct Virtual Adapter</c> may still report
+    /// <see cref="OperationalStatus.Down"/>). Reads live adapter state first, then dormant virtual
+    /// adapter static IPv4, then Windows ICS <c>SharedAccess\Parameters\ScopeAddress</c>, falling
+    /// back to <c>192.168.137.1</c>.
+    /// </summary>
+    public static string ResolveWindowsHotspotHostIpOrDefault()
+    {
+        string? live = FindActiveWindowsHotspotIp();
+        if (!string.IsNullOrWhiteSpace(live)) return live;
+
+        string? dormant = FindDormantWindowsHotspotIp();
+        if (!string.IsNullOrWhiteSpace(dormant)) return dormant;
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                string? scope = Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters",
+                    "ScopeAddress",
+                    null) as string;
+                if (!string.IsNullOrWhiteSpace(scope) &&
+                    IPAddress.TryParse(scope.Trim(), out IPAddress? parsed) &&
+                    parsed.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(parsed) &&
+                    !parsed.Equals(IPAddress.Any))
+                {
+                    byte[] b = parsed.GetAddressBytes();
+                    if (!(b[0] == 169 && b[1] == 254))
+                    {
+                        return parsed.ToString();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return DefaultWindowsIcsHostIp;
+    }
+
+    private static string? FindWindowsHotspotIpCore(bool requireOperationalUp)
     {
         try
         {
             foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (requireOperationalUp && ni.OperationalStatus != OperationalStatus.Up) continue;
                 bool isHotspot =
                     ni.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
                     ni.Description.Contains("Hosted Network", StringComparison.OrdinalIgnoreCase) ||
@@ -701,9 +751,9 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                 foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (IPAddress.IsLoopback(ua.Address) || ua.Address.Equals(IPAddress.Any)) continue;
                     byte[] b = ua.Address.GetAddressBytes();
                     if (b[0] == 169 && b[1] == 254) continue;
-                    if (IPAddress.IsLoopback(ua.Address)) continue;
                     return ua.Address.ToString();
                 }
             }

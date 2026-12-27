@@ -289,6 +289,57 @@ public sealed class HotspotBandManagementTests
         Assert.Equal(2, fake.StartedPreferences.Count);
     }
 
+    [Fact]
+    public void BandScorer_UnmeasuredHostedSoftApTelemetry_StaysHighPerformanceWithoutFallback()
+    {
+        var unmeasuredSoftAp = new HotspotActiveLinkTelemetry(
+            Ssid: "GLIDE-BR1-7K3M-HOST",
+            Band: "5 GHz",
+            Channel: 0,
+            RadioType: "802.11ax",
+            SignalPercent: 0,
+            RssiDbm: 0,
+            RxRateMbps: 0,
+            TxRateMbps: 0);
+
+        Assert.False(HotspotBandScorer.HasMeasuredSignal(unmeasuredSoftAp));
+
+        HotspotBandScoreResult score = HotspotBandScorer.EvaluateActiveLink(unmeasuredSoftAp);
+        Assert.False(score.RecommendLongRange24GhzFallback);
+        Assert.True(score.Score >= 75, $"Expected unmeasured 5 GHz SoftAP score >= 75, got {score.Score}");
+        Assert.Equal(HotspotTransportTier.UltraMultiGigOr5Ghz, score.Tier);
+    }
+
+    [Fact]
+    public async Task DirectBridgeService_HostedSoftApWithoutMeasuredRssi_NeverAutoDownshifts()
+    {
+        var fake = new FakeBandHotspotService
+        {
+            TelemetryToReturn = new HotspotActiveLinkTelemetry(
+                "GLIDE-BR1-7K3M-HOST", "5 GHz", 0, "802.11ax", 0, 0, 0, 0)
+        };
+
+        using var service = new DesktopDirectBridgeService(
+            fake,
+            fake,
+            (_, _, _) => Task.FromResult<IReadOnlyList<DiscoveredPeer>>(Array.Empty<DiscoveredPeer>()),
+            () => Array.Empty<DiscoveredPeer>(),
+            probeTimeout: TimeSpan.FromMilliseconds(30),
+            hostWatchInterval: TimeSpan.FromMinutes(1),
+            isTransferBusy: () => false);
+
+        await service.StartHostingBridgeAsync("HOST-PC", HotspotBandPreference.SmartAuto5GhzPriority);
+        Assert.Single(fake.StartedPreferences);
+
+        for (int i = 0; i < 6; i++)
+        {
+            await service.ProbeBridgedPeersAsync();
+        }
+
+        Assert.Single(fake.StartedPreferences);
+        Assert.False(service.Snapshot.AutoDownshiftedTo24Ghz);
+    }
+
     private sealed class FakeBandHotspotService : IDesktopHotspotService, IDesktopHotspotScanner
     {
         public bool IsHosting { get; private set; }

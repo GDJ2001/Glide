@@ -1488,6 +1488,23 @@ class ProductionLanController private constructor(
 
                 val hotspotSsid = standaloneHost?.ssid?.takeIf { it.isNotBlank() }
                 val hotspotPass = standaloneHost?.passphrase?.takeIf { it.isNotBlank() }
+                val hotspotSec = standaloneHost?.security ?: HotspotInvitationCodec.SECURITY_WPA2
+                val effectiveQrUri = if (!hotspotSsid.isNullOrBlank() &&
+                    (hotspotPass != null || hotspotSec == HotspotInvitationCodec.SECURITY_OPEN)
+                ) {
+                    runCatching {
+                        HotspotInvitationCodec.encode(
+                            HotspotInvitation.forPairOnly(
+                                ssid = hotspotSsid,
+                                passphrase = hotspotPass.orEmpty(),
+                                pairOnlyPairing = authority.qrInvitation,
+                                security = hotspotSec
+                            )
+                        )
+                    }.getOrDefault(authority.qrInvitationUri)
+                } else {
+                    authority.qrInvitationUri
+                }
                 val epSummary = endpoints.joinToString(", ") { "${it.address}:${it.port}" }
 
                 fun publishTargetReady(notice: String? = null) {
@@ -1497,7 +1514,7 @@ class ProductionLanController private constructor(
                             .ifEmpty { authority.formattedPinDisplay.replace(" ", "") },
                         formattedPin = authority.formattedPinDisplay,
                         secondsRemaining = authority.remainingSeconds(),
-                        qrInvitationUri = authority.qrInvitationUri,
+                        qrInvitationUri = effectiveQrUri,
                         endpointsSummary = epSummary,
                         hotspotSsid = hotspotSsid,
                         hotspotPassphrase = hotspotPass,

@@ -8,7 +8,9 @@ import androidx.lifecycle.viewModelScope
 import dev.glide.core.identity.PersistentTrustManager
 import dev.glide.core.identity.VerifiedPeerIdentity
 import dev.glide.core.pairing.LanPairV2Invitation
+import dev.glide.transport.lan.network.AndroidHotspotConnections
 import dev.glide.transport.lan.network.LanNetworkScope
+import dev.glide.transport.lan.network.LanNetworkState
 import dev.glide.transport.lan.pairing.Profile2PairingClient
 import dev.glide.transport.lan.tls.PinnedTlsConnector
 import kotlinx.coroutines.CompletableDeferred
@@ -16,17 +18,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface PairOnlyUiState {
     data object Idle : PairOnlyUiState
     data object Verifying : PairOnlyUiState
     data class Approval(val peerName: String) : PairOnlyUiState
-    data class Complete(val peerName: String) : PairOnlyUiState
+    data class Complete(val peerName: String, val peerFingerprintHex: String? = null) : PairOnlyUiState
     data class Failure(val message: String) : PairOnlyUiState
 }
 
-/** Pair-only QR/link work belongs to this screen; it never invokes a transfer session. */
+/** Pair-only QR/link work belongs to this screen; it never invokes a transfer session directly. */
 class PairOnlyViewModel(
     private val appContext: Context,
     private val trustManager: PersistentTrustManager,
@@ -47,14 +52,25 @@ class PairOnlyViewModel(
         job = viewModelScope.launch {
             val network = LanNetworkScope(appContext.applicationContext)
             try {
+                network.refreshExtraLocalInterfaces()
+                withTimeoutOrNull(3_000L) {
+                    network.networkState.filterIsInstance<LanNetworkState.Available>().first()
+                }
+                network.refreshExtraLocalInterfaces()
                 trustManager.initialize()
                 val persistedName = runCatching { settingsStore?.getSettings()?.deviceName?.trim() }.getOrNull()
                 val localDeviceName = persistedName?.takeIf { it.isNotEmpty() }
                     ?: Build.MODEL?.take(64)?.ifBlank { "Android device" }
                     ?: "Android device"
+                val effectiveEndpoints = AndroidHotspotConnections.enrichEndpointsWithActiveGateway(invitation.endpoints)
+                val effectiveInvitation = if (effectiveEndpoints == invitation.endpoints) {
+                    invitation
+                } else {
+                    invitation.copy(endpoints = effectiveEndpoints)
+                }
                 val client = Profile2PairingClient(PinnedTlsConnector(network))
                 val outcome = client.runPairOnlyWithQrAsync(
-                    invitation = invitation,
+                    invitation = effectiveInvitation,
                     localDeviceName = localDeviceName,
                     trustManager = trustManager,
                     approvePeer = { peer: VerifiedPeerIdentity ->
@@ -66,7 +82,10 @@ class PairOnlyViewModel(
                     onVerifying = { _state.value = PairOnlyUiState.Verifying }
                 )
                 _state.value = if (outcome.succeeded)
-                    PairOnlyUiState.Complete(outcome.peer?.displayName ?: invitation.name)
+                    PairOnlyUiState.Complete(
+                        peerName = outcome.peer?.displayName ?: invitation.name,
+                        peerFingerprintHex = outcome.peer?.peerFingerprintHex
+                    )
                 else PairOnlyUiState.Failure(outcome.userMessage)
             } catch (_: Exception) {
                 _state.value = PairOnlyUiState.Failure("Couldn’t reach this device — check the local network")

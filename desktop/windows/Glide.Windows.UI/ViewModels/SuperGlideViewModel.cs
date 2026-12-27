@@ -9,6 +9,7 @@ using Glide.Desktop.Network;
 using Glide.Desktop.Pairing;
 using Glide.Desktop.Services;
 using Glide.Transport.Discovery;
+using Glide.Transport.Pairing;
 using Glide.Transport.Sockets;
 using Glide.Windows.UI.Common;
 using Glide.Windows.UI.Services;
@@ -28,8 +29,10 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     private readonly Action<DiscoveredPeer> _onSendToPeer;
     private readonly Action _onPeerPaired;
     private readonly Action<Action> _runOnUi;
+    private readonly Func<(string Ssid, string Passphrase, string Security)?>? _hostedCredentialsProvider;
 
     private string _renderedOwnQrUri = string.Empty;
+    private string _effectiveOwnQrUri = string.Empty;
     private ImageSource? _ownPairQrImage;
     private HotspotPeerRowViewModel? _activeInlinePairingRow;
     private WifiCapabilityProfile? _localCapability;
@@ -39,6 +42,7 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     private string _firewallWarningText = string.Empty;
     private string _statusBannerText = "Connect phones and laptops directly at high speed — no router or cable needed.";
     private bool _isActive;
+    private bool _autoKeepQrAliveWhileHosting;
     private bool _disposed;
 
     public DesktopPairingCoordinator PairingCoordinator => _pairing;
@@ -47,6 +51,7 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     public ObservableCollection<DiscoveredHotspotViewModel> VisibleNetworks { get; } = [];
 
     public RelayCommand ShowOwnSuperGlideCodeCommand { get; }
+    public RelayCommand RefreshOwnSuperGlideCodeCommand { get; }
     public RelayCommand CancelOwnSuperGlideCodeCommand { get; }
     public RelayCommand CopyOwnSuperGlideLinkCommand { get; }
     public RelayCommand ApproveSuperGlidePairCommand { get; }
@@ -64,13 +69,15 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
         Func<DiscoveredPeer, TrustedDeviceViewModel?> findTrustedPeer,
         Action<DiscoveredPeer> onSendToPeer,
         Action onPeerPaired,
-        Action<Action> runOnUi)
+        Action<Action> runOnUi,
+        Func<(string Ssid, string Passphrase, string Security)?>? hostedCredentialsProvider = null)
     {
         _hotspotService = hotspotService ?? throw new ArgumentNullException(nameof(hotspotService));
         _findTrustedPeer = findTrustedPeer ?? throw new ArgumentNullException(nameof(findTrustedPeer));
         _onSendToPeer = onSendToPeer ?? throw new ArgumentNullException(nameof(onSendToPeer));
         _onPeerPaired = onPeerPaired ?? throw new ArgumentNullException(nameof(onPeerPaired));
         _runOnUi = runOnUi ?? throw new ArgumentNullException(nameof(runOnUi));
+        _hostedCredentialsProvider = hostedCredentialsProvider;
 
         _pairing = new DesktopPairingCoordinator(
             trustManager,
@@ -89,18 +96,23 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
             _onPeerPaired();
         });
 
-        ShowOwnSuperGlideCodeCommand = new RelayCommand(() => _ = _pairing.StartReadyAsync());
+        ShowOwnSuperGlideCodeCommand = new RelayCommand(() => _ = StartHostedQrAsync());
+        RefreshOwnSuperGlideCodeCommand = new RelayCommand(() => _ = StartHostedQrAsync());
         CancelOwnSuperGlideCodeCommand = new RelayCommand(() =>
         {
+            _autoKeepQrAliveWhileHosting = false;
             _activeInlinePairingRow = null;
             _pairing.Cancel();
         });
         CopyOwnSuperGlideLinkCommand = new RelayCommand(() =>
         {
-            if (!string.IsNullOrWhiteSpace(_pairing.Snapshot.QrUri))
+            string uri = !string.IsNullOrWhiteSpace(_effectiveOwnQrUri)
+                ? _effectiveOwnQrUri
+                : _pairing.Snapshot.QrUri;
+            if (!string.IsNullOrWhiteSpace(uri))
             {
-                Clipboard.SetText(_pairing.Snapshot.QrUri);
-                StatusBannerText = "Hotspot Share pairing link copied.";
+                Clipboard.SetText(uri);
+                StatusBannerText = "Hotspot Share link copied.";
             }
         });
         ApproveSuperGlidePairCommand = new RelayCommand(() => _pairing.Approve());
@@ -124,6 +136,20 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
         get => _statusBannerText;
         set => SetProperty(ref _statusBannerText, value);
     }
+
+    /// <summary>
+    /// Canonical QR payload rendered for Hotspot Share: wraps <c>glide://pair/v2#</c> inside
+    /// <c>glide://hotspot/v1#</c> (with SSID and WPA2 passphrase) whenever this PC is hosting Hotspot Share.
+    /// </summary>
+    public string EffectiveOwnQrUri => _effectiveOwnQrUri;
+
+    public bool HasHostedCredentialsInQr =>
+        !string.IsNullOrWhiteSpace(_effectiveOwnQrUri) &&
+        _effectiveOwnQrUri.StartsWith(HotspotInvitationCodec.Prefix, StringComparison.Ordinal);
+
+    public string OwnQrHeaderText => HasHostedCredentialsInQr
+        ? "Scan this QR code in Glide on your phone — joins Wi-Fi & connects automatically"
+        : "Scan this QR code or enter the 6-digit code inside Hotspot Share on the other device";
 
     public bool IsShowingOwnPairCode => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetReady;
     public bool HasPendingApproval => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetApproval;
@@ -194,6 +220,31 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     {
         get => _firewallWarningText;
         private set => SetProperty(ref _firewallWarningText, value);
+    }
+
+    public async Task StartHostedQrAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) return;
+        _autoKeepQrAliveWhileHosting = _hostedCredentialsProvider?.Invoke() is not null;
+        await _pairing.StartReadyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public void NotifyHostedHotspotUpdated()
+    {
+        if (_disposed) return;
+        if (_pairing.Snapshot.Phase == DesktopPairingPhase.TargetReady)
+        {
+            UpdateRenderedQr(_pairing.Snapshot.QrUri);
+        }
+    }
+
+    public void NotifyHostedHotspotStopped()
+    {
+        _autoKeepQrAliveWhileHosting = false;
+        if (_pairing.Snapshot.Phase == DesktopPairingPhase.TargetReady)
+        {
+            _pairing.Cancel();
+        }
     }
 
     public void RefreshLocalCapability()
@@ -301,15 +352,65 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private string BuildEffectiveQrUri(string rawQrUri)
+    {
+        if (string.IsNullOrWhiteSpace(rawQrUri))
+        {
+            return string.Empty;
+        }
+
+        (string Ssid, string Passphrase, string Security)? hosted = _hostedCredentialsProvider?.Invoke();
+        if (hosted is { } creds &&
+            !string.IsNullOrWhiteSpace(creds.Ssid) &&
+            rawQrUri.StartsWith(InvitationCodec.UriPrefixV2, StringComparison.Ordinal))
+        {
+            try
+            {
+                LanPairV2Invitation pairV2 = InvitationCodec.DecodePairV2(rawQrUri);
+                return HotspotInvitationCodec.Encode(
+                    HotspotInvitation.ForPairOnly(creds.Ssid, creds.Passphrase, pairV2, creds.Security));
+            }
+            catch
+            {
+                return rawQrUri;
+            }
+        }
+
+        return rawQrUri;
+    }
+
+    private void UpdateRenderedQr(string rawQrUri)
+    {
+        string effective = BuildEffectiveQrUri(rawQrUri);
+        if (!string.Equals(_renderedOwnQrUri, effective, StringComparison.Ordinal))
+        {
+            _renderedOwnQrUri = effective;
+            _effectiveOwnQrUri = effective;
+            OwnPairQrImage = string.IsNullOrWhiteSpace(effective)
+                ? null
+                : QrImageHelper.GenerateQrImageSource(effective);
+            OnPropertyChanged(nameof(EffectiveOwnQrUri));
+            OnPropertyChanged(nameof(HasHostedCredentialsInQr));
+            OnPropertyChanged(nameof(OwnQrHeaderText));
+        }
+    }
+
     private void ApplyPairingSnapshot(DesktopPairingSnapshot snapshot)
     {
-        if (!string.Equals(_renderedOwnQrUri, snapshot.QrUri, StringComparison.Ordinal))
+        // Auto-rotate an expired Hotspot Share QR window while this PC is actively hosting Hotspot Share
+        // so the user never picks up their phone to find an expired QR screen.
+        if (_autoKeepQrAliveWhileHosting &&
+            !_disposed &&
+            _activeInlinePairingRow == null &&
+            snapshot.Phase == DesktopPairingPhase.Failed &&
+            snapshot.Message.Contains("expired", StringComparison.OrdinalIgnoreCase) &&
+            _hostedCredentialsProvider?.Invoke() is not null)
         {
-            _renderedOwnQrUri = snapshot.QrUri;
-            OwnPairQrImage = string.IsNullOrWhiteSpace(snapshot.QrUri)
-                ? null
-                : QrImageHelper.GenerateQrImageSource(snapshot.QrUri);
+            _ = _pairing.StartReadyAsync();
+            return;
         }
+
+        UpdateRenderedQr(snapshot.QrUri);
 
         if (_activeInlinePairingRow != null)
         {

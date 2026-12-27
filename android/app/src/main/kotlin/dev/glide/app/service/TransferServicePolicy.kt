@@ -167,4 +167,16 @@ object TransferServicePolicy {
         targetSessionId: String?,
         activeSessionId: String?
     ): Boolean = shouldAcceptSessionAction(targetSessionId, activeSessionId)
+
+    /**
+     * Distinguishes an active foreground transfer or pairing handshake from a passive
+     * Hotspot Share keep-alive notification so the idle receiver, notification upgrades,
+     * and clean keep-alive release are not self-blocked.
+     */
+    fun isBusyWithForegroundTransferOrPairing(
+        foreground: Boolean,
+        hotspotKeepAliveOnly: Boolean,
+        sessionActive: Boolean,
+        pairingBusy: Boolean
+    ): Boolean = (foreground && !hotspotKeepAliveOnly) || sessionActive || pairingBusy
 }

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text;
 using Glide.Core.Discovery;
 using Glide.Core.Pairing;
@@ -112,6 +113,62 @@ public sealed class HotspotShareDecouplingAndBidirectionalTests
             Assert.InRange(telemetry.SignalPercent, 0, 100);
             Assert.InRange(telemetry.RxRateMbps, 0, 50_000);
             Assert.InRange(telemetry.TxRateMbps, 0, 50_000);
+        }
+    }
+
+    [Fact]
+    public async Task SuperGlideViewModel_StartHostedQrAsync_WrapsPairV2WithHotspotCredentialsAndHostEndpoint()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "glide-sg-qr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        using var listener = new Glide.Transport.Sockets.TlsSocketListener(0);
+        using var mdns = new MdnsDiscoveryService();
+        try
+        {
+            var trust = new DesktopPersistentTrustManager(
+                new DesktopPersistentIdentityStore(Path.Combine(tempDir, "id")),
+                new DesktopTrustStore(Path.Combine(tempDir, "trust.json")));
+            trust.Initialize();
+
+            var invMgr = new DesktopInvitationManager
+            {
+                HostedHotspotAddressProvider = () => "192.168.137.1",
+                PreferHostedHotspotOnly = true,
+                PreserveOnNetworkChangePredicate = () => true
+            };
+
+            using var hotspotSvc = new WindowsHotspotService();
+            using var vm = new SuperGlideViewModel(
+                trust,
+                invMgr,
+                mdns,
+                hotspotSvc,
+                _ => Task.FromResult(listener),
+                () => { },
+                () => false,
+                _ => null,
+                _ => { },
+                () => { },
+                action => action(),
+                hostedCredentialsProvider: () => ("GLIDE-BR1-9X2K-LAPTOP", "glide-pass-9876", HotspotInvitationCodec.SecurityWpa2));
+
+            await vm.StartHostedQrAsync();
+
+            Assert.True(vm.IsShowingOwnPairCode);
+            Assert.True(vm.HasHostedCredentialsInQr);
+            Assert.StartsWith(HotspotInvitationCodec.Prefix, vm.EffectiveOwnQrUri, StringComparison.Ordinal);
+
+            HotspotInvitation decoded = HotspotInvitationCodec.Decode(vm.EffectiveOwnQrUri);
+            Assert.True(decoded.IsPairOnly);
+            Assert.Equal("GLIDE-BR1-9X2K-LAPTOP", decoded.Ssid);
+            Assert.Equal("glide-pass-9876", decoded.Passphrase);
+            Assert.Single(decoded.TargetEndpoints);
+            Assert.Equal("192.168.137.1", decoded.TargetEndpoints[0].Address);
+            Assert.Equal(listener.BoundPort, decoded.TargetEndpoints[0].Port);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
 }

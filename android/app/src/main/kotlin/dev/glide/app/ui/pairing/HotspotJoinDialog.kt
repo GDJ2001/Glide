@@ -72,17 +72,22 @@ internal fun HotspotJoinDialog(
     }
     var joining by remember(invitation) { mutableStateOf(false) }
     var joinJob by remember(invitation) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var manual by androidx.compose.runtime.saveable.rememberSaveable(invitation.pairing.invitationId) {
+    var manual by androidx.compose.runtime.saveable.rememberSaveable(invitation.invitationId) {
         mutableStateOf(false)
     }
-    var attempted by androidx.compose.runtime.saveable.rememberSaveable(invitation.pairing.invitationId) {
+    var attempted by androidx.compose.runtime.saveable.rememberSaveable(invitation.invitationId) {
         mutableStateOf(false)
     }
     var notice by remember(invitation) { mutableStateOf<String?>(null) }
     val setup = rememberConnectionSetup()
     val completeJoin: () -> Unit = {
-        val expiresAt = invitation.pairing.expiresAt.toLongOrNull() ?: 0L
+        val expiresAt = invitation.expiresAt.toLongOrNull() ?: 0L
         if (expiresAt + 300L > Instant.now().epochSecond) {
+            dev.glide.app.service.TransferService.startHotspotShareKeepAlive(
+                context = context,
+                ssid = invitation.ssid,
+                startIdleReceiver = false
+            )
             onReady()
         } else {
             AndroidHotspotConnections.cancelJoin()
@@ -104,9 +109,10 @@ internal fun HotspotJoinDialog(
                             context = context,
                             ssid = invitation.ssid,
                             password = invitation.passphrase,
-                            expiresAtSeconds = invitation.pairing.expiresAt.toLong(),
+                            expiresAtSeconds = invitation.expiresAt.toLong(),
                             security = invitation.security,
-                            targetEndpoints = invitation.pairing.endpoints
+                            targetEndpoints = invitation.targetEndpoints,
+                            persistentBridge = true
                         )) {
                         completeJoin()
                     } else {
@@ -119,12 +125,31 @@ internal fun HotspotJoinDialog(
             }
         }
     }
+    @Suppress("DEPRECATION")
+    fun isConnectedToTargetSsid(expectedSsid: String): Boolean? {
+        val wifi = context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+            ?: return null
+        val raw = runCatching { wifi.connectionInfo?.ssid }.getOrNull()?.trim()?.trim('"')
+        if (raw.isNullOrBlank() || raw.equals("<unknown ssid>", ignoreCase = true) || raw == "0x") {
+            return null
+        }
+        return raw.equals(expectedSsid, ignoreCase = true)
+    }
+
     suspend fun isOnHotspotSubnet(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
+        val ssidMatch = isConnectedToTargetSsid(invitation.ssid)
+        if (ssidMatch == false) {
+            return@withContext false
+        }
+        val primaryEndpoints = invitation.targetEndpoints.take(1)
+        if (primaryEndpoints.isEmpty()) {
+            return@withContext ssidMatch == true
+        }
         LanNetworkScope(context.applicationContext).use { network ->
             network.refreshExtraLocalInterfaces()
             withTimeoutOrNull(timeoutMs) {
                 network.networkState.filterIsInstance<LanNetworkState.Available>().first { state ->
-                    invitation.pairing.endpoints.any { endpoint ->
+                    primaryEndpoints.any { endpoint ->
                         LanAddressValidator.validateAddress(endpoint.address, state.subnets) ==
                             LanAddressValidationResult.Valid
                     }
@@ -164,7 +189,9 @@ internal fun HotspotJoinDialog(
             attempted = true
             joining = true
             val alreadyConnected = try {
-                isOnHotspotSubnet(400L)
+                val activeBridgeSsid = AndroidHotspotConnections.activePersistentBridgeSsid.value
+                (activeBridgeSsid != null && activeBridgeSsid.equals(invitation.ssid, ignoreCase = true)) ||
+                    (isConnectedToTargetSsid(invitation.ssid) != false && isOnHotspotSubnet(400L))
             } finally {
                 joining = false
             }
@@ -217,8 +244,8 @@ internal fun HotspotJoinDialog(
         },
         title = {
             Text(
-                if (manual) "Join hotspot"
-                else "Connecting to ${invitation.pairing.name.ifBlank { "hotspot" }}"
+                if (manual) "Join Hotspot Share"
+                else "Connecting to ${invitation.peerDisplayName.ifBlank { "Hotspot Share" }}"
             )
         },
         text = {

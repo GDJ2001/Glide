@@ -150,11 +150,22 @@ object InvitationCodec {
     }
 
     /**
-     * Decodes either a v1 transfer invitation (`glide://pair/v1#`) or a v2 pair-only invitation (`glide://pair/v2#`).
+     * Decodes a v1 transfer invitation (`glide://pair/v1#`), a v2 pair-only invitation (`glide://pair/v2#`),
+     * or a Hotspot Share invitation (`glide://hotspot/v1#`).
      */
     fun decodeAny(rawUri: String): ParsedGlideInvitation {
         val trimmed = rawUri.trim()
         return when {
+            trimmed.startsWith(HotspotInvitationCodec.PREFIX) ->
+                ParsedGlideInvitation.HotspotV1(
+                    try {
+                        HotspotInvitationCodec.decode(trimmed)
+                    } catch (e: InvitationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw InvitationException(e.message ?: "Invalid hotspot invitation", e)
+                    }
+                )
             trimmed.startsWith(URI_PREFIX) -> ParsedGlideInvitation.TransferV1(decode(trimmed))
             trimmed.startsWith(URI_PREFIX_V2) -> ParsedGlideInvitation.PairOnlyV2(decodePairV2(trimmed))
             else -> throw InvitationException("Invalid URI scheme or prefix")

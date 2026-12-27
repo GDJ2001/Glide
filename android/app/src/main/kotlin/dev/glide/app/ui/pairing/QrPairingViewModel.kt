@@ -391,7 +391,25 @@ class QrPairingViewModel(
 
     fun onConnectionBlocked(message: String) {
         if (_scannerState.value is QrScannerUiState.Connecting ||
-            _scannerState.value is QrScannerUiState.PairOnlyConnecting) {
+            _scannerState.value is QrScannerUiState.PairOnlyConnecting
+        ) {
+            _scannerState.value = QrScannerUiState.Error(QrScanErrorReason.Custom(message))
+        }
+    }
+
+    /**
+     * Reports an immediate QR scan/validation or hotspot-handoff error while scanning,
+     * paused at confirmation, or stopped (without weakening [onConnectionBlocked]'s guard
+     * against stale async connection failures).
+     */
+    fun onScanBlocked(message: String) {
+        if (_scannerState.value is QrScannerUiState.Idle ||
+            _scannerState.value is QrScannerUiState.Scanning ||
+            _scannerState.value is QrScannerUiState.ConfirmationRequired ||
+            _scannerState.value is QrScannerUiState.PairOnlyConfirmationRequired ||
+            _scannerState.value is QrScannerUiState.Connecting ||
+            _scannerState.value is QrScannerUiState.PairOnlyConnecting
+        ) {
             _scannerState.value = QrScannerUiState.Error(QrScanErrorReason.Custom(message))
         }
     }

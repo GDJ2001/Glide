@@ -69,6 +69,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
 
     private readonly MdnsDiscoveryService _mdnsService = new();
     private readonly DesktopInvitationManager _pairInvitationManager = new();
+    private readonly DesktopInvitationManager _superGlideInvitationManager = new();
     private readonly DesktopPairingCoordinator _pairing;
     public SuperGlideViewModel SuperGlide { get; }
     private readonly IDesktopHotspotService _hotspotService = new WindowsHotspotService();
@@ -310,8 +311,17 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     public bool IsOfflineHotspotActive => IsDirectBridgeActive || IsPhoneHotspotConnected;
     public bool IsDirectBridgeIdleActionsVisible => !IsOfflineHotspotActive && !IsDirectBridgeBusy && !IsHotspotJoining;
     public bool IsDirectBridgeCancelVisible => (IsDirectBridgeBusy || IsHotspotJoining) && !IsOfflineHotspotActive;
-    public bool IsDirectBridgeConnectedBarVisible => IsOfflineHotspotActive;
-    public bool IsDirectBridgeClientConnected => (IsDirectBridgeActive && !_directBridgeSnapshot.IsHosting) || IsPhoneHotspotConnected;
+    public bool IsDirectBridgeConnectedBarVisible =>
+        (_directBridgeSnapshot.IsHosting &&
+         _directBridgeSnapshot.Phase is DirectBridgePhase.HostingWaitingForPeer or DirectBridgePhase.Bridged) ||
+        IsDirectBridgeClientConnected;
+    public bool IsDirectBridgeClientConnected =>
+        (!_directBridgeSnapshot.IsHosting &&
+         _directBridgeSnapshot.Phase is DirectBridgePhase.Bridged
+             or DirectBridgePhase.BridgedWaitingForGlide
+             or DirectBridgePhase.FirewallSuspected
+             or DirectBridgePhase.Recovering) ||
+        IsPhoneHotspotConnected;
     public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
     public bool HasDirectBridgeSteps => DirectBridgeSteps.Count > 0;
     public bool IsDirectBridgeStepsVisible => HasDirectBridgeSteps && _directBridgeSnapshot.Phase != DirectBridgePhase.Bridged;
@@ -333,7 +343,9 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             {
                 return "Hotspot Share active";
             }
-            if (!string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
+            if (!IsDirectBridgeHosting &&
+                _directBridgeSnapshot.Phase != DirectBridgePhase.StartingHost &&
+                !string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
             {
                 return $"Connected to {_directBridgeSnapshot.ActiveHostDisplayName}";
             }
@@ -615,13 +627,17 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
 
         InitializePersistentTrust();
         RefreshTrustedDevices();
+        _superGlideInvitationManager.HostedHotspotAddressProvider = ResolveHostedHotspotIpForQr;
+        _superGlideInvitationManager.PreferHostedHotspotOnly = true;
+        _superGlideInvitationManager.PreserveOnNetworkChangePredicate = () =>
+            IsPcHotspotActive || IsOfflineHotspotActive || SuperGlide?.IsActive == true || SuperGlide?.IsPairingSessionBusy == true;
         _pairing = new DesktopPairingCoordinator(
             _trustManager, _pairInvitationManager, _mdnsService,
             () => Environment.MachineName, EnsurePairListenerAsync, ReleasePairListener,
             () => IsTransferActive || _transferRuntime.IsBusy || Transfer.IsPaused);
         SuperGlide = new SuperGlideViewModel(
             _trustManager,
-            _pairInvitationManager,
+            _superGlideInvitationManager,
             _mdnsService,
             _hotspotService,
             EnsurePairListenerAsync,
@@ -634,7 +650,11 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 RefreshTrustedDevices();
                 RefreshSuperGlideFirewallStatus();
             },
-            RunOnUi);
+            RunOnUi,
+            hostedCredentialsProvider: () =>
+                IsPcHotspotActive && !string.IsNullOrWhiteSpace(PcHotspotSsid) && !string.IsNullOrWhiteSpace(PcHotspotPassphrase)
+                    ? (PcHotspotSsid, PcHotspotPassphrase, HotspotInvitationCodec.SecurityWpa2)
+                    : null);
         _pairing.Changed += snapshot => RunOnUi(() =>
         {
             if (snapshot.Phase is DesktopPairingPhase.Idle or DesktopPairingPhase.Success or DesktopPairingPhase.Failed)
@@ -711,7 +731,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         StartBridgePairReadyCommand = new RelayCommand(() =>
         {
             CurrentTab = "Hotspot Share";
-            _ = SuperGlide.PairingCoordinator.StartReadyAsync();
+            _ = SuperGlide.StartHostedQrAsync();
         });
         ToggleManualHotspotFallbackCommand = new RelayCommand(() => ShowManualHotspotFallback = !ShowManualHotspotFallback);
         ExecuteDirectBridgeFixCommand = new RelayCommand(() => _ = ExecuteDirectBridgeFixSafelyAsync());
@@ -2318,7 +2338,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         }
 
         _invitationAuthority.RevokeActive();
-        RefreshReceiverInvitation();
+        RefreshReceiverInvitation(overrideHostRole: HotspotInvitationCodec.RoleSender);
         if (_activeInvitation == null)
         {
             StatusMessage = "Glide could not create a pairing QR code. Try again.";
@@ -2940,7 +2960,25 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         }
     }
 
-    private void RefreshReceiverInvitation()
+    private string? ResolveHostedHotspotIpForQr()
+    {
+        if (!IsPcHotspotActive && !IsDirectBridgeHosting)
+        {
+            return null;
+        }
+
+        string? activeIp = _hotspotService.ActiveHost?.LocalIpAddress ?? _directBridgeSnapshot.ActiveLocalIp;
+        if (!string.IsNullOrWhiteSpace(activeIp))
+        {
+            return activeIp.Trim();
+        }
+
+        return WindowsHotspotService.ResolveWindowsHotspotHostIpOrDefault();
+    }
+
+    private void RefreshReceiverInvitation() => RefreshReceiverInvitation(overrideHostRole: null);
+
+    private void RefreshReceiverInvitation(string? overrideHostRole)
     {
         if (_listener == null || !IsListening)
         {
@@ -2969,10 +3007,17 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             DateTimeOffset.UtcNow
                 .ToUnixTimeSeconds() + 120;
 
-        List<string> preferredLanIps = DesktopInvitationManager
-            .EvaluateReadiness(SystemNetworkSnapshotProvider.Instance.GetSnapshot())
-            .CandidateAddresses
-            .ToList();
+        bool wrapHotspotQr = IsPcHotspotActive &&
+                             !string.IsNullOrWhiteSpace(PcHotspotSsid) &&
+                             !string.IsNullOrWhiteSpace(PcHotspotPassphrase);
+        string? exclusiveHotspotIp = wrapHotspotQr ? ResolveHostedHotspotIpForQr() : null;
+
+        List<string> preferredLanIps = !string.IsNullOrWhiteSpace(exclusiveHotspotIp)
+            ? new List<string> { exclusiveHotspotIp }
+            : _pairInvitationManager
+                .AssessReadiness()
+                .CandidateAddresses
+                .ToList();
 
         if (preferredLanIps.Count == 0)
         {
@@ -2983,15 +3028,16 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 .Select(ip => ip.ToString())
                 .Where(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal))
                 .OrderBy(ip =>
-                    ip.StartsWith("192.168.", StringComparison.Ordinal) ? 0 :
-                    ip.StartsWith("10.", StringComparison.Ordinal) ? 1 : 2)
+                    ip.StartsWith("192.168.137.", StringComparison.Ordinal) ? 0 :
+                    ip.StartsWith("192.168.", StringComparison.Ordinal) ? 1 :
+                    ip.StartsWith("10.", StringComparison.Ordinal) ? 2 : 3)
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
         }
 
         var endpoints =
             preferredLanIps
-                .Take(2)
+                .Take(LanInvitation.MaxEndpoints)
                 .Select(ip =>
                     new LanEndpoint(
                         ip,
@@ -3025,17 +3071,39 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 invitation);
         _activeInvitation =
             canonicalInvitation;
-        ActiveInvitationUri =
-            InvitationCodec.Encode(
-                canonicalInvitation);
+
+        string encodedUri = InvitationCodec.Encode(canonicalInvitation);
+        if (wrapHotspotQr)
+        {
+            try
+            {
+                string hostRole = overrideHostRole ??
+                                  (_hostedSendRequest != null
+                                      ? HotspotInvitationCodec.RoleSender
+                                      : HotspotInvitationCodec.RoleReceiver);
+                encodedUri = HotspotInvitationCodec.Encode(
+                    new HotspotInvitation(
+                        PcHotspotSsid,
+                        PcHotspotPassphrase,
+                        canonicalInvitation,
+                        hostRole,
+                        HotspotInvitationCodec.SecurityWpa2));
+            }
+            catch
+            {
+                // Fall back to standard LAN URI if custom SSID/passphrase exceeds hotspot codec bounds.
+            }
+        }
+
+        ActiveInvitationUri = encodedUri;
 
         _mdnsService.StartAdvertising(
             deviceName:
                 Environment.MachineName,
             port: ListeningPort,
             presenceId:
-                _pairing.ActiveWindowPresenceId ?? canonicalInvitation.Presence,
-            pairReady: _pairing.IsReadyWindowActive,
+                SuperGlide.PairingCoordinator.ActiveWindowPresenceId ?? _pairing.ActiveWindowPresenceId ?? canonicalInvitation.Presence,
+            pairReady: _pairing.IsReadyWindowActive || SuperGlide.PairingCoordinator.IsReadyWindowActive,
             trustedReconnectSupported: true);
     }
 
@@ -3148,6 +3216,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             {
                 RefreshReceiverInvitation();
             }
+            await SuperGlide.StartHostedQrAsync();
         }
         catch (Exception ex)
         {
@@ -3266,6 +3335,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 return;
             }
             _hotspotDiscovery.StopBackgroundHostPeerWatch();
+            SuperGlide.NotifyHostedHotspotStopped();
             await _directBridge.DisconnectBridgeAsync();
             IsPcHotspotActive = false;
             ShowHostManualCredentials = false;
@@ -3301,6 +3371,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                     : $"Hotspot Share '{info.Ssid}' ({info.ActiveBand}) active on {info.LocalIpAddress}.";
                 _mdnsService.NotifyNetworkInterfacesChanged();
                 RefreshNetworkInfo();
+                if (IsListening) RefreshReceiverInvitation();
+                await SuperGlide.StartHostedQrAsync();
             }
         }
         catch (Exception ex)
@@ -3717,6 +3789,14 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
 
         _mdnsService.NotifyNetworkInterfacesChanged();
         RefreshNetworkInfo();
+        if (hotspot.IsPairOnly && hotspot.PairOnlyPairing is not null)
+        {
+            CurrentTab = "Hotspot Share";
+            await SuperGlide.PairingCoordinator.PairWithLinkAsync(
+                InvitationCodec.EncodePairV2(hotspot.PairOnlyPairing));
+            return;
+        }
+
         _pairedInvitation = hotspot.Pairing;
         if (string.Equals(hotspot.HostRole, HotspotInvitationCodec.RoleSender, StringComparison.Ordinal))
         {

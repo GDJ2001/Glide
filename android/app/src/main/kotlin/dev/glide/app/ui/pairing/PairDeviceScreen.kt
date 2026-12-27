@@ -383,7 +383,7 @@ private fun SuperGlideSection(
     onOpenQrScanner: () -> Unit,
     onOpenWifiSettings: () -> Unit
 ) {
-    var showQrFallback by rememberSaveable { mutableStateOf(false) }
+    var showQrFallback by rememberSaveable { mutableStateOf(true) }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         // Wi-Fi capability & suitability card

@@ -354,7 +354,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                 Failure: finalFailure);
         }
 
-        string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
+        string? ip = await WaitForHotspotIpAsync(_startedTether, cancellationToken).ConfigureAwait(false);
         if (IPAddress.TryParse(ip, out IPAddress? hostIp))
         {
             lock (_dhcpLock)
@@ -362,18 +362,10 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                 _activeHostIp = hostIp;
             }
 
-            // Retry binding the embedded DHCPv4 responder on hostIp:67 while Windows settles the
-            // virtual adapter (e.g. Hyper-V/WSL2 SharedAccess binds only 172.29.x.x:67 and leaves
-            // 192.168.137.1:67 free, so a single-shot attempt during adapter bring-up can miss).
-            for (int attempt = 0; attempt < 8; attempt++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (TryEnsureDhcpResponder(hostIp))
-                {
-                    break;
-                }
-                await Task.Delay(350, cancellationToken).ConfigureAwait(false);
-            }
+            // Try binding the embedded DHCPv4 responder immediately if the virtual adapter is already Up;
+            // otherwise the background watchdog binds within 1.5s as soon as the first station brings it Up
+            // without stalling Hotspot Share startup or QR rendering.
+            _ = TryEnsureDhcpResponder(hostIp);
 
             lock (_dhcpLock)
             {
@@ -381,8 +373,8 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                 _dhcpWatchdog = new Timer(
                     _ => EnsureDhcpWatchdogTick(),
                     null,
-                    TimeSpan.FromSeconds(2),
-                    TimeSpan.FromSeconds(2));
+                    TimeSpan.FromMilliseconds(1500),
+                    TimeSpan.FromMilliseconds(1500));
             }
         }
 
@@ -896,16 +888,25 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         }
     }
 
-    private static async Task<string?> WaitForHotspotIpAsync(CancellationToken cancellationToken)
+    private static async Task<string?> WaitForHotspotIpAsync(bool startedTether, CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + 8_000;
+        // Poll briefly (750 ms) in case the virtual adapter is already OperationalStatus.Up;
+        // when 0 clients are connected yet, many Windows drivers keep Microsoft Wi-Fi Direct Virtual Adapter
+        // Down until the first station associates, so return the deterministic Windows ICS host IP immediately.
+        long deadline = Environment.TickCount64 + 750;
         while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
         {
             string? ip = WindowsHotspotService.FindActiveWindowsHotspotIp();
             if (ip != null) return ip;
             await Task.Delay(250, cancellationToken).ConfigureAwait(false);
         }
-        return null;
+
+        string? liveIp = WindowsHotspotService.FindActiveWindowsHotspotIp();
+        if (liveIp != null) return liveIp;
+
+        return startedTether
+            ? WindowsHotspotService.ResolveWindowsHotspotHostIpOrDefault()
+            : WindowsHotspotService.FindDormantWindowsHotspotIp();
     }
 
     private bool TryEnsureDhcpResponder(IPAddress hostIp)

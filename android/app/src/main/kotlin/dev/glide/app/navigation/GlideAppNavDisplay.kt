@@ -289,6 +289,9 @@ fun GlideAppNavDisplay(
                     onPairDevice = {
                         backStack.add(GlideRoute.PairDevice)
                     },
+                    onScanQr = {
+                        backStack.add(GlideRoute.QrScanner(purpose = QrScanPurpose.UNIVERSAL))
+                    },
                     onSelectPairedDevice = { peer ->
                         backStack.add(
                             GlideRoute.Selection(
@@ -1157,21 +1160,34 @@ fun GlideAppNavDisplay(
                         onReady = {
                             transferRuntime?.stopHotspotBleScan()
                             viewModel.stopAdvertising()
-                            transferRuntime?.prepareForNewTransfer(
-                                dev.glide.app.ui.pairing.PairingUiState.Connecting(
-                                    peerId = dev.glide.core.domain.PeerId("lan-${bleHotspot.pairing.invitationId}"),
-                                    peerName = bleHotspot.pairing.name,
-                                    deviceType = dev.glide.app.ui.discovery.DeviceType.fromDeviceName(bleHotspot.pairing.name)
+                            val transferInvite = bleHotspot.transferPairing
+                            if (transferInvite != null) {
+                                val enriched = transferInvite.copy(
+                                    endpoints = dev.glide.transport.lan.network.AndroidHotspotConnections
+                                        .enrichEndpointsWithActiveGateway(transferInvite.endpoints)
                                 )
-                            )
-                            dev.glide.app.service.TransferService.startLanReceiverPairing(
-                                context = context,
-                                invitation = bleHotspot.pairing,
-                                localDeviceName = receiveSettings.deviceName
-                            )
-                            backStack.add(
-                                GlideRoute.Transfer(sessionId = "receive-lan-${bleHotspot.pairing.invitationId}")
-                            )
+                                transferRuntime?.prepareForNewTransfer(
+                                    dev.glide.app.ui.pairing.PairingUiState.Connecting(
+                                        peerId = dev.glide.core.domain.PeerId("lan-${enriched.invitationId}"),
+                                        peerName = enriched.name,
+                                        deviceType = dev.glide.app.ui.discovery.DeviceType.fromDeviceName(enriched.name)
+                                    )
+                                )
+                                dev.glide.app.service.TransferService.startLanReceiverPairing(
+                                    context = context,
+                                    invitation = enriched,
+                                    localDeviceName = receiveSettings.deviceName
+                                )
+                                backStack.add(
+                                    GlideRoute.Transfer(sessionId = "receive-lan-${enriched.invitationId}")
+                                )
+                            } else {
+                                dev.glide.app.service.TransferService.startHotspotShareKeepAlive(
+                                    context = context,
+                                    ssid = bleHotspot.ssid,
+                                    startIdleReceiver = true
+                                )
+                            }
                             pendingBleHotspot = null
                         },
                         onDismiss = {
@@ -1626,10 +1642,14 @@ fun GlideAppNavDisplay(
                 val viewModel = androidx.lifecycle.viewmodel.compose.viewModel<dev.glide.app.ui.pairing.QrPairingViewModel>()
                 val scannerState by viewModel.scannerState.collectAsStateWithLifecycle()
                 val context = androidx.compose.ui.platform.LocalContext.current
-                val pairOnlyViewModel = if ((route.purpose == QrScanPurpose.PAIR_ONLY ||
-                        route.purpose == QrScanPurpose.UNIVERSAL) && persistentTrustManager != null) {
-                    val factory = androidx.compose.runtime.remember(context, persistentTrustManager) {
-                        dev.glide.app.ui.pairing.PairOnlyViewModel.factory(context, persistentTrustManager)
+                val qrSettingsStore = androidx.compose.runtime.remember(customSettingsStore, context) {
+                    customSettingsStore ?: dev.glide.app.di.DatabaseModule.provideSettingsStore(context)
+                }
+                val qrSettings by qrSettingsStore.settingsFlow
+                    .collectAsStateWithLifecycle(initialValue = dev.glide.core.ports.GlideSettings())
+                val pairOnlyViewModel = if (persistentTrustManager != null) {
+                    val factory = androidx.compose.runtime.remember(context, persistentTrustManager, qrSettingsStore) {
+                        dev.glide.app.ui.pairing.PairOnlyViewModel.factory(context, persistentTrustManager, qrSettingsStore)
                     }
                     androidx.lifecycle.viewmodel.compose.viewModel<dev.glide.app.ui.pairing.PairOnlyViewModel>(factory = factory)
                 } else null
@@ -1640,11 +1660,6 @@ fun GlideAppNavDisplay(
                     dev.glide.transport.lan.network.AndroidHotspotConnections.closeUnclaimed()
                     viewModel.retryScan()
                 }
-                val qrSettingsStore = androidx.compose.runtime.remember(customSettingsStore, context) {
-                    customSettingsStore ?: dev.glide.app.di.DatabaseModule.provideSettingsStore(context)
-                }
-                val qrSettings by qrSettingsStore.settingsFlow
-                    .collectAsStateWithLifecycle(initialValue = dev.glide.core.ports.GlideSettings())
                 val startLanSender: (dev.glide.core.pairing.LanInvitation) -> Unit = { invitation ->
                     if (transferRuntime != null) {
                         transferRuntime.prepareForNewTransfer(
@@ -1702,7 +1717,7 @@ fun GlideAppNavDisplay(
                         when (event) {
                             is dev.glide.app.ui.pairing.QrPairingEvent.PairOnlyConfirmed -> {
                                 if (pairOnlyViewModel == null) {
-                                    viewModel.onConnectionBlocked("Pairing is unavailable. Restart Glide and try again.")
+                                    viewModel.onScanBlocked("Pairing is unavailable. Restart Glide and try again.")
                                 } else {
                                     setup.start(ConnectionKind.Lan) { pairOnlyViewModel.start(event.invitation) }
                                 }
@@ -1755,7 +1770,7 @@ fun GlideAppNavDisplay(
                                 )
                             }.getOrNull()
                             if (decoded == null) {
-                                viewModel.onConnectionBlocked("This Hotspot Share code is invalid or has expired.")
+                                viewModel.onScanBlocked("This Hotspot Share code is invalid or has expired.")
                             } else {
                                 hotspotInvitationUri = value
                             }
@@ -1767,13 +1782,37 @@ fun GlideAppNavDisplay(
                         invitation = hotspot,
                         onReady = {
                             hotspotInvitationUri = null
-                            if (hotspot.hostRole == dev.glide.core.pairing.HotspotInvitationCodec.ROLE_SENDER ||
-                                route.purpose == QrScanPurpose.RECEIVE_FROM_SENDER
-                            ) {
-                                viewModel.stopScanning()
-                                startLanReceiver(hotspot.pairing)
+                            viewModel.stopScanning()
+                            val resolvedBatchId = route.batchId
+                                ?: dev.glide.app.ui.selection.SelectedTransferStore.getActive()?.batch?.id?.value
+                            val pairOnlyV2 = hotspot.pairOnlyPairing
+                            if (hotspot.isPairOnly && pairOnlyV2 != null) {
+                                val enrichedV2 = pairOnlyV2.copy(
+                                    endpoints = dev.glide.transport.lan.network.AndroidHotspotConnections
+                                        .enrichEndpointsWithActiveGateway(pairOnlyV2.endpoints)
+                                )
+                                if (pairOnlyViewModel == null) {
+                                    viewModel.onScanBlocked("Pairing is unavailable. Restart Glide and try again.")
+                                } else {
+                                    pairOnlyViewModel.start(enrichedV2)
+                                }
                             } else {
-                                viewModel.onQrCodeScanned(dev.glide.core.pairing.InvitationCodec.encode(hotspot.pairing))
+                                val rawTransfer = hotspot.pairing
+                                val enrichedTransfer = rawTransfer.copy(
+                                    endpoints = dev.glide.transport.lan.network.AndroidHotspotConnections
+                                        .enrichEndpointsWithActiveGateway(rawTransfer.endpoints)
+                                )
+                                if (hotspot.hostRole == dev.glide.core.pairing.HotspotInvitationCodec.ROLE_SENDER) {
+                                    startLanReceiver(enrichedTransfer)
+                                } else if (resolvedBatchId != null) {
+                                    startLanSender(enrichedTransfer)
+                                } else {
+                                    backStack.add(
+                                        GlideRoute.Selection(
+                                            pendingLanInvitation = dev.glide.core.pairing.InvitationCodec.encode(enrichedTransfer)
+                                        )
+                                    )
+                                }
                             }
                         },
                         onDismiss = {
@@ -1827,15 +1866,62 @@ fun GlideAppNavDisplay(
                             confirmButton = { androidx.compose.material3.Button(onClick = { pairOnlyViewModel?.approve() }) { androidx.compose.material3.Text("Approve") } },
                             dismissButton = { androidx.compose.material3.TextButton(onClick = { pairOnlyViewModel?.decline() }) { androidx.compose.material3.Text("Decline") } }
                         )
-                    is dev.glide.app.ui.pairing.PairOnlyUiState.Complete ->
+                    is dev.glide.app.ui.pairing.PairOnlyUiState.Complete -> {
+                        androidx.compose.runtime.LaunchedEffect(state.peerFingerprintHex) {
+                            transferRuntime?.refreshPersistentTrustState()
+                            val activeSsid = dev.glide.transport.lan.network.AndroidHotspotConnections
+                                .activePersistentBridgeSsid.value
+                            val resolvedBatchId = route.batchId
+                                ?: dev.glide.app.ui.selection.SelectedTransferStore.getActive()?.batch?.id?.value
+                            if (resolvedBatchId != null && !state.peerFingerprintHex.isNullOrBlank() && transferRuntime != null) {
+                                pairOnlyViewModel?.dismiss()
+                                transferRuntime.prepareForNewTransfer(
+                                    dev.glide.app.ui.pairing.PairingUiState.Connecting(
+                                        peerId = dev.glide.core.domain.PeerId("saved-${state.peerFingerprintHex.take(16)}"),
+                                        peerName = state.peerName,
+                                        deviceType = dev.glide.app.ui.discovery.DeviceType.fromDeviceName(state.peerName)
+                                    )
+                                )
+                                dev.glide.app.service.TransferService.startTrustedSender(
+                                    context = context,
+                                    selectionId = dev.glide.core.domain.BatchId(resolvedBatchId),
+                                    peerFingerprintHex = state.peerFingerprintHex,
+                                    localDeviceName = qrSettings.deviceName
+                                )
+                                if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+                                backStack.add(
+                                    GlideRoute.Transfer(
+                                        sessionId = "send-trusted-${state.peerFingerprintHex.take(12)}",
+                                        batchId = resolvedBatchId,
+                                        pairedPeerFingerprintHex = state.peerFingerprintHex
+                                    )
+                                )
+                            } else if (!activeSsid.isNullOrBlank()) {
+                                dev.glide.app.service.TransferService.startHotspotShareKeepAlive(
+                                    context = context,
+                                    ssid = activeSsid,
+                                    startIdleReceiver = true
+                                )
+                            }
+                        }
                         androidx.compose.material3.AlertDialog(
                             onDismissRequest = { pairOnlyViewModel?.dismiss() },
-                            title = { androidx.compose.material3.Text("Paired with ${state.peerName}") },
+                            title = { androidx.compose.material3.Text("Connected & paired with ${state.peerName}") },
+                            text = {
+                                androidx.compose.material3.Text(
+                                    if (!dev.glide.transport.lan.network.AndroidHotspotConnections.activePersistentBridgeSsid.value.isNullOrBlank()) {
+                                        "Hotspot Share is connected — you can now send and receive files directly at full speed."
+                                    } else {
+                                        "${state.peerName} is saved for instant sending and receiving."
+                                    }
+                                )
+                            },
                             confirmButton = { androidx.compose.material3.Button(onClick = {
                                 pairOnlyViewModel?.dismiss()
                                 if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
                             }) { androidx.compose.material3.Text("Done") } }
                         )
+                    }
                     is dev.glide.app.ui.pairing.PairOnlyUiState.Failure ->
                         androidx.compose.material3.AlertDialog(
                             onDismissRequest = { pairOnlyViewModel?.dismiss(); viewModel.retryScan() },

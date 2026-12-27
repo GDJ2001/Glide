@@ -59,6 +59,7 @@ class TransferService : Service() {
 
     private var notificationObserverJob: kotlinx.coroutines.Job? = null
     @Volatile private var foreground = false
+    @Volatile private var hotspotKeepAliveOnly = false
     @Volatile private var idleReceiver = false
     @Volatile private var latestStartId = 0
     @Volatile private var notificationSettings = dev.glide.core.ports.GlideSettings()
@@ -76,7 +77,7 @@ class TransferService : Service() {
         isRunning = true
         createNotificationChannel()
         runtime().attachServiceScope(serviceScope, onTransferStarting = {
-            if (foreground) true else startForegroundWithNotification().also { started ->
+            if (foreground && !hotspotKeepAliveOnly) true else startForegroundWithNotification().also { started ->
                 if (started) startNotificationUpdates()
             }
         }, onVerifiedCompletion = ::postCompletion, onTerminal = ::handleTerminalTeardown)
@@ -109,6 +110,7 @@ class TransferService : Service() {
         }
         if (action in ACTIVE_FOREGROUND_ACTIONS) {
             idleReceiver = false
+            hotspotKeepAliveOnly = false
         }
 
         when (action) {
@@ -311,11 +313,13 @@ class TransferService : Service() {
             ACTION_HOLD_HOTSPOT_SHARE -> {
                 val ssid = intent?.getStringExtra(EXTRA_HOTSPOT_SSID)
                     ?: dev.glide.transport.lan.network.AndroidHotspotConnections.activePersistentBridgeSsid.value
+                val startIdle = intent?.getBooleanExtra(EXTRA_START_IDLE_RECEIVER, true) ?: true
                 startForegroundWithNotification(hotspotShareSsid = ssid)
-                if (!runtime().isSessionActive.value) {
+                if (startIdle && !runtime().isSessionActive.value && !isBusyWithForegroundTransferOrPairing()) {
                     idleReceiver = true
                     resolveDeviceNameAsync(null) { localDeviceName ->
                         if (!isBusyWithForegroundTransferOrPairing()) {
+                            runtime().refreshPersistentTrustState()
                             runtime().dispatch(
                                 TransferRuntimeCommand.StartLanReceiver(
                                     localDeviceName = localDeviceName,
@@ -329,12 +333,19 @@ class TransferService : Service() {
 
             ACTION_RELEASE_HOTSPOT_SHARE -> {
                 if (!runtime().isSessionActive.value && !isBusyWithForegroundTransferOrPairing()) {
+                    releaseTransferPerformanceLocks()
                     try {
                         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
                     } catch (_: Throwable) {}
                     foreground = false
-                    if (!idleReceiver) {
+                    hotspotKeepAliveOnly = false
+                    if (!idleReceiver || !foregroundUiActive) {
+                        if (idleReceiver) {
+                            runtime().dispatch(TransferRuntimeCommand.StopLanReceiver)
+                            runtime().dispatch(TransferRuntimeCommand.StopReceiveAvailability)
+                            idleReceiver = false
+                        }
                         stopSelfResult(startId)
                     }
                 }
@@ -443,8 +454,9 @@ class TransferService : Service() {
     }
 
     private fun startForegroundWithNotification(hotspotShareSsid: String? = null): Boolean {
-        val notification = if (!hotspotShareSsid.isNullOrBlank() && !runtime().isSessionActive.value) {
-            buildHotspotShareNotification(hotspotShareSsid)
+        val isKeepAliveOnly = !hotspotShareSsid.isNullOrBlank() && !runtime().isSessionActive.value
+        val notification = if (isKeepAliveOnly) {
+            buildHotspotShareNotification(hotspotShareSsid!!)
         } else {
             buildInitialNotification()
         }
@@ -460,6 +472,7 @@ class TransferService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             foreground = true
+            hotspotKeepAliveOnly = isKeepAliveOnly
             acquireTransferPerformanceLocks()
             return true
         } catch (e: SecurityException) {
@@ -603,6 +616,7 @@ class TransferService : Service() {
             transferNotificationManager.reset()
         } catch (_: Throwable) {}
         foreground = false
+        hotspotKeepAliveOnly = false
         val keepPausedListener = runtime().transferState.value is TransferUiState.Paused &&
             runtime().trustState.value.trustedPeers.isNotEmpty()
         val keepIdleListener = allowIdleKeepAlive &&
@@ -643,10 +657,14 @@ class TransferService : Service() {
 
     private fun isBusyWithForegroundTransferOrPairing(): Boolean {
         val pairing = runtime().pairingState.value
-        return foreground || runtime().isSessionActive.value ||
-            pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
-            pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying ||
-            pairing is dev.glide.app.ui.pairing.PairingUiState.Connected
+        return TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
+            foreground = foreground,
+            hotspotKeepAliveOnly = hotspotKeepAliveOnly,
+            sessionActive = runtime().isSessionActive.value,
+            pairingBusy = pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
+                pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying ||
+                pairing is dev.glide.app.ui.pairing.PairingUiState.Connected
+        )
     }
 
     override fun onDestroy() {
@@ -838,6 +856,7 @@ class TransferService : Service() {
         const val EXTRA_ATTEMPT_ID = "dev.glide.app.extra.ATTEMPT_ID"
         const val EXTRA_IS_LAN = "dev.glide.app.extra.IS_LAN"
         const val EXTRA_HOTSPOT_SSID = "dev.glide.app.extra.HOTSPOT_SSID"
+        private const val EXTRA_START_IDLE_RECEIVER = "dev.glide.app.extra.START_IDLE_RECEIVER"
         private const val EXTRA_IDLE_AUTO_START = "dev.glide.app.extra.IDLE_AUTO_START"
 
         const val NOTIFICATION_CHANNEL_ID = "glide_transfer_channel"
@@ -1020,10 +1039,15 @@ class TransferService : Service() {
             context.startService(intent)
         }
 
-        fun startHotspotShareKeepAlive(context: Context, ssid: String) {
+        fun startHotspotShareKeepAlive(
+            context: Context,
+            ssid: String,
+            startIdleReceiver: Boolean = true
+        ) {
             val intent = Intent(context, TransferService::class.java).apply {
                 action = ACTION_HOLD_HOTSPOT_SHARE
                 putExtra(EXTRA_HOTSPOT_SSID, ssid)
+                putExtra(EXTRA_START_IDLE_RECEIVER, startIdleReceiver)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

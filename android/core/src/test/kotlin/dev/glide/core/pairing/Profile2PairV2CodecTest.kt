@@ -104,9 +104,35 @@ class Profile2PairV2CodecTest {
             assertEquals("Update Glide to pair this device", e.message)
         }
 
-        // Ensure decodeAny routes both v1 and v2 accurately
+        // Ensure decodeAny routes v1, v2, and Hotspot Share pair-only v2 accurately
         assertTrue(InvitationCodec.decodeAny(v1Uri) is ParsedGlideInvitation.TransferV1)
         assertTrue(InvitationCodec.decodeAny(v2Uri) is ParsedGlideInvitation.PairOnlyV2)
+
+        val freshV2 = LanPairV2Invitation(
+            invitationId = java.util.UUID.randomUUID().toString().lowercase(),
+            presence = "0123456789abcdef0123456789abcdef",
+            name = "Laptop-PC",
+            platform = "windows",
+            endpoints = listOf(LanEndpoint("192.168.137.1", 42424)),
+            spkiSha256 = "b".repeat(64),
+            token = decodedV2.token,
+            expiresAt = (java.time.Instant.now().epochSecond + 120L).toString()
+        )
+        val hotspotPairV2 = HotspotInvitation.forPairOnly(
+            ssid = "GLIDE-BR1-7K3M-LAPTOP",
+            passphrase = "glide-bridge-psk-99",
+            pairOnlyPairing = freshV2
+        )
+        val encodedHotspotPairV2 = HotspotInvitationCodec.encode(hotspotPairV2)
+        val decodedHotspotPairV2 = HotspotInvitationCodec.decode(encodedHotspotPairV2)
+        assertTrue(decodedHotspotPairV2.isPairOnly)
+        assertEquals(HotspotInvitationCodec.ROLE_PAIR_ONLY, decodedHotspotPairV2.hostRole)
+        assertEquals("GLIDE-BR1-7K3M-LAPTOP", decodedHotspotPairV2.ssid)
+        assertEquals("glide-bridge-psk-99", decodedHotspotPairV2.passphrase)
+        assertEquals(freshV2.invitationId, decodedHotspotPairV2.invitationId)
+        assertEquals("192.168.137.1", decodedHotspotPairV2.targetEndpoints.first().address)
+        val anyHotspot = InvitationCodec.decodeAny(encodedHotspotPairV2)
+        assertTrue(anyHotspot is ParsedGlideInvitation.HotspotV1 && anyHotspot.invitation.isPairOnly)
 
         // 3. Invalid v2 cases
         for (invalid in v2.getValue("invalidCases").jsonArray) {

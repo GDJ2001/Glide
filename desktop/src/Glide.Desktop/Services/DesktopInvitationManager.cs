@@ -22,21 +22,77 @@ public sealed class DesktopInvitationManager
         _snapshotProvider.NetworkAddressChanged += OnNetworkAddressChanged;
     }
 
-    private void OnNetworkAddressChanged(object? sender, EventArgs e)
-    {
-        RevokeActive();
-        RevokeActivePairWindow();
-    }
-
     public LanInvitation? ActiveInvitation { get; private set; }
     public PairReadyWindowAuthority? ActivePairWindow { get; private set; }
     public LanInvitationAuthority Authority => _authority;
     public IDesktopNetworkSnapshotProvider SnapshotProvider => _snapshotProvider;
 
+    /// <summary>
+    /// Optional provider returning the active hosted Hotspot Share IPv4 address (e.g. 192.168.137.1)
+    /// so invitations minted before the first Wi-Fi client associates always place the hotspot host IP first.
+    /// </summary>
+    public Func<string?>? HostedHotspotAddressProvider { get; set; }
+
+    /// <summary>
+    /// When true and <see cref="HostedHotspotAddressProvider"/> returns a valid IPv4 address,
+    /// <see cref="AssessReadiness"/> returns ONLY that hotspot host IPv4 address (preventing
+    /// Ethernet/router/virtual-switch endpoints from leaking into Hotspot Share QR codes).
+    /// </summary>
+    public bool PreferHostedHotspotOnly { get; set; }
+
+    /// <summary>
+    /// Optional guard preventing <see cref="OnNetworkAddressChanged"/> from self-revoking active
+    /// Hotspot Share QR invitations/windows when the virtual hotspot adapter transitions Up upon client join.
+    /// </summary>
+    public Func<bool>? PreserveOnNetworkChangePredicate { get; set; }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        if (PreserveOnNetworkChangePredicate?.Invoke() == true)
+        {
+            return;
+        }
+
+        RevokeActive();
+        RevokeActivePairWindow();
+    }
+
     public DesktopInvitationReadiness AssessReadiness()
     {
         var snapshot = _snapshotProvider.GetSnapshot();
-        return EvaluateReadiness(snapshot);
+        var evaluated = EvaluateReadiness(snapshot);
+
+        string? hostedIp = HostedHotspotAddressProvider?.Invoke()?.Trim();
+        if (!string.IsNullOrWhiteSpace(hostedIp) &&
+            IPAddress.TryParse(hostedIp, out IPAddress? parsedHosted) &&
+            parsedHosted.AddressFamily == AddressFamily.InterNetwork &&
+            !IPAddress.IsLoopback(parsedHosted) &&
+            !IsLinkLocal(parsedHosted))
+        {
+            string canonicalHosted = parsedHosted.ToString();
+            if (PreferHostedHotspotOnly)
+            {
+                return new DesktopInvitationReadiness(
+                    Status: DesktopInvitationReadinessStatus.Ready,
+                    CandidateAddresses: new[] { canonicalHosted },
+                    PrimaryAddress: canonicalHosted);
+            }
+
+            var merged = new List<string>(1 + evaluated.CandidateAddresses.Count) { canonicalHosted };
+            foreach (string addr in evaluated.CandidateAddresses)
+            {
+                if (!string.Equals(addr, canonicalHosted, StringComparison.Ordinal))
+                {
+                    merged.Add(addr);
+                }
+            }
+            return new DesktopInvitationReadiness(
+                Status: DesktopInvitationReadinessStatus.Ready,
+                CandidateAddresses: merged,
+                PrimaryAddress: canonicalHosted);
+        }
+
+        return evaluated;
     }
 
     public static DesktopInvitationReadiness EvaluateReadiness(IEnumerable<DesktopNetworkInterface> interfaces)
@@ -272,6 +328,7 @@ public sealed class DesktopInvitationManager
     private static bool IsHotspotAdapter(DesktopNetworkInterface iface) =>
         iface.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
         iface.Description.Contains("Hosted Network", StringComparison.OrdinalIgnoreCase) ||
+        iface.Name.Contains("Local Area Connection*", StringComparison.OrdinalIgnoreCase) ||
         iface.Name.StartsWith("ap", StringComparison.OrdinalIgnoreCase) ||
         iface.Name.Contains("hotspot", StringComparison.OrdinalIgnoreCase);
 

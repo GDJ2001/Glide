@@ -82,6 +82,7 @@ fun HomeScreen(
     pairedDevices: List<TrustedPeerRecord> = emptyList(),
     onlinePairedFingerprints: Set<String> = emptySet(),
     onPairDevice: () -> Unit = {},
+    onScanQr: (() -> Unit)? = null,
     onSelectPairedDevice: (TrustedPeerRecord) -> Unit = {},
     recentActivities: List<RecentActivity> = emptyList(),
     onOpenRecentActivity: (String) -> Unit = {},
@@ -138,7 +139,9 @@ fun HomeScreen(
                         .height(40.dp)
                         .padding(vertical = 4.dp)
                 )
-
+                if (onScanQr != null) {
+                    GlideIconAction(Icons.Default.QrCodeScanner, "Scan QR code", onScanQr)
+                }
             }
         }
 
@@ -238,7 +241,7 @@ fun HomeScreen(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Paired devices", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                GlideIconAction(Icons.Default.QrCodeScanner, "Pair device", onPairDevice)
+                GlideIconAction(Icons.Default.Devices, "Pair device", onPairDevice)
             }
             if (pairedDevices.isEmpty()) {
                 Text("No paired devices yet.", style = MaterialTheme.typography.bodyMedium,

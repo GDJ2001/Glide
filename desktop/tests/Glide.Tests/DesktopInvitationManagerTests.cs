@@ -177,4 +177,94 @@ public sealed class DesktopInvitationManagerTests
 
         Assert.Null(manager.ActiveInvitation);
     }
+
+    [Fact]
+    public void HostedHotspotMode_PrependsHotspotIpEvenWhenOfflineAndPreservesTokensOnClientJoin()
+    {
+        var provider = new TestNetworkSnapshotProvider();
+        // Simulate offline laptop where Microsoft Wi-Fi Direct Virtual Adapter is still Down before phone joins.
+        provider.SetInterfaces(new List<DesktopNetworkInterface>());
+
+        bool hotspotActive = true;
+        var manager = new DesktopInvitationManager(provider)
+        {
+            HostedHotspotAddressProvider = () => hotspotActive ? "192.168.137.1" : null,
+            PreserveOnNetworkChangePredicate = () => hotspotActive
+        };
+
+        var readiness = manager.AssessReadiness();
+        Assert.Equal(DesktopInvitationReadinessStatus.Ready, readiness.Status);
+        Assert.Equal("192.168.137.1", readiness.PrimaryAddress);
+
+        var invitation = manager.CreateInvitation(
+            spkiSha256: new string('a', 64),
+            deviceName: "Laptop-PC",
+            listeningPort: 42424);
+        Assert.Equal("192.168.137.1", invitation.Endpoints[0].Address);
+
+        // Phone joins Wi-Fi hotspot -> Local Area Connection* 10 transitions Up and fires NetworkAddressChanged.
+        provider.SetInterfaces(new List<DesktopNetworkInterface>
+        {
+            new(
+                Id: "wfd0",
+                Name: "Local Area Connection* 10",
+                InterfaceType: NetworkInterfaceType.Wireless80211,
+                OperationalStatus: OperationalStatus.Up,
+                UnicastAddresses: [new DesktopUnicastAddress(IPAddress.Parse("192.168.137.1"), IPAddress.Parse("255.255.255.0"), 24)],
+                GatewayAddresses: Array.Empty<IPAddress>())
+        });
+        provider.FireNetworkAddressChanged();
+
+        // Active QR token must NOT be self-revoked when the phone connects to Hotspot Share!
+        Assert.NotNull(manager.ActiveInvitation);
+        Assert.Equal(invitation.InvitationId, manager.ActiveInvitation!.InvitationId);
+    }
+
+    [Fact]
+    public void PreferHostedHotspotOnly_ExcludesRouterAndVirtualEndpointsFromHotspotQr()
+    {
+        var provider = new TestNetworkSnapshotProvider();
+        provider.SetInterfaces(new List<DesktopNetworkInterface>
+        {
+            new(
+                Id: "eth0",
+                Name: "Ethernet",
+                InterfaceType: NetworkInterfaceType.Ethernet,
+                OperationalStatus: OperationalStatus.Up,
+                UnicastAddresses: [new DesktopUnicastAddress(IPAddress.Parse("192.168.0.224"), IPAddress.Parse("255.255.255.0"), 24)],
+                GatewayAddresses: [IPAddress.Parse("192.168.0.1")]),
+            new(
+                Id: "veth0",
+                Name: "vEthernet (Default Switch)",
+                InterfaceType: NetworkInterfaceType.Ethernet,
+                OperationalStatus: OperationalStatus.Up,
+                UnicastAddresses: [new DesktopUnicastAddress(IPAddress.Parse("172.29.64.1"), IPAddress.Parse("255.255.240.0"), 20)],
+                GatewayAddresses: Array.Empty<IPAddress>()),
+            new(
+                Id: "wfd0",
+                Name: "Local Area Connection* 10",
+                InterfaceType: NetworkInterfaceType.Wireless80211,
+                OperationalStatus: OperationalStatus.Up,
+                UnicastAddresses: [new DesktopUnicastAddress(IPAddress.Parse("192.168.137.1"), IPAddress.Parse("255.255.255.0"), 24)],
+                GatewayAddresses: Array.Empty<IPAddress>())
+        });
+
+        var manager = new DesktopInvitationManager(provider)
+        {
+            HostedHotspotAddressProvider = () => "192.168.137.1",
+            PreferHostedHotspotOnly = true,
+            PreserveOnNetworkChangePredicate = () => true
+        };
+
+        var readiness = manager.AssessReadiness();
+        Assert.Equal(DesktopInvitationReadinessStatus.Ready, readiness.Status);
+        Assert.Equal(["192.168.137.1"], readiness.CandidateAddresses);
+
+        var invitation = manager.CreateInvitation(
+            spkiSha256: new string('a', 64),
+            deviceName: "Laptop-PC",
+            listeningPort: 42424);
+        Assert.Single(invitation.Endpoints);
+        Assert.Equal("192.168.137.1", invitation.Endpoints[0].Address);
+    }
 }

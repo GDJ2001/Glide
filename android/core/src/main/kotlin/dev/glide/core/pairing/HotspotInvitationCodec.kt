@@ -8,17 +8,40 @@ import kotlinx.serialization.json.put
 import java.time.Instant
 import java.util.Base64
 
-class HotspotInvitation(
+class HotspotInvitation private constructor(
     val ssid: String,
     val passphrase: String,
-    val pairing: LanInvitation,
-    val hostRole: String = HotspotInvitationCodec.ROLE_RECEIVER,
-    val security: String = HotspotInvitationCodec.SECURITY_WPA2
+    val transferPairing: LanInvitation?,
+    val pairOnlyPairing: LanPairV2Invitation?,
+    val hostRole: String,
+    val security: String
 ) {
+    constructor(
+        ssid: String,
+        passphrase: String,
+        pairing: LanInvitation,
+        hostRole: String = HotspotInvitationCodec.ROLE_RECEIVER,
+        security: String = HotspotInvitationCodec.SECURITY_WPA2
+    ) : this(
+        ssid = ssid,
+        passphrase = passphrase,
+        transferPairing = pairing,
+        pairOnlyPairing = null,
+        hostRole = hostRole,
+        security = security
+    ) {
+        require(hostRole == HotspotInvitationCodec.ROLE_SENDER || hostRole == HotspotInvitationCodec.ROLE_RECEIVER)
+    }
+
     init {
+        require((transferPairing == null) != (pairOnlyPairing == null))
         require(ssid.isNotBlank() && ssid.none(Char::isISOControl) &&
             ssid.encodeToByteArray(throwOnInvalidSequence = true).size <= 32)
-        require(hostRole == HotspotInvitationCodec.ROLE_SENDER || hostRole == HotspotInvitationCodec.ROLE_RECEIVER)
+        require(
+            hostRole == HotspotInvitationCodec.ROLE_SENDER ||
+                hostRole == HotspotInvitationCodec.ROLE_RECEIVER ||
+                hostRole == HotspotInvitationCodec.ROLE_PAIR_ONLY
+        )
         require(
             security == HotspotInvitationCodec.SECURITY_WPA2 ||
                 security == HotspotInvitationCodec.SECURITY_WPA3 ||
@@ -31,12 +54,35 @@ class HotspotInvitation(
         }
     }
 
+    val isPairOnly: Boolean
+        get() = pairOnlyPairing != null
+
+    val pairing: LanInvitation
+        get() = transferPairing
+            ?: throw IllegalStateException("Pair-only hotspot invitation carries pairOnlyPairing (glide://pair/v2), not LanInvitation.")
+
+    val invitationId: String
+        get() = pairOnlyPairing?.invitationId ?: transferPairing!!.invitationId
+
+    val peerDisplayName: String
+        get() = pairOnlyPairing?.name ?: transferPairing!!.name
+
+    val expiresAt: String
+        get() = pairOnlyPairing?.expiresAt ?: transferPairing!!.expiresAt
+
+    val spkiSha256: String
+        get() = pairOnlyPairing?.spkiSha256 ?: transferPairing!!.spkiSha256
+
+    val targetEndpoints: List<LanEndpoint>
+        get() = pairOnlyPairing?.endpoints ?: transferPairing!!.endpoints
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is HotspotInvitation) return false
         return ssid == other.ssid &&
             passphrase == other.passphrase &&
-            pairing == other.pairing &&
+            transferPairing == other.transferPairing &&
+            pairOnlyPairing == other.pairOnlyPairing &&
             hostRole == other.hostRole &&
             security == other.security
     }
@@ -44,19 +90,37 @@ class HotspotInvitation(
     override fun hashCode(): Int {
         var result = ssid.hashCode()
         result = 31 * result + passphrase.hashCode()
-        result = 31 * result + pairing.hashCode()
+        result = 31 * result + (transferPairing?.hashCode() ?: 0)
+        result = 31 * result + (pairOnlyPairing?.hashCode() ?: 0)
         result = 31 * result + hostRole.hashCode()
         result = 31 * result + security.hashCode()
         return result
     }
 
     override fun toString(): String = "HotspotInvitation(credentials=redacted, pairing=redacted)"
+
+    companion object {
+        fun forPairOnly(
+            ssid: String,
+            passphrase: String,
+            pairOnlyPairing: LanPairV2Invitation,
+            security: String = HotspotInvitationCodec.SECURITY_WPA2
+        ): HotspotInvitation = HotspotInvitation(
+            ssid = ssid,
+            passphrase = passphrase,
+            transferPairing = null,
+            pairOnlyPairing = pairOnlyPairing,
+            hostRole = HotspotInvitationCodec.ROLE_PAIR_ONLY,
+            security = security
+        )
+    }
 }
 
 object HotspotInvitationCodec {
     const val PREFIX = "glide://hotspot/v1#"
     const val ROLE_SENDER = "sender"
     const val ROLE_RECEIVER = "receiver"
+    const val ROLE_PAIR_ONLY = "pair"
     const val SECURITY_WPA2 = "wpa2"
     const val SECURITY_WPA3 = "wpa3"
     const val SECURITY_OPEN = "open"
@@ -67,11 +131,16 @@ object HotspotInvitationCodec {
     private val allowedKeys = setOf("v", "ssid", "psk", "pair", "role", "sec")
 
     fun encode(invitation: HotspotInvitation): String {
+        val encodedPair = if (invitation.isPairOnly) {
+            InvitationCodec.encodePairV2(invitation.pairOnlyPairing!!)
+        } else {
+            InvitationCodec.encode(invitation.transferPairing!!)
+        }
         val json = buildJsonObject {
             put("v", 1)
             put("ssid", invitation.ssid)
             put("psk", invitation.passphrase)
-            put("pair", InvitationCodec.encode(invitation.pairing))
+            put("pair", encodedPair)
             if (invitation.hostRole != ROLE_RECEIVER) {
                 put("role", invitation.hostRole)
             }
@@ -104,13 +173,29 @@ object HotspotInvitationCodec {
             require(primitive != null && primitive.isString)
             return primitive.content
         }
-        val pairing = InvitationCodec.decode(field("pair"))
-        require(pairing.expiresAt.toLongOrNull()?.let { it + clockSkewGraceSeconds > now.epochSecond } == true)
+        val pairRaw = field("pair")
+        val ssid = field("ssid")
         val psk = field("psk")
-        val role = optionalField("role") ?: ROLE_RECEIVER
+        val rawRole = optionalField("role")
         val sec = optionalField("sec") ?: if (psk.isEmpty()) SECURITY_OPEN else SECURITY_WPA2
+
+        if (pairRaw.startsWith(InvitationCodec.URI_PREFIX_V2)) {
+            require(rawRole == null || rawRole == ROLE_PAIR_ONLY)
+            val pairV2 = InvitationCodec.decodePairV2(pairRaw)
+            require(pairV2.expiresAt.toLongOrNull()?.let { it + clockSkewGraceSeconds > now.epochSecond } == true)
+            return HotspotInvitation.forPairOnly(
+                ssid = ssid,
+                passphrase = psk,
+                pairOnlyPairing = pairV2,
+                security = sec
+            )
+        }
+
+        val pairing = InvitationCodec.decode(pairRaw)
+        require(pairing.expiresAt.toLongOrNull()?.let { it + clockSkewGraceSeconds > now.epochSecond } == true)
+        val role = rawRole ?: ROLE_RECEIVER
         return HotspotInvitation(
-            ssid = field("ssid"),
+            ssid = ssid,
             passphrase = psk,
             pairing = pairing,
             hostRole = role,

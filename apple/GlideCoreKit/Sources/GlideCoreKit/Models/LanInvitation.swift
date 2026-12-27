@@ -286,5 +286,6 @@ public struct LanPairV2Invitation: Codable, Equatable, Sendable {
 public enum ParsedGlideInvitation: Equatable, Sendable {
     case transferV1(LanInvitation)
     case pairOnlyV2(LanPairV2Invitation)
+    case hotspotV1(HotspotInvitation)
 }
 
