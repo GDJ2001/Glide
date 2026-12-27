@@ -6,6 +6,9 @@
   <!-- Send (Paper Plane) -->
   <StreamGeometry x:Key="IconSend">M2.01 21L23 12 2.01 3 2 10l15 2-15 2z</StreamGeometry>
 
+  <!-- Hotspot Share (Wireless Tethering Broadcast) -->
+  <StreamGeometry x:Key="IconHotspotShare">M5.2825 19.7175A9.5 9.5 0 1 1 18.7175 19.7175A0.75 0.75 0 0 1 17.6569 18.6569A8.0 8.0 0 1 0 6.3431 18.6569A0.75 0.75 0 0 1 5.2825 19.7175ZM7.9341 17.0659A5.75 5.75 0 1 1 16.0659 17.0659A0.75 0.75 0 0 1 15.0052 16.0052A4.25 4.25 0 1 0 8.9948 16.0052A0.75 0.75 0 0 1 7.9341 17.0659ZM12 11.15A1.85 1.85 0 1 1 12 14.85A1.85 1.85 0 1 1 12 11.15Z</StreamGeometry>
+
   <!-- Receive (Download Tray) -->
   <StreamGeometry x:Key="IconReceive">M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z</StreamGeometry>
 

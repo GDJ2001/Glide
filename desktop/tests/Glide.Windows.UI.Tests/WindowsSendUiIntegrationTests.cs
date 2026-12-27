@@ -185,6 +185,32 @@ public sealed class WindowsSendUiIntegrationTests
                 Assert.Equal(0, Grid.GetRow(historyActions));
                 Assert.True(historyActions.TranslatePoint(new Point(), window).X >
                     activityPage.TranslatePoint(new Point(), window).X + activityPage.ActualWidth / 2);
+
+                var searchBox = Assert.IsType<TextBox>(window.FindName("ActivityHistorySearchBox"));
+                searchBox.Text = "OPPO Reno7 5G";
+                searchBox.Focus();
+                searchBox.ApplyTemplate();
+                window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                window.UpdateLayout();
+                var contentHost = Assert.IsType<ScrollViewer>(searchBox.Template.FindName("PART_ContentHost", searchBox));
+                Assert.True(contentHost.ActualHeight >= 18,
+                    $"TextBox content host was clipped vertically (ActualHeight={contentHost.ActualHeight}, BoxHeight={searchBox.ActualHeight}).");
+                searchBox.Text = string.Empty;
+
+                var navSend = Assert.IsType<RadioButton>(window.FindName("NavSend"));
+                var navHotspot = Assert.IsType<RadioButton>(window.FindName("NavSuperGlide"));
+                var navReceive = Assert.IsType<RadioButton>(window.FindName("NavReceive"));
+                var navActivity = Assert.IsType<RadioButton>(window.FindName("NavActivity"));
+                var navPair = Assert.IsType<RadioButton>(window.FindName("NavPairDevices"));
+                var navParent = Assert.IsType<StackPanel>(navSend.Parent);
+                RadioButton[] topNavOrder = navParent.Children.OfType<RadioButton>().ToArray();
+                Assert.Equal(new[] { navSend, navHotspot, navReceive, navActivity, navPair }, topNavOrder);
+
+                var sendIcon = Assert.IsType<System.Windows.Shapes.Path>(window.FindName("NavSendIcon"));
+                var hotspotIcon = Assert.IsType<System.Windows.Shapes.Path>(window.FindName("NavSuperGlideIcon"));
+                Assert.NotSame(sendIcon.Data, hotspotIcon.Data);
+                Assert.NotEqual(sendIcon.Data.ToString(), hotspotIcon.Data.ToString());
+                Assert.True(hotspotIcon.Data.Bounds.Width > 12 && hotspotIcon.Data.Bounds.Height > 12);
                 activityPage.ScrollToTop();
                 window.UpdateLayout();
                 var progressBar = Assert.IsType<ProgressBar>(window.FindName("ActivityTransferProgressBar"));
@@ -254,6 +280,8 @@ public sealed class WindowsSendUiIntegrationTests
                 Assert.Equal(64, Assert.IsType<ColumnDefinition>(window.FindName("SidebarColumn")).ActualWidth);
                 Assert.Equal(Visibility.Collapsed,
                     Assert.IsType<TextBlock>(window.FindName("NavSendLabel")).Visibility);
+                Assert.Equal(Visibility.Collapsed,
+                    Assert.IsType<TextBlock>(window.FindName("NavSuperGlideLabel")).Visibility);
                 Assert.True(window.ActualWidth < 640,
                     $"The test window did not reach the narrow layout: Width={window.Width}, ActualWidth={window.ActualWidth}, " +
                     $"RootDesired={Assert.IsType<Grid>(window.Content).DesiredSize.Width}, " +
@@ -306,6 +334,8 @@ public sealed class WindowsSendUiIntegrationTests
                 Assert.Equal(212, Assert.IsType<ColumnDefinition>(window.FindName("SidebarColumn")).ActualWidth);
                 Assert.Equal(Visibility.Visible,
                     Assert.IsType<TextBlock>(window.FindName("NavSendLabel")).Visibility);
+                Assert.Equal(Visibility.Visible,
+                    Assert.IsType<TextBlock>(window.FindName("NavSuperGlideLabel")).Visibility);
                 window.Width = 820;
                 window.Height = 560;
                 window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);

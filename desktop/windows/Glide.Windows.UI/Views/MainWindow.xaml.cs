@@ -48,11 +48,11 @@ public partial class MainWindow : Window
                 ? new Thickness(24, 24, 24, 20)
                 : new Thickness(32, 28, 32, 24);
 
-        RadioButton[] navigation = [NavSend, NavReceive, NavActivity, NavPairDevices, NavSettings];
+        RadioButton[] navigation = [NavSend, NavSuperGlide, NavReceive, NavActivity, NavPairDevices, NavSettings];
         System.Windows.Shapes.Path[] icons =
-            [NavSendIcon, NavReceiveIcon, NavActivityIcon, NavPairDevicesIcon, NavSettingsIcon];
+            [NavSendIcon, NavSuperGlideIcon, NavReceiveIcon, NavActivityIcon, NavPairDevicesIcon, NavSettingsIcon];
         TextBlock[] labels =
-            [NavSendLabel, NavReceiveLabel, NavActivityLabel, NavPairDevicesLabel, NavSettingsLabel];
+            [NavSendLabel, NavSuperGlideLabel, NavReceiveLabel, NavActivityLabel, NavPairDevicesLabel, NavSettingsLabel];
         for (int index = 0; index < navigation.Length; index++)
         {
             navigation[index].Padding = compactNavigation ? new Thickness(14, 0, 0, 0) : new Thickness(12, 0, 12, 0);
