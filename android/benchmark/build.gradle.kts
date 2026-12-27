@@ -5,6 +5,7 @@ plugins {
 android {
     namespace = "dev.glide.benchmark"
     compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         minSdk = 26

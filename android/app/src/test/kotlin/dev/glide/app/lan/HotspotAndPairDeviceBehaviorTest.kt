@@ -176,6 +176,23 @@ class HotspotAndPairDeviceBehaviorTest {
                 isPairOnlyActive = true
             )
         )
+        assertFalse(
+            shouldAutoStartTrustedLanReceiver(
+                hasTrustedPeers = false,
+                lanReceiverState = LanReceiverRuntimeState.Idle,
+                isSessionActive = false,
+                pairingState = PairingUiState.Idle
+            )
+        )
+        assertTrue(
+            shouldAutoStartTrustedLanReceiver(
+                hasTrustedPeers = false,
+                lanReceiverState = LanReceiverRuntimeState.Idle,
+                isSessionActive = false,
+                pairingState = PairingUiState.Idle,
+                allowUnpairedPresence = true
+            )
+        )
     }
 
     @Test

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Glide.Core.Discovery;
 using Glide.Core.Models;
 
 namespace Glide.Core.Security;
@@ -328,11 +329,19 @@ public sealed class DesktopPersistentTrustManager
                     "Stored key material changed for an enrolled peer fingerprint.");
             }
 
+            string incomingName = FriendlyPeerNameFormatter.FormatDisplayName(peer.DisplayName);
+            bool incomingIsGeneric = string.Equals(incomingName, "Glide device", StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(incomingName, "Android", StringComparison.OrdinalIgnoreCase);
+            bool existingIsSpecific = !string.IsNullOrWhiteSpace(existing.DisplayName) &&
+                                      !string.Equals(existing.DisplayName.Trim(), "Glide device", StringComparison.OrdinalIgnoreCase) &&
+                                      !string.Equals(existing.DisplayName.Trim(), "Android", StringComparison.OrdinalIgnoreCase);
+
             record =
                 existing with
                 {
-                    DisplayName =
-                        peer.DisplayName,
+                    DisplayName = incomingIsGeneric && existingIsSpecific
+                        ? existing.DisplayName
+                        : incomingName,
                     LastSeenAtUnixMs =
                         Math.Max(
                             existing.LastSeenAtUnixMs,

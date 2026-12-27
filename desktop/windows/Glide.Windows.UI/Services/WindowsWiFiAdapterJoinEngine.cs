@@ -28,13 +28,13 @@ public sealed class WindowsWiFiAdapterJoinEngine
         nameof(WiFiConnectionStatus.InvalidCredential) => new(
             DirectBridgeFailureCode.WrongCredential,
             "Wi-Fi password rejected",
-            $"Could not authenticate to '{ssid}'. Verify the host is still running Glide Direct Bridge.",
+            $"Could not authenticate to '{ssid}'. Verify the host is still running Glide Hotspot Share.",
             DirectBridgeFixAction.Retry,
             $"WiFiConnectionStatus={statusName}"),
         nameof(WiFiConnectionStatus.NetworkNotAvailable) => new(
             DirectBridgeFailureCode.BridgeNotFound,
-            "Direct Bridge disappeared",
-            $"'{ssid}' is no longer in range. Make sure the host laptop is still hosting Direct Bridge.",
+            "Hotspot Share disappeared",
+            $"'{ssid}' is no longer in range. Make sure the host laptop is still hosting Hotspot Share.",
             DirectBridgeFixAction.Retry,
             $"WiFiConnectionStatus={statusName}"),
         nameof(WiFiConnectionStatus.Timeout) => new(
@@ -57,7 +57,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
             $"WiFiConnectionStatus={statusName}"),
         _ => new(
             DirectBridgeFailureCode.AssociationTimeout,
-            "Could not connect to Direct Bridge",
+            "Could not connect to Hotspot Share",
             $"Windows failed to join '{ssid}' ({statusName}).",
             DirectBridgeFixAction.Retry,
             $"WiFiConnectionStatus={statusName}")
@@ -79,7 +79,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
                     BlockingFailure: new DirectBridgeFailure(
                         DirectBridgeFailureCode.LocationConsentRequired,
                         "Location permission required for Wi-Fi scanning",
-                        "Windows requires Location access for apps to scan and join nearby Wi-Fi Direct Bridges.",
+                        "Windows requires Location access for apps to scan and join nearby Wi-Fi Hotspot Share links.",
                         DirectBridgeFixAction.OpenLocationPrivacy,
                         $"WiFiAdapter.RequestAccessAsync()={access}"),
                     FirewallStatus: fw,
@@ -96,7 +96,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
                     BlockingFailure: new DirectBridgeFailure(
                         DirectBridgeFailureCode.NoWifiAdapter,
                         "No Wi-Fi adapter found",
-                        "Direct Bridge requires a Wi-Fi adapter on this laptop.",
+                        "Hotspot Share requires a Wi-Fi adapter on this laptop.",
                         DirectBridgeFixAction.OpenWifiSettings,
                         "WiFiAdapter.FindAllAdaptersAsync() returned 0 adapters."),
                     FirewallStatus: fw,
@@ -111,7 +111,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
                 FirewallStatus: fw,
                 Supports5Ghz: true,
                 Supports6Ghz: false,
-                Summary: fw.IsReady ? "Ready to join Direct Bridge." : fw.Detail);
+                Summary: fw.IsReady ? "Ready to join Hotspot Share." : fw.Detail);
         }
         catch (OperationCanceledException)
         {
@@ -208,7 +208,7 @@ public sealed class WindowsWiFiAdapterJoinEngine
                 DirectBridgeFailure fail = new(
                     DirectBridgeFailureCode.LocationConsentRequired,
                     "Location permission required",
-                    "Allow Location access for desktop apps in Windows Settings to join a Direct Bridge.",
+                    "Allow Location access for desktop apps in Windows Settings to join a Hotspot Share link.",
                     DirectBridgeFixAction.OpenLocationPrivacy,
                     $"WiFiAdapter.RequestAccessAsync()={access}");
                 return new DesktopHotspotJoinResult(false, fail.Explanation, Failure: fail);
@@ -266,7 +266,8 @@ public sealed class WindowsWiFiAdapterJoinEngine
             }
 
             WiFiConnectionResult connResult;
-            if (security == HotspotInvitationCodec.SecurityOpen)
+            bool usedSavedProfile = string.IsNullOrEmpty(passphrase) && security != HotspotInvitationCodec.SecurityOpen;
+            if (security == HotspotInvitationCodec.SecurityOpen || usedSavedProfile)
             {
                 connResult = await matchedAdapter
                     .ConnectAsync(matchedNetwork, WiFiReconnectionKind.Manual)
@@ -285,11 +286,25 @@ public sealed class WindowsWiFiAdapterJoinEngine
             if (connResult.ConnectionStatus != WiFiConnectionStatus.Success)
             {
                 DirectBridgeFailure fail = MapWifiConnectionStatus(connResult.ConnectionStatus.ToString(), ssid);
+                bool requiresPasswordRetry = usedSavedProfile &&
+                    connResult.ConnectionStatus is WiFiConnectionStatus.InvalidCredential or
+                        WiFiConnectionStatus.UnsupportedAuthenticationProtocol or
+                        WiFiConnectionStatus.UnspecifiedFailure;
+                if (requiresPasswordRetry)
+                {
+                    fail = new DirectBridgeFailure(
+                        DirectBridgeFailureCode.WrongCredential,
+                        "Saved password did not work",
+                        $"Saved Wi-Fi password did not work for '{ssid}'. Enter the current hotspot password.",
+                        DirectBridgeFixAction.Retry,
+                        $"WiFiConnectionStatus={connResult.ConnectionStatus} (saved profile)");
+                }
                 return new DesktopHotspotJoinResult(
                     Succeeded: false,
                     Message: fail.Explanation,
                     BridgeInterfaceId: matchedAdapter.NetworkAdapter.NetworkAdapterId.ToString(),
-                    Failure: fail);
+                    Failure: fail,
+                    RequiresPasswordRetry: requiresPasswordRetry);
             }
 
             Guid adapterGuid = matchedAdapter.NetworkAdapter.NetworkAdapterId;

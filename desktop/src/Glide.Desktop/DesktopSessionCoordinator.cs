@@ -244,10 +244,10 @@ internal sealed class DesktopSessionCoordinator
             identityOffered: trustManager != null,
             requireIdentity: request.ExpectedPeerFingerprintHex != null);
 
-        string peerName = helloAck.Body["displayName"]?.ToString()
-            ?? trustedPeerFallbackName
-            ?? request.Invitation?.Name
-            ?? "Remote Peer";
+        string peerName = Glide.Core.Discovery.FriendlyPeerNameFormatter.ResolveOutboundPeerDisplayName(
+            helloAck.Body["displayName"]?.ToString(),
+            trustedPeerFallbackName,
+            request.Invitation?.Name);
         interaction.OnPeerIdentified(DesktopTransferDirection.Send, peerName);
 
         if (hostedInvitationAuthority != null)
@@ -289,6 +289,15 @@ internal sealed class DesktopSessionCoordinator
                     machineAuthTimeout: _timeoutPolicy.MachineAuthTimeout).ConfigureAwait(false);
 
             authenticatedFingerprint = authenticated.FingerprintHex;
+            if (Glide.Core.Discovery.FriendlyPeerNameFormatter.IsGenericPeerDisplayName(peerName))
+            {
+                string? enrolledName = trustManager.GetTrustedPeer(authenticated.FingerprintHex)?.DisplayName;
+                if (!Glide.Core.Discovery.FriendlyPeerNameFormatter.IsGenericPeerDisplayName(enrolledName))
+                {
+                    peerName = Glide.Core.Discovery.FriendlyPeerNameFormatter.FormatDisplayName(enrolledName);
+                    interaction.OnPeerIdentified(DesktopTransferDirection.Send, peerName);
+                }
+            }
             interaction.OnStatus(
                 DesktopTransferDirection.Send,
                 authenticated.IsEnrolled

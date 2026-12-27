@@ -79,7 +79,11 @@ fun DiscoveryScreen(
     isHotspotActive: Boolean = false,
     onUseHotspot: (() -> Unit)? = null,
     onStartHotspotSend: (() -> Unit)? = null,
-    onResolveBlocker: ((BlockedReason) -> Unit)? = null
+    onResolveBlocker: ((BlockedReason) -> Unit)? = null,
+    pcHotspots: List<dev.glide.transport.lan.network.DiscoveredPcHotspot> = emptyList(),
+    isJoiningPcHotspot: Boolean = false,
+    pcBridgeStatus: String? = null,
+    onJoinPcHotspot: ((String) -> Unit)? = null
 ) {
     val haptics = dev.glide.designsystem.GlideTheme.haptics
     val context = LocalContext.current
@@ -166,6 +170,67 @@ fun DiscoveryScreen(
             }
         }
 
+        if (pcHotspots.isNotEmpty() && onJoinPcHotspot != null) {
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Nearby Hotspot Share Device",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        pcBridgeStatus?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        pcHotspots.forEach { pc ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pc.hostDisplayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            "Auto-connect",
+                                            pc.bandLabel.takeIf { it.isNotBlank() },
+                                            "${pc.signalPercent}%"
+                                        ).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = { onJoinPcHotspot(pc.ssid) },
+                                    enabled = !isJoiningPcHotspot,
+                                    shape = PrimaryButtonShape
+                                ) {
+                                    Text(if (isJoiningPcHotspot) "Joining…" else "Connect")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (onStartHotspotSend != null) {
             item {
                 Card(
@@ -180,15 +245,15 @@ fun DiscoveryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = if (isHotspotActive) "Hotspot active" else "No Wi-Fi router? Send via Hotspot",
+                            text = if (isHotspotActive) "Hotspot Share active" else "No router? Send via Hotspot Share",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
                             text = if (isHotspotActive) {
-                                "Mobile Hotspot active — paired PCs or phones on this hotspot appear above, or share a direct hotspot invite."
+                                "Hotspot Share active — paired PCs or phones appear above, or share a direct Hotspot Share invite."
                             } else {
-                                "Opens a direct hotspot on this phone so the receiver connects straight to you."
+                                "Opens a direct high-speed Hotspot Share link so the receiver connects straight to you."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -200,7 +265,7 @@ fun DiscoveryScreen(
                         ) {
                             Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(if (isHotspotActive) "Show Hotspot invite & QR" else "Send via Hotspot")
+                            Text(if (isHotspotActive) "Show Hotspot Share invite & QR" else "Send via Hotspot Share")
                         }
                     }
                 }

@@ -82,6 +82,9 @@
                     <RadioButton x:Name="NavReceive" Style="{StaticResource NavButtonStyle}" GroupName="Navigation" IsChecked="{Binding IsReceiveSelected, Mode=OneWay}" Command="{Binding SwitchTabCommand}" CommandParameter="Receive" AutomationProperties.Name="Receive files" ToolTip="Receive">
                         <StackPanel Orientation="Horizontal"><Path x:Name="NavReceiveIcon" Data="{StaticResource IconReceive}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" Stretch="Uniform" Width="20" Height="20" Margin="0,0,12,0" /><TextBlock x:Name="NavReceiveLabel" Text="Receive" VerticalAlignment="Center" /></StackPanel>
                     </RadioButton>
+                    <RadioButton x:Name="NavSuperGlide" Style="{StaticResource NavButtonStyle}" GroupName="Navigation" IsChecked="{Binding IsSuperGlideSelected, Mode=OneWay}" Command="{Binding SwitchTabCommand}" CommandParameter="Hotspot Share" AutomationProperties.Name="Hotspot Share direct link" ToolTip="Hotspot Share">
+                        <StackPanel Orientation="Horizontal"><Path x:Name="NavSuperGlideIcon" Data="{StaticResource IconSend}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" Stretch="Uniform" Width="20" Height="20" Margin="0,0,12,0" /><TextBlock x:Name="NavSuperGlideLabel" Text="Hotspot Share" VerticalAlignment="Center" /></StackPanel>
+                    </RadioButton>
                     <RadioButton x:Name="NavActivity" Style="{StaticResource NavButtonStyle}" GroupName="Navigation" IsChecked="{Binding IsActivitySelected, Mode=OneWay}" Command="{Binding SwitchTabCommand}" CommandParameter="Activity" AutomationProperties.Name="Transfer activity" ToolTip="Activity">
                         <StackPanel Orientation="Horizontal"><Path x:Name="NavActivityIcon" Data="{StaticResource IconActivity}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" Stretch="Uniform" Width="20" Height="20" Margin="0,0,12,0" /><TextBlock x:Name="NavActivityLabel" Text="Activity" VerticalAlignment="Center" /></StackPanel>
                     </RadioButton>
@@ -203,7 +206,7 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
                                             <TextBlock Text="{Binding PrimaryBridgedTrustedPeerName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="Connected via Direct Bridge · Paired device" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                            <TextBlock Text="Connected via Hotspot Share · Paired device" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
                                         </StackPanel>
                                         <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding PrimaryBridgedTrustedPeerActionText}" Command="{Binding SelectBridgedTrustedPeerCommand}" IsEnabled="{Binding HasSelectedFiles}" VerticalAlignment="Center" MinHeight="34" Padding="12,6" />
                                     </Grid>
@@ -212,8 +215,24 @@
                                     <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions><Path Data="{StaticResource IconPhone}" Fill="{DynamicResource PrimaryBrush}" Width="22" Height="22" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,12,0" /><StackPanel Grid.Column="1"><TextBlock Text="Quick share with QR" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" /><TextBlock Text="Show a code now. Sending starts after scan and your approval." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" /></StackPanel></Grid>
                                 </RadioButton>
                                 <RadioButton Style="{StaticResource SendMethodCardStyle}" GroupName="SendMethod" IsChecked="{Binding IsTrustedSelected, Mode=OneWay}" IsEnabled="{Binding HasSelectedFiles}" Command="{Binding SelectSendMethodCommand}" CommandParameter="Trusted" AutomationProperties.Name="Paired device">
-                                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions><Path Data="{StaticResource IconActivity}" Fill="{DynamicResource PrimaryBrush}" Width="22" Height="22" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,12,0" /><StackPanel Grid.Column="1"><TextBlock Text="Paired device" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" /><TextBlock Text="Choose a paired device to send." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" /></StackPanel></Grid>
+                                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions><Path Data="{StaticResource IconActivity}" Fill="{DynamicResource PrimaryBrush}" Width="22" Height="22" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,12,0" /><StackPanel Grid.Column="1"><TextBlock Text="Paired device" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" /><TextBlock Text="Choose a paired device below for one-click sending." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" /></StackPanel></Grid>
                                 </RadioButton>
+                                <ItemsControl ItemsSource="{Binding TrustedDevices}" Visibility="{Binding HasTrustedDevices, Converter={StaticResource BoolToVis}}" Margin="0,12,0,0">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding StatusSubtitle}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                                    </StackPanel>
+                                                    <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding PrimaryActionText}" Command="{Binding DataContext.SendToTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" MinHeight="34" Padding="12,6" VerticalAlignment="Center" />
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
                                 <TextBlock Text="{Binding SelectedSendMethodText}" Visibility="{Binding HasSelectedSendMethodText, Converter={StaticResource BoolToVis}}" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,14,0,0" AutomationProperties.LiveSetting="Polite" />
                                 <Button x:Name="SendChosenDeviceButton" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding SendActionText}" Command="{Binding SendFilesCommand}" Visibility="{Binding IsSendActionVisible, Converter={StaticResource BoolToVis}}" HorizontalAlignment="Right" Margin="0,14,0,0" AutomationProperties.Name="Send selected files to chosen device" />
                                 <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,12,0,0">
@@ -221,14 +240,14 @@
                                         <Style TargetType="Border">
                                             <Setter Property="Visibility" Value="Visible" />
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsDirectBridgeActive}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
+                                                <DataTrigger Binding="{Binding IsOfflineHotspotActive}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
                                             </Style.Triggers>
                                         </Style>
                                     </Border.Style>
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="No Wi-Fi router nearby? Connect two laptops directly." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
-                                        <Button x:Name="SendDirectBridgeShortcutButton" Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Direct bridge" Command="{Binding OpenDirectBridgeCommand}" MinHeight="34" Padding="12,6" VerticalAlignment="Center" AutomationProperties.Name="Open Direct bridge on Pair devices" />
+                                        <TextBlock Grid.Column="0" Text="Want a direct high-speed link without a router or cable?" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
+                                        <Button x:Name="SendDirectBridgeShortcutButton" Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Hotspot Share" Command="{Binding OpenDirectBridgeCommand}" MinHeight="34" Padding="12,6" VerticalAlignment="Center" AutomationProperties.Name="Open Hotspot Share" />
                                     </Grid>
                                 </Border>
                             </StackPanel>
@@ -236,12 +255,15 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- Pair devices -->
+                <!-- Pair devices (Wi-Fi Router & Ethernet ONLY — independent from Hotspot Share) -->
                 <ScrollViewer x:Name="PairDevicesPage" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="{Binding IsPairDevicesSelected, Converter={StaticResource BoolToVis}}">
                     <StackPanel>
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel>
-                                <TextBlock Text="Pair devices" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                <TextBlock Text="Wi-Fi Router &amp; Ethernet Pairing" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,12">
+                                    <TextBlock Text="For devices connected to the same Wi-Fi router or Ethernet cable only. No router nearby? Use Hotspot Share in the sidebar." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" />
+                                </Border>
                                 <WrapPanel x:Name="PairMethodActions">
                                     <Button Style="{StaticResource PrimaryButtonStyle}" Content="Find devices" Command="{Binding FindPairDevicesCommand}" Margin="0,0,8,8" AutomationProperties.Name="Find pair-ready Glide devices" />
                                     <Button Style="{StaticResource SecondaryButtonStyle}" Content="Show my QR and code" Command="{Binding ReadyToPairCommand}" Margin="0,0,8,8" AutomationProperties.Name="Show this PC's pairing QR and code" />
@@ -315,10 +337,63 @@
                                 </StackPanel>
                             </StackPanel>
                         </Border>
-                        <Border x:Name="DirectBridgeCard" Style="{StaticResource CardStyle}" Margin="0,16,0,0">
+                        <Border Style="{StaticResource CardStyle}" Margin="0,16,0,0">
                             <StackPanel>
-                                <TextBlock Text="Direct bridge (no router)" FontWeight="SemiBold" FontSize="16" />
-                                <TextBlock Text="{Binding DirectBridgeStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,10" AutomationProperties.LiveSetting="Polite">
+                                <TextBlock Text="Paired devices" FontWeight="SemiBold" FontSize="16" />
+                                <TextBlock Text="{Binding TrustedDevicesSummary}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,10" TextWrapping="Wrap" />
+                                <ItemsControl ItemsSource="{Binding TrustedDevices}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                        <TextBlock Text="{Binding DisplayName}" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" ToolTip="{Binding DisplayName}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding StatusSubtitle}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                                    </StackPanel>
+                                                    <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding PrimaryActionText}" Command="{Binding DataContext.SendToTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" MinHeight="34" Padding="12,6" Margin="0,0,8,0" AutomationProperties.Name="{Binding SendAutomationName}" />
+                                                    <Button Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Content="Remove" Command="{Binding DataContext.RevokeTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" MinHeight="34" Padding="12,6" AutomationProperties.Name="Remove paired device" />
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- Hotspot Share (Independent direct high-speed device link — zero shared state with Router/Ethernet pairing) -->
+                <ScrollViewer x:Name="SuperGlidePage" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="{Binding IsSuperGlideSelected, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <!-- Wi-Fi Generation & Suitability Card -->
+                        <Border Style="{StaticResource CardStyle}" Margin="0,0,0,16">
+                            <StackPanel>
+                                <TextBlock Text="Wi-Fi capability &amp; link quality" FontWeight="SemiBold" FontSize="15" />
+                                <TextBlock Text="{Binding SuperGlide.LocalWifiCapabilityText}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" Margin="0,6,0,0" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SuperGlide.ActiveWifiLinkSummaryText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,3,0,0" TextWrapping="Wrap" />
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,8,0,0" Visibility="{Binding SuperGlide.HasActiveWifiSuitability, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding SuperGlide.ActiveWifiSuitabilityBadge}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                        <TextBlock Text="{Binding SuperGlide.ActiveWifiGuidanceText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Persistent Firewall Readiness Banner -->
+                        <Border Style="{StaticResource CardStyle}" Margin="0,0,0,16" Visibility="{Binding SuperGlide.IsFirewallWarningVisible, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Hotspot Share firewall banner">
+                            <StackPanel>
+                                <TextBlock Text="Allow Hotspot Share in Windows Firewall" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SuperGlide.FirewallWarningText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,10" />
+                                <Button Style="{StaticResource PrimaryButtonStyle}" Content="Allow Hotspot Share in Windows Firewall" Command="{Binding ExecuteDirectBridgeFixCommand}" HorizontalAlignment="Left" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="DirectBridgeCard" Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Hotspot Share — Direct High-Speed Link" FontWeight="SemiBold" FontSize="18" />
+                                <TextBlock Text="{Binding DirectBridgeStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,12" AutomationProperties.LiveSetting="Polite">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Visibility" Value="Visible" />
@@ -329,11 +404,9 @@
                                     </TextBlock.Style>
                                 </TextBlock>
 
-                                <ItemsControl ItemsSource="{Binding DirectBridgeSteps}" Visibility="{Binding IsDirectBridgeStepsVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,8" AutomationProperties.Name="Direct Bridge progress steps">
+                                <ItemsControl ItemsSource="{Binding DirectBridgeSteps}" Visibility="{Binding IsDirectBridgeStepsVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10" AutomationProperties.Name="Hotspot Share progress steps">
                                     <ItemsControl.ItemsPanel>
-                                        <ItemsPanelTemplate>
-                                            <WrapPanel />
-                                        </ItemsPanelTemplate>
+                                        <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
                                     </ItemsControl.ItemsPanel>
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
@@ -351,39 +424,15 @@
                                                     </Style>
                                                 </Border.Style>
                                                 <StackPanel Orientation="Horizontal">
-                                                    <TextBlock Text="{Binding MarkerText}" FontWeight="SemiBold" FontSize="11" Margin="0,0,5,0" VerticalAlignment="Center">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
-                                                                <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-                                                                <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding IsCompleted}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsActive}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsWarning}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsFailed}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                </Style.Triggers>
-                                                            </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
-                                                    <TextBlock Text="{Binding Label}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
-                                                                <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-                                                                <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding IsCompleted}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsActive}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsWarning}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                    <DataTrigger Binding="{Binding IsFailed}" Value="True"><Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" /></DataTrigger>
-                                                                </Style.Triggers>
-                                                            </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding MarkerText}" FontWeight="SemiBold" FontSize="11" Margin="0,0,5,0" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                    <TextBlock Text="{Binding Label}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
                                                 </StackPanel>
                                             </Border>
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
 
-                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10" Visibility="{Binding HasDirectBridgeFailure, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Direct Bridge fix-it card">
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10" Visibility="{Binding HasDirectBridgeFailure, Converter={StaticResource BoolToVis}}">
                                     <StackPanel>
                                         <TextBlock Text="{Binding DirectBridgeFailureTitle}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
                                         <TextBlock Text="{Binding DirectBridgeFailureExplanation}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,10" />
@@ -395,73 +444,125 @@
                                 </Border>
 
                                 <WrapPanel Visibility="{Binding IsDirectBridgeIdleActionsVisible, Converter={StaticResource BoolToVis}}">
-                                    <Button x:Name="FindHotspotsButton" Style="{StaticResource PrimaryButtonStyle}" Content="Join bridge" Command="{Binding JoinDirectBridgeCommand}" Margin="0,0,8,8" AutomationProperties.Name="Join nearby Glide Direct Bridge without password" />
-                                    <Button x:Name="TogglePcHotspotButton" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding DirectBridgeHostButtonText}" Command="{Binding ToggleDirectBridgeHostCommand}" Margin="0,0,8,8" AutomationProperties.Name="Toggle offline PC Wi-Fi hotspot" />
+                                    <Button x:Name="FindHotspotsButton" Style="{StaticResource PrimaryButtonStyle}" Content="Join Hotspot Share (Phone or PC)" Command="{Binding ScanHotspotsCommand}" Margin="0,0,8,8" AutomationProperties.Name="Join Hotspot Share on a nearby phone or PC" />
+                                    <Button x:Name="TogglePcHotspotButton" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding DirectBridgeHostButtonText}" Command="{Binding ToggleDirectBridgeHostCommand}" Margin="0,0,8,8" AutomationProperties.Name="Start or stop Hotspot Share on this PC" />
                                 </WrapPanel>
 
                                 <WrapPanel Visibility="{Binding IsDirectBridgeCancelVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,8">
                                     <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding DisconnectDirectBridgeCommand}" />
                                 </WrapPanel>
 
-                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Visibility="{Binding IsDirectBridgeConnectedBarVisible, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Direct Bridge active connection summary">
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Visibility="{Binding IsDirectBridgeConnectedBarVisible, Converter={StaticResource BoolToVis}}">
                                     <StackPanel>
                                         <TextBlock Text="{Binding DirectBridgeConnectedTitle}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
                                         <TextBlock Text="{Binding DirectBridgeConnectedMetaText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0" AutomationProperties.LiveSetting="Polite" />
                                         <WrapPanel Margin="0,10,0,0">
-                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Show 6-digit pair code" Command="{Binding StartBridgePairReadyCommand}" Visibility="{Binding IsDirectBridgeHosting, Converter={StaticResource BoolToVis}}" Margin="0,0,8,4" />
-                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Stop bridge" Command="{Binding ToggleDirectBridgeHostCommand}" Visibility="{Binding IsDirectBridgeHosting, Converter={StaticResource BoolToVis}}" Margin="0,0,8,4" />
+                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Show my 6-digit code" Command="{Binding SuperGlide.ShowOwnSuperGlideCodeCommand}" Margin="0,0,8,4" />
+                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Stop Hotspot Share" Command="{Binding ToggleDirectBridgeHostCommand}" Visibility="{Binding IsDirectBridgeHosting, Converter={StaticResource BoolToVis}}" Margin="0,0,8,4" />
                                             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Disconnect" Command="{Binding DisconnectDirectBridgeCommand}" Visibility="{Binding IsDirectBridgeClientConnected, Converter={StaticResource BoolToVis}}" Margin="0,0,8,4" />
                                         </WrapPanel>
                                     </StackPanel>
                                 </Border>
 
-                                <StackPanel Visibility="{Binding HasDirectBridgeCandidates, Converter={StaticResource BoolToVis}}" Margin="0,12,0,0">
-                                    <TextBlock Text="Choose a nearby Glide laptop" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ItemsControl ItemsSource="{Binding DirectBridgeCandidates}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
-                                                    <Grid>
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding HostDisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
-                                                        </StackPanel>
-                                                        <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.ConnectDirectBridgeCandidateCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
-                                                    </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </StackPanel>
+                                <!-- Inline Hotspot Share 6-digit code / approval (never jumps to Pair devices!) -->
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,10,0,0" Visibility="{Binding SuperGlide.IsShowingOwnPairCode, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel>
+                                        <TextBlock Text="Enter this 6-digit code inside Hotspot Share on the other device" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <WrapPanel Margin="0,10,0,0">
+                                            <Border Background="White" CornerRadius="8" Padding="8" Visibility="{Binding SuperGlide.IsOwnPairQrVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,16,0">
+                                                <Image Source="{Binding SuperGlide.OwnPairQrImage}" Width="140" Height="140" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                            </Border>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding SuperGlide.OwnPairCode}" FontSize="30" FontWeight="Bold" FontFamily="Consolas" />
+                                                <TextBlock Text="{Binding SuperGlide.OwnPairCodeExpiryText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,0" />
+                                                <WrapPanel Margin="0,10,0,0">
+                                                    <Button Style="{StaticResource SecondaryButtonStyle}" Content="Copy link" Command="{Binding SuperGlide.CopyOwnSuperGlideLinkCommand}" Margin="0,0,8,0" />
+                                                    <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding SuperGlide.CancelOwnSuperGlideCodeCommand}" />
+                                                </WrapPanel>
+                                            </StackPanel>
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
 
-                                <StackPanel Visibility="{Binding HasConnectedOrHostedHotspot, Converter={StaticResource BoolToVis}}" Margin="0,12,0,0">
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource PrimaryBrush}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,10,0,0" Visibility="{Binding SuperGlide.HasPendingApproval, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding SuperGlide.PendingApprovalPeerName, StringFormat='{}{0} wants to pair on Hotspot Share'}" FontWeight="SemiBold" FontSize="15" TextWrapping="Wrap" />
+                                        <WrapPanel Margin="0,10,0,0">
+                                            <Button Style="{StaticResource PrimaryButtonStyle}" Content="Approve" Command="{Binding SuperGlide.ApproveSuperGlidePairCommand}" Margin="0,0,8,0" />
+                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Decline" Command="{Binding SuperGlide.DeclineSuperGlidePairCommand}" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Devices on Hotspot Share with inline continuous 6-digit code box immediately left of [Pair] -->
+                                <StackPanel Visibility="{Binding HasConnectedOrHostedHotspot, Converter={StaticResource BoolToVis}}" Margin="0,14,0,0">
                                     <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="Devices on this bridge" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="Devices on Hotspot Share" FontWeight="SemiBold" VerticalAlignment="Center" />
                                         <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Refresh" Command="{Binding RefreshHotspotPeersCommand}" MinHeight="34" Padding="12,6" />
                                     </Grid>
-                                    <TextBlock Text="No Glide devices detected on this bridge yet. Open Glide on the other laptop and click Refresh." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Visibility="{Binding HasNoHotspotPeers, Converter={StaticResource BoolToVis}}" />
-                                    <ItemsControl ItemsSource="{Binding HotspotPeers}" Visibility="{Binding HasHotspotPeers, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="No Glide devices detected on Hotspot Share yet. Open Glide on your phone or laptop and click Refresh." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Visibility="{Binding HasNoHotspotPeers, Converter={StaticResource BoolToVis}}" />
+                                    <ItemsControl ItemsSource="{Binding SuperGlide.SuperGlidePeers}" Visibility="{Binding HasHotspotPeers, Converter={StaticResource BoolToVis}}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,10">
+                                                    <StackPanel>
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                                <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding SubtitleText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                            </StackPanel>
+                                                            <TextBox Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding InlinePinInput, UpdateSourceTrigger=PropertyChanged}" MaxLength="6" Width="118" Height="36" VerticalAlignment="Center" Margin="0,0,8,0" ToolTip="Enter 6-digit code shown on peer" AutomationProperties.Name="Inline 6-digit pairing code" Visibility="{Binding ShowInlinePinBox, Converter={StaticResource BoolToVis}}" />
+                                                            <Button Grid.Column="2" Style="{StaticResource PrimaryButtonStyle}" Content="Pair" Command="{Binding PairInlineCommand}" MinHeight="36" Padding="16,6" VerticalAlignment="Center" Visibility="{Binding ShowInlinePinBox, Converter={StaticResource BoolToVis}}" />
+                                                            <Button Grid.Column="2" Style="{StaticResource PrimaryButtonStyle}" Content="Send files" Command="{Binding SendInlineCommand}" MinHeight="36" Padding="16,6" VerticalAlignment="Center" Visibility="{Binding ShowSendButton, Converter={StaticResource BoolToVis}}" />
+                                                        </Grid>
+                                                        <TextBlock Text="{Binding InlineStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="{Binding HasInlineStatus, Converter={StaticResource BoolToVis}}" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+
+                                <StackPanel Visibility="{Binding ShowManualHotspotFallback, Converter={StaticResource BoolToVis}}" Margin="0,14,0,0">
+                                    <WrapPanel Margin="0,0,0,8">
+                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Rescan links" Command="{Binding ScanHotspotsCommand}" Margin="0,0,12,4" />
+                                        <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,4" />
+                                    </WrapPanel>
+                                    <TextBlock Text="{Binding HotspotDiscoveryStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite" />
+
+                                    <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10" Visibility="{Binding IsHotspotPassphrasePromptVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='Enter password for {0}'}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,6" />
+                                            <TextBox x:Name="HotspotPassphraseInput" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding HotspotJoinPassphrase, UpdateSourceTrigger=PropertyChanged}" Height="38" Margin="0,0,0,8" AutomationProperties.Name="Hotspot Share Wi-Fi password" />
+                                            <WrapPanel>
+                                                <Button Style="{StaticResource PrimaryButtonStyle}" Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}" Margin="0,0,8,0" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding CancelJoinHotspotCommand}" />
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <ItemsControl ItemsSource="{Binding SuperGlide.VisibleNetworks}" Visibility="{Binding HasVisibleHotspots, Converter={StaticResource BoolToVis}}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
                                                 <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
                                                     <Grid>
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Text="{Binding SubtitleText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                            <WrapPanel>
+                                                                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                                                                <TextBlock Text="{Binding BadgeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                                <TextBlock Text="{Binding StatusTag}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center" Visibility="{Binding HasStatusTag, Converter={StaticResource BoolToVis}}" />
+                                                            </WrapPanel>
+                                                            <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                            <TextBlock Text="{Binding SuitabilityBadge}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding SuitabilityGuidance}" Visibility="{Binding HasSuitabilityBadge, Converter={StaticResource BoolToVis}}" />
                                                         </StackPanel>
-                                                        <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.ConnectHotspotPeerCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                                                        <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.SelectHotspotToJoinCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" />
                                                     </Grid>
                                                 </Border>
                                             </DataTemplate>
@@ -469,16 +570,15 @@
                                     </ItemsControl>
                                 </StackPanel>
 
-                                <Expander Header="Options &amp; phone hotspot" Margin="0,12,0,0">
+                                <Expander Header="Hotspot Share options" Margin="0,12,0,0">
                                     <StackPanel Margin="0,10,0,0">
                                         <WrapPanel Margin="0,0,0,8">
                                             <TextBlock Text="Wi-Fi band:" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,4" />
-                                            <ComboBox x:Name="BridgeBandModeComboBox" ItemsSource="{Binding BridgeBandOptions}" SelectedValuePath="Preference" DisplayMemberPath="Label" SelectedValue="{Binding SelectedBridgeBandMode}" MinWidth="210" Margin="0,0,8,4" AutomationProperties.Name="Direct Bridge Wi-Fi band mode" />
+                                            <ComboBox x:Name="BridgeBandModeComboBox" ItemsSource="{Binding BridgeBandOptions}" SelectedValuePath="Preference" DisplayMemberPath="Label" SelectedValue="{Binding SelectedBridgeBandMode}" MinWidth="210" Margin="0,0,8,4" AutomationProperties.Name="Hotspot Share Wi-Fi band mode" />
                                         </WrapPanel>
-
-                                        <StackPanel Visibility="{Binding HasPcHotspotCredentials, Converter={StaticResource BoolToVis}}" Margin="0,4,0,10">
+                                        <StackPanel Visibility="{Binding HasPcHotspotCredentials, Converter={StaticResource BoolToVis}}" Margin="0,4,0,4">
                                             <WrapPanel Margin="0,0,0,6">
-                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="Copy hotspot link" Command="{Binding CopyPcHotspotCredentialsCommand}" Visibility="{Binding IsPcHotspotActive, Converter={StaticResource BoolToVis}}" Margin="0,0,10,4" />
+                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="Copy Hotspot Share link" Command="{Binding CopyPcHotspotCredentialsCommand}" Visibility="{Binding IsPcHotspotActive, Converter={StaticResource BoolToVis}}" Margin="0,0,10,4" />
                                                 <CheckBox Content="Show manual Wi-Fi details" IsChecked="{Binding ShowHostManualCredentials}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
                                             </WrapPanel>
                                             <StackPanel Visibility="{Binding ShowHostManualCredentials, Converter={StaticResource BoolToVis}}" Margin="0,4,0,0">
@@ -486,69 +586,8 @@
                                                 <TextBlock Text="{Binding PcHotspotPassphrase, StringFormat='Password: {0}'}" FontFamily="Consolas" Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" Margin="0,4,0,0" />
                                             </StackPanel>
                                         </StackPanel>
-
-                                        <CheckBox Content="Connect to a phone or custom Wi-Fi hotspot" IsChecked="{Binding ShowManualHotspotFallback}" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4,0,0" />
-
-                                        <StackPanel Visibility="{Binding ShowManualHotspotFallback, Converter={StaticResource BoolToVis}}" Margin="0,10,0,0">
-                                            <WrapPanel Margin="0,0,0,8">
-                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="Scan Wi-Fi hotspots" Command="{Binding ScanHotspotsCommand}" Margin="0,0,12,4" />
-                                                <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,4" />
-                                            </WrapPanel>
-                                            <TextBlock Text="{Binding HotspotDiscoveryStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite" />
-
-                                            <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10" Visibility="{Binding IsHotspotPassphrasePromptVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
-                                                <StackPanel>
-                                                    <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='Enter password for {0}'}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,6" />
-                                                    <TextBox x:Name="HotspotPassphraseInput" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding HotspotJoinPassphrase, UpdateSourceTrigger=PropertyChanged}" Height="38" Margin="0,0,0,8" AutomationProperties.Name="Hotspot Wi-Fi password" />
-                                                    <WrapPanel>
-                                                        <Button Style="{StaticResource PrimaryButtonStyle}" Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}" Margin="0,0,8,0" />
-                                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding CancelJoinHotspotCommand}" />
-                                                    </WrapPanel>
-                                                </StackPanel>
-                                            </Border>
-
-                                            <ItemsControl ItemsSource="{Binding VisibleHotspots}" Visibility="{Binding HasVisibleHotspots, Converter={StaticResource BoolToVis}}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="*" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                                    <WrapPanel>
-                                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
-                                                                        <TextBlock Text="{Binding BadgeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                                                        <TextBlock Text="{Binding StatusTag}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center" Visibility="{Binding HasStatusTag, Converter={StaticResource BoolToVis}}" />
-                                                                    </WrapPanel>
-                                                                    <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
-                                                                </StackPanel>
-                                                                <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.SelectHotspotToJoinCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
-                                                            </Grid>
-                                                        </Border>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </StackPanel>
                                     </StackPanel>
                                 </Expander>
-                            </StackPanel>
-                        </Border>
-                        <Border Style="{StaticResource CardStyle}" Margin="0,16,0,0">
-                            <StackPanel>
-                                <TextBlock Text="Paired devices" FontWeight="SemiBold" FontSize="16" />
-                                <ItemsControl ItemsSource="{Binding TrustedDevices}" Margin="0,10,0,0">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Grid Margin="0,4">
-                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                <TextBlock Text="{Binding DisplayName}" Foreground="{DynamicResource TextPrimaryBrush}" ToolTip="{Binding DisplayName}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Remove" Command="{Binding DataContext.RevokeTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" Margin="12,0,0,0" AutomationProperties.Name="Remove paired device" />
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -581,40 +620,6 @@
                                     </StackPanel>
                                 </StackPanel>
                             </StackPanel>
-                        </Border>
-                        <Border Style="{StaticResource CardStyle}" Padding="16,14" Margin="0,16,0,0" AutomationProperties.Name="Direct bridge status shortcut">
-                            <Grid>
-                                <Grid>
-                                    <Grid.Style>
-                                        <Style TargetType="Grid">
-                                            <Setter Property="Visibility" Value="Visible" />
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsDirectBridgeActive}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Grid.Style>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="Sharing between laptops without a router?" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
-                                    <Button x:Name="ReceiveDirectBridgeShortcutButton" Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Direct bridge" Command="{Binding OpenDirectBridgeCommand}" MinHeight="34" Padding="12,6" VerticalAlignment="Center" AutomationProperties.Name="Open Direct bridge on Pair devices" />
-                                </Grid>
-                                <Grid Visibility="{Binding IsDirectBridgeActive, Converter={StaticResource BoolToVis}}">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                        <TextBlock Text="{Binding DirectBridgeConnectedTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        <TextBlock Text="{Binding DirectBridgeConnectedMetaText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
-                                    </StackPanel>
-                                    <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Manage" Command="{Binding OpenDirectBridgeCommand}" MinHeight="34" Padding="12,6" Margin="0,0,8,0" />
-                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Disconnect" Command="{Binding DisconnectDirectBridgeCommand}" MinHeight="34" Padding="12,6" />
-                                    </WrapPanel>
-                                </Grid>
-                            </Grid>
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
@@ -753,7 +758,14 @@
                         </Border>
                         <Border Style="{StaticResource CardStyle}" Margin="0,16,0,0">
                             <StackPanel><TextBlock Text="Trusted devices" FontWeight="SemiBold" /><TextBlock Text="{Binding TrustedDevicesSummary}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,12" />
-                                <ItemsControl ItemsSource="{Binding TrustedDevices}"><ItemsControl.ItemTemplate><DataTemplate><StackPanel Margin="0,5"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Text="{Binding DisplayName}" ToolTip="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center" /><Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Remove" Command="{Binding DataContext.RevokeTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" /></Grid><Expander Header="Details" Margin="0,4,0,0"><StackPanel Margin="0,4,0,0"><TextBlock Text="{Binding FingerprintHex}" Foreground="{DynamicResource TextSecondaryBrush}" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" /><TextBlock Text="{Binding LastSeenText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" Margin="0,2,0,0" /></StackPanel></Expander></StackPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+                                <ItemsControl ItemsSource="{Binding TrustedDevices}"><ItemsControl.ItemTemplate><DataTemplate><StackPanel Margin="0,5"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0"><TextBlock Text="{Binding DisplayName}" ToolTip="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" /><TextBlock Text="{Binding StatusSubtitle}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextTrimming="CharacterEllipsis" /></StackPanel><Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding PrimaryActionText}" Command="{Binding DataContext.SendToTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" MinHeight="34" Padding="12,6" Margin="0,0,8,0" /><Button Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Content="Remove" Command="{Binding DataContext.RevokeTrustedDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" MinHeight="34" Padding="12,6" /></Grid><Expander Header="Details" Margin="0,4,0,0"><StackPanel Margin="0,4,0,0"><TextBlock Text="{Binding FingerprintHex}" Foreground="{DynamicResource TextSecondaryBrush}" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" /><TextBlock Text="{Binding LastSeenText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" Margin="0,2,0,0" /></StackPanel></Expander></StackPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}" Margin="0,16,0,0">
+                            <StackPanel>
+                                <TextBlock Text="About Glide" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                <TextBlock Text="{Binding AppVersionText, StringFormat=Glide for Windows · Version {0}}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="0,4,0,6" />
+                                <TextBlock Text="Offline, peer-to-peer local file sharing with TLS 1.3 encryption, pinned SHA-256 identity certificates, and verified quarantine staging." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -827,27 +839,7 @@
             </Border>
         </Border>
 
-        <!-- Connect a saved identity with a fresh one-use invitation. -->
-        <Border Grid.ColumnSpan="2" Background="#99000000" Visibility="{Binding IsSavedDeviceConnectVisible, Converter={StaticResource BoolToVis}}" Panel.ZIndex="12" IsVisibleChanged="SavedDeviceConnect_IsVisibleChanged">
-            <Border Style="{StaticResource CardStyle}" MaxWidth="500" Margin="12" HorizontalAlignment="Stretch" VerticalAlignment="Center" Padding="28" KeyboardNavigation.TabNavigation="Cycle">
-                <StackPanel>
-                    <TextBlock Text="{Binding SelectedTrustedDeviceName, StringFormat='Connect to {0}'}" FontSize="20" FontWeight="SemiBold" />
-                    <TextBlock Text="On the receiving device, open Glide Receive and copy its current pairing link. Glide will verify that it is the saved device before sending." Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,8,0,16" />
-                    <TextBox x:Name="SavedDeviceInvitationInput" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding PairInputUri, UpdateSourceTrigger=PropertyChanged}" TextWrapping="Wrap" MinHeight="56" AutomationProperties.Name="Current pairing link from saved device" />
-                    <TextBlock Text="{Binding PairingStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite" />
-                    <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Paste link" Command="{Binding PastePairingLinkCommand}" Margin="0,0,8,0" />
-                        <Button Style="{StaticResource PrimaryButtonStyle}" Content="Connect and send" Command="{Binding ConnectSavedDeviceCommand}" />
-                    </StackPanel>
-                    <TextBlock Text="Or show a QR code for a phone running Glide to scan." Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,18,0,8" />
-                    <Grid>
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Show QR code" Command="{Binding ShowSavedDeviceQrCommand}" HorizontalAlignment="Left" />
-                        <Button x:Name="CloseSavedDeviceConnectButton" Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding CloseSavedDeviceConnectCommand}" />
-                    </Grid>
-                </StackPanel>
-            </Border>
-        </Border>
+        <!-- Legacy paste-link overlay removed: paired devices now reconnect with 1 click -->
 
         <!-- Receiving consent -->
         <Border x:Name="OfferConsentOverlay" Grid.ColumnSpan="2" Background="#99000000" Visibility="{Binding Consent.IsOfferModalVisible, Converter={StaticResource BoolToVis}}" Panel.ZIndex="10">

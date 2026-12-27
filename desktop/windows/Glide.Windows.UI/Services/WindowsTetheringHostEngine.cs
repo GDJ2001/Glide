@@ -3,6 +3,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
+using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 using Glide.Desktop.Network;
 using Windows.Devices.WiFiDirect;
@@ -22,10 +23,14 @@ public sealed class WindowsTetheringHostEngine : IDisposable
 {
     private readonly List<WiFiDirectDevice> _wfdDevices = [];
     private readonly Lock _wfdLock = new();
+    private readonly Lock _dhcpLock = new();
+    private readonly WindowsBleBridgeAdvertiser _bleAdvertiser = new();
     private WiFiDirectAdvertisementPublisher? _publisher;
     private WiFiDirectConnectionListener? _listener;
     private NetworkOperatorTetheringManager? _tetherManager;
     private HotspotDhcpResponder? _dhcpResponder;
+    private Timer? _dhcpWatchdog;
+    private IPAddress? _activeHostIp;
     private bool _startedTether;
     private bool _restoreOriginalConfig;
     private string? _origSsid;
@@ -213,6 +218,14 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         await StopAsync().ConfigureAwait(false);
 
         TetheringWiFiBand[] bandOrder = BuildBandOrder(bandPreference);
+
+        // When offline and preferring 5 GHz, trigger a single bounded Wi-Fi scan before
+        // StartTetheringAsync so Windows populates 802.11d regulatory 5 GHz channels.
+        if (bandPreference is HotspotBandPreference.SmartAuto5GhzPriority or HotspotBandPreference.FiveGhzHighSpeed)
+        {
+            await EnsureRegulatoryChannelsPopulatedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         IReadOnlyList<ConnectionProfile> profiles = OrderCandidateProfiles();
         DirectBridgeFailure? lastFailure = null;
         string activeBandLabel = "Auto";
@@ -341,24 +354,60 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                 Failure: finalFailure);
         }
 
-        string? fallbackReason =
-            bandPreference == HotspotBandPreference.SmartAuto5GhzPriority &&
-            string.Equals(activeBandLabel, "2.4 GHz", StringComparison.OrdinalIgnoreCase)
-                ? "5 GHz hotspot unavailable offline; fell back to 2.4 GHz."
-                : null;
-
         string? ip = await WaitForHotspotIpAsync(cancellationToken).ConfigureAwait(false);
         if (IPAddress.TryParse(ip, out IPAddress? hostIp))
         {
-            if (_publisher == null &&
-                !HotspotDhcpResponder.IsSystemDhcpListeningOn(hostIp) &&
-                !HotspotDhcpResponder.IsAnyOtherDhcpListenerActive(hostIp))
+            lock (_dhcpLock)
             {
+                _activeHostIp = hostIp;
+            }
+
+            // Retry binding the embedded DHCPv4 responder on hostIp:67 while Windows settles the
+            // virtual adapter (e.g. Hyper-V/WSL2 SharedAccess binds only 172.29.x.x:67 and leaves
+            // 192.168.137.1:67 free, so a single-shot attempt during adapter bring-up can miss).
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (TryEnsureDhcpResponder(hostIp))
+                {
+                    break;
+                }
                 await Task.Delay(350, cancellationToken).ConfigureAwait(false);
             }
 
-            _dhcpResponder = HotspotDhcpResponder.TryStart(hostIp);
+            lock (_dhcpLock)
+            {
+                _dhcpWatchdog?.Dispose();
+                _dhcpWatchdog = new Timer(
+                    _ => EnsureDhcpWatchdogTick(),
+                    null,
+                    TimeSpan.FromSeconds(2),
+                    TimeSpan.FromSeconds(2));
+            }
         }
+
+        // Always inspect the real hosted adapter band so Intel/OEM drivers that silently
+        // fall back from 5 GHz to 2.4 GHz report the true hardware band before a peer joins.
+        WifiCapabilityProfile hostedCap = WindowsWlanLinkInspector.InspectLocalCapability(IsSixGigahertzSupported());
+        HotspotActiveLinkTelemetry? hostedTel = WindowsWlanLinkInspector.TryInspectHostedHotspotAdapter(ssid, activeBandLabel, hostedCap);
+        if (hostedTel != null && !string.Equals(hostedTel.Band, "Auto", StringComparison.OrdinalIgnoreCase))
+        {
+            activeBandLabel = hostedTel.Band;
+        }
+
+        bool bleStarted = _bleAdvertiser.TryStart(ssid);
+
+        var notes = new List<string>(2);
+        if (bandPreference == HotspotBandPreference.SmartAuto5GhzPriority &&
+            string.Equals(activeBandLabel, "2.4 GHz", StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add("Windows restricted PC-hosted 5 GHz offline — start Hotspot Share on your 5 GHz phone and join from this PC for maximum Wi-Fi 6 speed.");
+        }
+        if (!bleStarted)
+        {
+            notes.Add("Bluetooth is off on this PC — turn on Bluetooth for automatic phone discovery, or connect in Wi-Fi settings.");
+        }
+        string? fallbackReason = notes.Count > 0 ? string.Join(" ", notes) : null;
 
         return new DesktopHotspotHostInfo(
             Ssid: ssid,
@@ -373,8 +422,19 @@ public sealed class WindowsTetheringHostEngine : IDisposable
 
     public async Task StopAsync()
     {
-        HotspotDhcpResponder? dhcp = _dhcpResponder;
-        _dhcpResponder = null;
+        _bleAdvertiser.Stop();
+
+        HotspotDhcpResponder? dhcp;
+        Timer? watchdog;
+        lock (_dhcpLock)
+        {
+            _activeHostIp = null;
+            watchdog = _dhcpWatchdog;
+            _dhcpWatchdog = null;
+            dhcp = _dhcpResponder;
+            _dhcpResponder = null;
+        }
+        try { watchdog?.Dispose(); } catch { }
         try { dhcp?.Dispose(); } catch { }
 
         List<WiFiDirectDevice> toDispose;
@@ -794,6 +854,48 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         _ => "Auto"
     };
 
+    private static async Task EnsureRegulatoryChannelsPopulatedAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Skip scan if already linked on 5 GHz or 6 GHz (regulatory country IE already active).
+            (HotspotActiveLinkTelemetry? active, _) = WindowsWlanLinkInspector.TryInspectActiveLink();
+            if (active != null && HotspotBandScorer.IsHighFrequencyBand(active.Band))
+            {
+                return;
+            }
+
+            using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            scanCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+
+            global::Windows.Devices.WiFi.WiFiAccessStatus access = await global::Windows.Devices.WiFi.WiFiAdapter
+                .RequestAccessAsync()
+                .AsTask(scanCts.Token)
+                .ConfigureAwait(false);
+            if (access != global::Windows.Devices.WiFi.WiFiAccessStatus.Allowed)
+            {
+                return;
+            }
+
+            IReadOnlyList<global::Windows.Devices.WiFi.WiFiAdapter> adapters = await global::Windows.Devices.WiFi.WiFiAdapter
+                .FindAllAdaptersAsync()
+                .AsTask(scanCts.Token)
+                .ConfigureAwait(false);
+            if (adapters.Count > 0)
+            {
+                await adapters[0].ScanAsync().AsTask(scanCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Bounded regulatory pre-scan timed out; continue hosting attempt immediately.
+        }
+        catch
+        {
+            // Never block hosting on optional regulatory scan.
+        }
+    }
+
     private static async Task<string?> WaitForHotspotIpAsync(CancellationToken cancellationToken)
     {
         long deadline = Environment.TickCount64 + 8_000;
@@ -806,10 +908,46 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         return null;
     }
 
+    private bool TryEnsureDhcpResponder(IPAddress hostIp)
+    {
+        lock (_dhcpLock)
+        {
+            if (_disposed || _activeHostIp == null || !_activeHostIp.Equals(hostIp))
+            {
+                return true;
+            }
+            if (_dhcpResponder != null)
+            {
+                return true;
+            }
+            if (HotspotDhcpResponder.IsSystemDhcpListeningOn(hostIp))
+            {
+                return true;
+            }
+            _dhcpResponder = HotspotDhcpResponder.TryStart(hostIp);
+            return _dhcpResponder != null;
+        }
+    }
+
+    private void EnsureDhcpWatchdogTick()
+    {
+        IPAddress? hostIp;
+        lock (_dhcpLock)
+        {
+            if (_disposed || _dhcpResponder != null || _activeHostIp == null)
+            {
+                return;
+            }
+            hostIp = _activeHostIp;
+        }
+        _ = TryEnsureDhcpResponder(hostIp);
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         try { StopAsync().GetAwaiter().GetResult(); } catch { }
+        _bleAdvertiser.Dispose();
     }
 }

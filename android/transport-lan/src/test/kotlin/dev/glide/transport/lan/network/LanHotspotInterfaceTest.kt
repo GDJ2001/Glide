@@ -53,7 +53,7 @@ class LanHotspotInterfaceTest {
 
     @Test
     fun joinTimeoutGivesUserHeadroomAndClampsToBounds() {
-        assertEquals(60_000L, AndroidHotspotConnections.computeJoinTimeoutMs(1_000L, 1_120L))
+        assertEquals(90_000L, AndroidHotspotConnections.computeJoinTimeoutMs(1_000L, 1_120L))
         assertEquals(35_000L, AndroidHotspotConnections.computeJoinTimeoutMs(1_000L, 1_035L))
         assertEquals(15_000L, AndroidHotspotConnections.computeJoinTimeoutMs(1_000L, 1_005L))
         assertEquals(15_000L, AndroidHotspotConnections.computeJoinTimeoutMs(1_000L, 990L))
@@ -219,5 +219,34 @@ class LanHotspotInterfaceTest {
                 staApConcurrencySupported = true
             )
         )
+    }
+
+    @Test
+    fun persistentBridgeClientSurvivesTransferTeardownUntilCancelJoin() {
+        var releaseCount = 0
+        val ssid = "GLIDE-BR1-HC89-LAPTOP-H99OPQFQ"
+        AndroidHotspotConnections.setPersistentBridgeClientForTesting(ssid) { releaseCount++ }
+        try {
+            assertTrue(AndroidHotspotConnections.hasPersistentBridgeClient())
+            assertEquals(ssid, AndroidHotspotConnections.activePersistentBridgeSsid.value)
+
+            // Transfer start/end and screen dismiss must not drop a persistent Hotspot Share bridge.
+            val leaseRelease = AndroidHotspotConnections.claimClientLease()
+            leaseRelease()
+            AndroidHotspotConnections.releaseClaimedClient()
+            AndroidHotspotConnections.closeUnclaimed()
+
+            assertEquals(0, releaseCount)
+            assertTrue(AndroidHotspotConnections.hasPersistentBridgeClient())
+            assertEquals(ssid, AndroidHotspotConnections.activePersistentBridgeSsid.value)
+
+            // Only explicit Disconnect (cancelJoin) tears down the persistent bridge.
+            AndroidHotspotConnections.cancelJoin()
+            assertEquals(1, releaseCount)
+            assertFalse(AndroidHotspotConnections.hasPersistentBridgeClient())
+            assertEquals(null, AndroidHotspotConnections.activePersistentBridgeSsid.value)
+        } finally {
+            AndroidHotspotConnections.cancelJoin()
+        }
     }
 }

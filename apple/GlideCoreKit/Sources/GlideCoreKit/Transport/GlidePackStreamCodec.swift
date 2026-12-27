@@ -95,7 +95,7 @@ public actor MemoryPackByteSource: PackByteSource {
 
 private final class BufferedPackReader {
     private let source: PackByteSource
-    private var buffer = [UInt8]()
+    private var buffer = Data()
     private var offset = 0
     private var eofReached = false
 
@@ -112,14 +112,16 @@ private final class BufferedPackReader {
                 eofReached = true
                 return Data()
             }
-            buffer = [UInt8](chunk)
+            buffer = chunk
             offset = 0
         }
         let take = min(maxLength, buffer.count - offset)
-        let result = Data(buffer[offset..<(offset + take)])
+        let startIdx = buffer.index(buffer.startIndex, offsetBy: offset)
+        let endIdx = buffer.index(startIdx, offsetBy: take)
+        let result = Data(buffer[startIdx..<endIdx])
         offset += take
         if offset >= buffer.count {
-            buffer.removeAll(keepingCapacity: true)
+            buffer = Data()
             offset = 0
         }
         return result
@@ -129,7 +131,7 @@ private final class BufferedPackReader {
         guard count >= 0 else {
             throw PackIntegrityError.invalidInput("Negative read count for \(context)")
         }
-        var out = [UInt8]()
+        var out = Data()
         out.reserveCapacity(count)
         while out.count < count {
             let chunk = try await readUpTo(maxLength: count - out.count)
@@ -138,9 +140,9 @@ private final class BufferedPackReader {
                     "Unexpected end of pack stream while reading \(context) (got \(out.count) of \(count) bytes)."
                 )
             }
-            out.append(contentsOf: chunk)
+            out.append(chunk)
         }
-        return Data(out)
+        return out
     }
 }
 

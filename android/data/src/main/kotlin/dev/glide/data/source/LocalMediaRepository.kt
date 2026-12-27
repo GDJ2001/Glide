@@ -117,8 +117,7 @@ class LocalMediaRepository(context: Context) {
             addAll(queryMediaCollection(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio/*", true, perBucket / 2))
             addAll(crawlPinnedFolders(maxPerFolder = 40))
         }
-        return combined
-            .distinctBy { it.uri.toString() }
+        return dedupeEntries(combined)
             .sortedByDescending { it.dateModifiedSec }
             .take(limit)
     }
@@ -131,8 +130,7 @@ class LocalMediaRepository(context: Context) {
         val recents = quickPrefs.getRecentSelected().filter { entry ->
             if (workOnly) isWorkFile(entry) else isDocumentOrArchiveFile(entry)
         }
-        return (recents + downloads + pinned)
-            .distinctBy { it.uri.toString() }
+        return dedupeEntries(recents + downloads + pinned)
             .sortedByDescending { it.dateModifiedSec }
             .take(limit)
     }
@@ -143,8 +141,7 @@ class LocalMediaRepository(context: Context) {
     ): List<LocalMediaEntry> {
         val recents = quickPrefs.getRecentSelected().filter(recentFilter)
         val pinned = crawlPinnedFolders(maxPerFolder = 40).filter(recentFilter)
-        return (recents + primary + pinned)
-            .distinctBy { it.uri.toString() }
+        return dedupeEntries(recents + primary + pinned)
             .sortedByDescending { it.dateModifiedSec }
     }
 
@@ -292,7 +289,36 @@ class LocalMediaRepository(context: Context) {
         return result
     }
 
-    private companion object {
+    internal companion object {
+        internal fun dedupeEntries(entries: List<LocalMediaEntry>): List<LocalMediaEntry> =
+            dedupeByMetadata(
+                entries = entries,
+                uriKeyOf = { it.uri.toString() },
+                displayNameOf = { it.displayName },
+                sizeBytesOf = { it.sizeBytes },
+                dateModifiedSecOf = { it.dateModifiedSec }
+            )
+
+        internal fun <T> dedupeByMetadata(
+            entries: List<T>,
+            uriKeyOf: (T) -> String,
+            displayNameOf: (T) -> String,
+            sizeBytesOf: (T) -> Long,
+            dateModifiedSecOf: (T) -> Long
+        ): List<T> {
+            val seenUris = HashSet<String>(entries.size)
+            val seenContentKeys = HashSet<String>(entries.size)
+            val result = ArrayList<T>(entries.size)
+            for (entry in entries) {
+                val uriKey = uriKeyOf(entry)
+                val contentKey = "${displayNameOf(entry).lowercase(Locale.ROOT)}|${sizeBytesOf(entry)}|${dateModifiedSecOf(entry)}"
+                if (seenUris.add(uriKey) && seenContentKeys.add(contentKey)) {
+                    result += entry
+                }
+            }
+            return result
+        }
+
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp")
         private val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "mkv", "mov", "webm", "avi", "3gp")
         private val DOC_EXTENSIONS = setOf(

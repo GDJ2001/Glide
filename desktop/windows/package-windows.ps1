@@ -12,7 +12,7 @@ be stored in this repository.
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$Runtime = "win-x64",
     [string]$NsisCompiler = "",
     [string]$UpdateFeedUrl = "",
@@ -48,6 +48,7 @@ if (-not $SkipPublish) {
         --self-contained true `
         /p:PublishSingleFile=true `
         /p:IncludeNativeLibrariesForSelfExtract=true `
+        /p:PublishReadyToRun=true `
         /p:DebugType=None `
         /p:DebugSymbols=false `
         /p:Version=$Version `

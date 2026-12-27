@@ -153,7 +153,7 @@ class ClosedTestingComplianceTest {
         assertEquals("release", metadata["variantName"]?.jsonPrimitive?.content)
         val firstElement = metadata["elements"]?.jsonArray?.firstOrNull()?.jsonObject
         assertNotNull("output-metadata.json must contain at least one element", firstElement)
-        assertEquals("1.0.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
+        assertEquals("1.1.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
         assertTrue((firstElement["versionCode"]?.jsonPrimitive?.intOrNull ?: 0) >= 1)
         assertEquals("app-release.apk", firstElement["outputFile"]?.jsonPrimitive?.content)
     }

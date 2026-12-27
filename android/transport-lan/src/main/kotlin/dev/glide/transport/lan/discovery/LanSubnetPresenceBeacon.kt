@@ -2,6 +2,7 @@ package dev.glide.transport.lan.discovery
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import dev.glide.transport.lan.network.LanAddressValidationResult
 import dev.glide.transport.lan.network.LanAddressValidator
@@ -55,6 +56,22 @@ class LanSubnetPresenceBeacon(
     private var responderJob: Job? = null
     @Volatile private var advertisedPayload: ByteArray? = null
     @Volatile private var isClosed = false
+    @Volatile private var cachedOwnAddrsGen: Long = -1L
+    @Volatile private var cachedOwnAddrsCount: Int = -1
+    @Volatile private var cachedOwnAddrs: Set<String> = emptySet()
+
+    private fun ownAddressesFor(available: LanNetworkState.Available): Set<String> {
+        val gen = available.generation
+        val count = available.localAddresses.size
+        if (gen == cachedOwnAddrsGen && count == cachedOwnAddrsCount) {
+            return cachedOwnAddrs
+        }
+        val computed = available.localAddresses.mapNotNull { it.hostAddress }.toSet()
+        cachedOwnAddrs = computed
+        cachedOwnAddrsGen = gen
+        cachedOwnAddrsCount = count
+        return computed
+    }
 
     val activeResponderPort: Int
         get() = responderSocket?.localPort ?: -1
@@ -86,11 +103,16 @@ class LanSubnetPresenceBeacon(
             advertisedPayload = payload
 
             val socket = runCatching {
+                val bindAddr = if (allowLoopbackForTesting) {
+                    InetSocketAddress(InetAddress.getLoopbackAddress(), beaconPort)
+                } else {
+                    InetSocketAddress(beaconPort)
+                }
                 DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
                     soTimeout = 1_000
-                    bind(InetSocketAddress(beaconPort))
+                    bind(bindAddr)
                 }
             }.getOrNull() ?: return
             responderSocket = socket
@@ -238,8 +260,8 @@ class LanSubnetPresenceBeacon(
         if (senderPort !in 1..65535) return
         var state = networkScope.networkState.value as? LanNetworkState.Available
         if (!allowLoopbackForTesting) {
-            val ownAddrs = state?.localAddresses?.mapNotNull { it.hostAddress }.orEmpty()
-            if (sender.hostAddress in ownAddrs) return
+            val senderIp = sender.hostAddress
+            if (state != null && senderIp != null && senderIp in ownAddressesFor(state)) return
         }
         var validation = LanAddressValidator.validateAddress(
             address = sender,
@@ -268,8 +290,8 @@ class LanSubnetPresenceBeacon(
         available: LanNetworkState.Available
     ) {
         if (!allowLoopbackForTesting) {
-            val own = available.localAddresses.mapNotNull { it.hostAddress }.toSet()
-            if (sender.hostAddress in own) return
+            val senderIp = sender.hostAddress
+            if (senderIp != null && senderIp in ownAddressesFor(available)) return
         }
         val validation = LanAddressValidator.validateAddress(
             address = sender,
@@ -303,7 +325,7 @@ class LanSubnetPresenceBeacon(
     }
 
     private fun collectProbeTargets(available: LanNetworkState.Available): List<InetAddress> {
-        val ownAddresses = available.localAddresses.mapNotNull { it.hostAddress }.toSet()
+        val ownAddresses = ownAddressesFor(available)
         val results = linkedSetOf<InetAddress>()
 
         if (allowLoopbackForTesting && available.subnets.any { it.address.isLoopbackAddress }) {
@@ -321,18 +343,40 @@ class LanSubnetPresenceBeacon(
             val lp = runCatching { cm?.getLinkProperties(net) }.getOrNull()
             if (lp != null) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    lp.dhcpServerAddress?.takeIf {
-                        it is Inet4Address && !it.isLoopbackAddress && it.hostAddress !in ownAddresses
+                    lp.dhcpServerAddress?.takeIf { addr ->
+                        val host = addr.hostAddress
+                        !addr.isLoopbackAddress && host != null && host !in ownAddresses
                     }?.let { results.add(it) }
                 }
                 for (route in lp.routes) {
                     val gw = route.gateway ?: continue
+                    val gwHost = gw.hostAddress ?: continue
                     if (gw is Inet4Address && !gw.isLoopbackAddress && !gw.isAnyLocalAddress &&
-                        gw.hostAddress !in ownAddresses &&
+                        gwHost !in ownAddresses &&
                         available.subnets.any { it.matches(gw) }
                     ) {
                         results.add(gw)
                     }
+                }
+            }
+        }
+
+        // 1b. Legacy WifiManager.dhcpInfo.serverAddress fallback for API < 30 or when
+        // LinkProperties.dhcpServerAddress is absent (covers hosts omitting DHCP Option 3 Router).
+        if (ctx != null) {
+            @Suppress("DEPRECATION")
+            val serverInt = runCatching {
+                (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                    ?.dhcpInfo?.serverAddress ?: 0
+            }.getOrDefault(0)
+            if (serverInt != 0) {
+                val dhcpIp = littleEndianIntToIpv4(serverInt)
+                val dhcpHost = dhcpIp?.hostAddress
+                if (dhcpIp != null && dhcpHost != null && !dhcpIp.isLoopbackAddress && !dhcpIp.isAnyLocalAddress &&
+                    dhcpHost !in ownAddresses &&
+                    available.subnets.any { it.matches(dhcpIp) }
+                ) {
+                    results.add(dhcpIp)
                 }
             }
         }
@@ -342,7 +386,8 @@ class LanSubnetPresenceBeacon(
             val v4 = subnet.address as? Inet4Address ?: continue
             if (v4.isLoopbackAddress || v4.isLinkLocalAddress || v4.isAnyLocalAddress) continue
             subnetGatewayDotOne(v4, subnet.prefixLength)?.let { gw ->
-                if (gw.hostAddress !in ownAddresses) results.add(gw)
+                val gwHost = gw.hostAddress
+                if (gwHost != null && gwHost !in ownAddresses) results.add(gw)
             }
             subnetDirectedBroadcast(v4, subnet.prefixLength)?.let { bcast ->
                 results.add(bcast)
@@ -479,6 +524,17 @@ class LanSubnetPresenceBeacon(
             val dotOne = (ip and mask) or 1
             return intToIpv4(dotOne)
         }
+
+        private fun littleEndianIntToIpv4(value: Int): Inet4Address? = runCatching {
+            InetAddress.getByAddress(
+                byteArrayOf(
+                    (value and 0xFF).toByte(),
+                    ((value ushr 8) and 0xFF).toByte(),
+                    ((value ushr 16) and 0xFF).toByte(),
+                    ((value ushr 24) and 0xFF).toByte()
+                )
+            ) as? Inet4Address
+        }.getOrNull()
 
         private fun ipv4ToInt(bytes: ByteArray): Int =
             ((bytes[0].toInt() and 0xFF) shl 24) or

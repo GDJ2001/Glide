@@ -59,7 +59,7 @@ public sealed record DirectBridgeSnapshot(
         ActiveLocalIp: null,
         Candidates: Array.Empty<DirectBridgeCandidate>(),
         BridgedPeers: Array.Empty<DiscoveredPeer>(),
-        StatusMessage: "Start a routerless Direct Bridge between two laptops with zero Wi-Fi passwords.",
+        StatusMessage: "Start a Hotspot Share direct link between devices with zero Wi-Fi passwords.",
         Diagnostic: null,
         TimestampUtc: DateTimeOffset.MinValue);
 
@@ -115,6 +115,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
     private readonly Func<IPAddress, bool>? _isNeighborReachable;
     private readonly Func<IReadOnlyList<DiscoveredPeer>> _getCurrentPeers;
     private readonly Func<bool> _isTransferBusy;
+    private readonly Func<bool> _isRadioQuietRequired;
     private readonly TimeProvider _timeProvider;
     private readonly int _maxHandshakeAttempts;
     private readonly int _maxScanAttempts;
@@ -165,13 +166,15 @@ public sealed class DesktopDirectBridgeService : IDisposable
         TimeSpan? scanRetryDelay = null,
         TimeSpan? handshakeTimeout = null,
         TimeSpan? handshakeInterval = null,
-        TimeSpan? recoveryWindow = null)
+        TimeSpan? recoveryWindow = null,
+        Func<bool>? isRadioQuietRequired = null)
     {
         _hotspotService = hotspotService ?? throw new ArgumentNullException(nameof(hotspotService));
         _scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
         _probePeersAsync = probePeersAsync ?? throw new ArgumentNullException(nameof(probePeersAsync));
         _getCurrentPeers = getCurrentPeers ?? throw new ArgumentNullException(nameof(getCurrentPeers));
         _isTransferBusy = isTransferBusy ?? (static () => false);
+        _isRadioQuietRequired = isRadioQuietRequired ?? _isTransferBusy;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _maxHandshakeAttempts = Math.Max(1, maxHandshakeAttempts);
         _maxScanAttempts = Math.Max(1, maxScanAttempts);
@@ -259,7 +262,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             Phase = DirectBridgePhase.Preflight,
             IsHosting = isRehostWhileActive,
             BandPreference = bandPreference,
-            StatusMessage = "Checking Wi-Fi hotspot readiness...",
+            StatusMessage = "Checking Hotspot Share readiness...",
             Diagnostic = null,
             Failure = null,
             RestoredNetworkMessage = null,
@@ -275,7 +278,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 DirectBridgeFailure failure = preflight.BlockingFailure ?? new DirectBridgeFailure(
                     DirectBridgeFailureCode.HotspotUnsupportedByHardware,
-                    "Direct Bridge unavailable",
+                    "Hotspot Share unavailable",
                     preflight.Summary,
                     DirectBridgeFixAction.OpenMobileHotspotSettings,
                     preflight.Summary);
@@ -319,8 +322,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 Failure = null,
                 AutoDownshiftedTo24Ghz = bandPreference == HotspotBandPreference.TwoPointFourGhzLongRange && s.AutoDownshiftedTo24Ghz,
                 StatusMessage = isRehostWhileActive
-                    ? $"Switching Direct Bridge '{credentials.HostDisplayName}' band..."
-                    : $"Starting Direct Bridge as '{credentials.HostDisplayName}'...",
+                    ? $"Switching Hotspot Share '{credentials.HostDisplayName}' band..."
+                    : $"Starting Hotspot Share as '{credentials.HostDisplayName}'...",
                 Diagnostic = null,
                 Steps = BuildHostSteps(DirectBridgePhase.StartingHost, credentials.Ssid, null, null),
                 TimestampUtc = _timeProvider.GetUtcNow()
@@ -386,7 +389,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 preflight.FirewallStatus is { IsReady: false } fw
                     ? new DirectBridgeFailure(
                         DirectBridgeFailureCode.FirewallBlockedLocal,
-                        "Firewall rule needed for Direct Bridge",
+                        "Allow Hotspot Share in Windows Firewall",
                         fw.Detail,
                         fw.CanRepairInApp ? DirectBridgeFixAction.RepairFirewall : null,
                         fw.RepairCommandHint ?? fw.Detail)
@@ -412,7 +415,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 AutoDownshiftedTo24Ghz = !string.IsNullOrWhiteSpace(hostInfo.FallbackReason) || s.AutoDownshiftedTo24Ghz,
                 StatusMessage = initialPeers.Count > 0
                     ? $"Bridged with {initialPeers[0].DeviceName}{bandSuffix}{ipSuffix}."
-                    : $"Bridge ready as '{credentials.HostDisplayName}'{bandSuffix}{ipSuffix}{fallbackSuffix}. Click 'Join Direct Bridge' on the other laptop.",
+                    : $"Hotspot Share ready as '{credentials.HostDisplayName}'{bandSuffix}{ipSuffix}{fallbackSuffix}. Click 'Join Hotspot Share' on the other device.",
                 Diagnostic = null,
                 Steps = BuildHostSteps(readyPhase, hostInfo.Ssid, hostInfo.LocalIpAddress, hostWarning),
                 TimestampUtc = _timeProvider.GetUtcNow()
@@ -430,7 +433,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             StopBridgeWatchTimer();
             var failure = new DirectBridgeFailure(
                 DirectBridgeFailureCode.HelperUnavailable,
-                "Could not start Direct Bridge",
+                "Could not start Hotspot Share",
                 ex.Message,
                 DirectBridgeFixAction.OpenMobileHotspotSettings,
                 ex.ToString());
@@ -439,7 +442,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 Phase = DirectBridgePhase.Error,
                 IsHosting = false,
-                StatusMessage = $"Could not start Direct Bridge: {ex.Message}",
+                StatusMessage = $"Could not start Hotspot Share: {ex.Message}",
                 Diagnostic = ex.Message,
                 Failure = failure,
                 Steps = BuildHostSteps(DirectBridgePhase.Error, null, null, failure),
@@ -506,8 +509,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 opToken.ThrowIfCancellationRequested();
 
                 string scanMsg = _maxScanAttempts > 1 && attempt > 1
-                    ? $"Scanning for nearby Glide Direct Bridges (attempt {attempt} of {_maxScanAttempts})..."
-                    : "Scanning for nearby Glide Direct Bridges...";
+                    ? $"Scanning for nearby Hotspot Share devices (attempt {attempt} of {_maxScanAttempts})..."
+                    : "Scanning for nearby Hotspot Share devices...";
 
                 UpdateSnapshot(s => s with
                 {
@@ -551,8 +554,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 var notFound = new DirectBridgeFailure(
                     DirectBridgeFailureCode.BridgeNotFound,
-                    "No Direct Bridge found",
-                    "No Glide Direct Bridge was detected nearby. Start 'Host Direct Bridge' on the other laptop and retry.",
+                    "No Hotspot Share device found",
+                    "No Hotspot Share device was detected nearby. Start Hotspot Share on the other device and retry.",
                     DirectBridgeFixAction.Retry,
                     $"Scanned {_maxScanAttempts} attempt(s) with 0 GLIDE-BR1-* beacons.");
                 UpdateSnapshot(s => s with
@@ -675,10 +678,19 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<DiscoveredPeer>> ProbeBridgedPeersAsync(
+    public Task<IReadOnlyList<DiscoveredPeer>> ProbeBridgedPeersAsync(
+        CancellationToken cancellationToken = default) =>
+        ProbeBridgedPeersCoreAsync(fromBackgroundTimer: false, cancellationToken);
+
+    private async Task<IReadOnlyList<DiscoveredPeer>> ProbeBridgedPeersCoreAsync(
+        bool fromBackgroundTimer,
         CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0) return Array.Empty<DiscoveredPeer>();
+        if (fromBackgroundTimer && _isRadioQuietRequired())
+        {
+            return Snapshot.BridgedPeers;
+        }
 
         // Apply any band change deferred while a transfer was busy.
         HotspotBandPreference? deferredPref = null;
@@ -856,7 +868,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                         ? $"Bridged with {matched[0].DeviceName} ({matched[0].Host})."
                         : $"Bridged with {matched.Count} Glide devices."
                     : s.IsHosting
-                        ? $"Bridge ready as '{s.ActiveHostDisplayName}'. Click 'Join Direct Bridge' on the other laptop."
+                        ? $"Hotspot Share ready as '{s.ActiveHostDisplayName}'. Click 'Join Hotspot Share' on the other device."
                         : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
                             ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
                                 (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
@@ -864,7 +876,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
                             : s.StatusMessage;
 
             DirectBridgeFailure? nextFailure =
-                nextPhase == DirectBridgePhase.Bridged || clearHostFirewallWarning
+                (nextPhase == DirectBridgePhase.Bridged && s.Failure?.Code != DirectBridgeFailureCode.FirewallBlockedLocal) ||
+                clearHostFirewallWarning
                     ? null
                     : s.Failure;
             IReadOnlyList<BridgeStep> steps = s.IsHosting
@@ -933,14 +946,17 @@ public sealed class DesktopDirectBridgeService : IDisposable
             string nextStatus = matched.Count > 0
                 ? $"Bridged with {matched[0].DeviceName} ({matched[0].Host})."
                 : s.IsHosting
-                    ? $"Bridge ready as '{s.ActiveHostDisplayName}'. Click 'Join Direct Bridge' on the other laptop."
+                    ? $"Hotspot Share ready as '{s.ActiveHostDisplayName}'. Click 'Join Hotspot Share' on the other device."
                     : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
                         ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
                             (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
                             " — waiting for Glide on the other laptop…"
                         : s.StatusMessage;
 
-            DirectBridgeFailure? nextFailure = nextPhase == DirectBridgePhase.Bridged ? null : s.Failure;
+            DirectBridgeFailure? nextFailure =
+                nextPhase == DirectBridgePhase.Bridged && s.Failure?.Code != DirectBridgeFailureCode.FirewallBlockedLocal
+                    ? null
+                    : s.Failure;
             IReadOnlyList<BridgeStep> steps = s.IsHosting
                 ? BuildHostSteps(nextPhase, s.ActiveBridgeSsid, s.ActiveLocalIp, nextFailure)
                 : BuildJoinSteps(nextPhase, s.ActiveBridgeSsid, s.ActiveLocalIp, nextFailure);
@@ -1126,7 +1142,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 DirectBridgeFailure failure = joinResult.Failure ?? new DirectBridgeFailure(
                     DirectBridgeFailureCode.AssociationTimeout,
-                    "Could not join Direct Bridge",
+                    "Could not join Hotspot Share",
                     joinResult.Message,
                     DirectBridgeFixAction.Retry,
                     joinResult.Message);
@@ -1208,7 +1224,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             {
                 var fwFailure = new DirectBridgeFailure(
                     DirectBridgeFailureCode.FirewallBlockedLocal,
-                    "Firewall may be blocking Direct Bridge",
+                    "Allow Hotspot Share in Windows Firewall",
                     fwStatus.Detail,
                     fwStatus.CanRepairInApp ? DirectBridgeFixAction.RepairFirewall : DirectBridgeFixAction.Retry,
                     fwStatus.RepairCommandHint ?? fwStatus.Detail);
@@ -1454,7 +1470,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             StopBridgeWatchTimer();
             var lostFailure = new DirectBridgeFailure(
                 DirectBridgeFailureCode.LinkLost,
-                "Direct Bridge connection lost",
+                "Hotspot Share connection lost",
                 $"Could not reconnect to '{hostName}' within {(int)_recoveryWindow.TotalSeconds} seconds.",
                 DirectBridgeFixAction.Retry,
                 $"Exhausted {attempt} reconnect attempt(s) for '{ssid}'.");
@@ -1512,7 +1528,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.Preflight =>
             [
                 new("check", "Check", BridgeStepState.Active),
-                new("start", "Start hotspot", BridgeStepState.Pending),
+                new("start", "Start Hotspot Share", BridgeStepState.Pending),
                 new("link", "Wi-Fi linked", BridgeStepState.Pending),
                 new("glide", "Glide found", BridgeStepState.Pending),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1520,7 +1536,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.Blocked =>
             [
                 new("check", "Check", BridgeStepState.Failed, failure?.Title),
-                new("start", "Start hotspot", BridgeStepState.Pending),
+                new("start", "Start Hotspot Share", BridgeStepState.Pending),
                 new("link", "Wi-Fi linked", BridgeStepState.Pending),
                 new("glide", "Glide found", BridgeStepState.Pending),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1528,7 +1544,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.StartingHost =>
             [
                 new("check", "Check", BridgeStepState.Completed),
-                new("start", "Start hotspot", BridgeStepState.Active, ssid),
+                new("start", "Start Hotspot Share", BridgeStepState.Active, ssid),
                 new("link", "Wi-Fi linked", BridgeStepState.Pending),
                 new("glide", "Glide found", BridgeStepState.Pending),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1536,7 +1552,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.HostingWaitingForPeer =>
             [
                 new("check", "Check", failure != null ? BridgeStepState.Warning : BridgeStepState.Completed, failure?.Title),
-                new("start", "Start hotspot", BridgeStepState.Completed, ssid),
+                new("start", "Start Hotspot Share", BridgeStepState.Completed, ssid),
                 new("link", "Wi-Fi linked", BridgeStepState.Completed, localIp),
                 new("glide", "Glide found", BridgeStepState.Active, "Waiting for laptop"),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1544,7 +1560,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.Bridged =>
             [
                 new("check", "Check", BridgeStepState.Completed),
-                new("start", "Start hotspot", BridgeStepState.Completed, ssid),
+                new("start", "Start Hotspot Share", BridgeStepState.Completed, ssid),
                 new("link", "Wi-Fi linked", BridgeStepState.Completed, localIp),
                 new("glide", "Glide found", BridgeStepState.Completed),
                 new("ready", "Ready", BridgeStepState.Completed)
@@ -1552,7 +1568,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.Error or DirectBridgePhase.Failed =>
             [
                 new("check", "Check", BridgeStepState.Completed),
-                new("start", "Start hotspot", hasFailure ? BridgeStepState.Failed : BridgeStepState.Completed, failure?.Title),
+                new("start", "Start Hotspot Share", hasFailure ? BridgeStepState.Failed : BridgeStepState.Completed, failure?.Title),
                 new("link", "Wi-Fi linked", BridgeStepState.Pending),
                 new("glide", "Glide found", BridgeStepState.Pending),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1703,13 +1719,14 @@ public sealed class DesktopDirectBridgeService : IDisposable
     private void OnWatchTick()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
+        if (_isRadioQuietRequired()) return;
         if (Interlocked.CompareExchange(ref _watchTickInFlight, 1, 0) != 0) return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await ProbeBridgedPeersAsync(CancellationToken.None).ConfigureAwait(false);
+                await ProbeBridgedPeersCoreAsync(fromBackgroundTimer: true, CancellationToken.None).ConfigureAwait(false);
             }
             catch
             {

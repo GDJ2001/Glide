@@ -287,6 +287,73 @@ class ProductionLanController private constructor(
     suspend fun fetchHotspotInvitationViaBle(deviceAddress: String): String? =
         bleSignaler?.fetchInvitationUri(deviceAddress)
 
+    suspend fun scanNearbyPcHotspots(triggerActiveScan: Boolean = true): List<dev.glide.transport.lan.network.DiscoveredPcHotspot> {
+        val ctx = appContext ?: return emptyList()
+        val signaler = bleSignaler
+        val scanning = signaler?.startScanning() == true
+        if (scanning && signaler != null && signaler.discoveredSuperGlideSsids.value.isEmpty()) {
+            withTimeoutOrNull(2_000L) {
+                signaler.discoveredSuperGlideSsids.first { it.isNotEmpty() }
+            }
+        }
+        val bleBeacons = signaler?.discoveredSuperGlideSsids?.value.orEmpty()
+        return dev.glide.transport.lan.network.AndroidWifiBridgeScanner.scanNearbyPcHotspots(
+            ctx,
+            triggerActiveScan,
+            bleBeacons
+        )
+    }
+
+    suspend fun scanSuperGlideDetailed(triggerActiveScan: Boolean = true): dev.glide.transport.lan.network.SuperGlideScanResult {
+        val ctx = appContext ?: return dev.glide.transport.lan.network.SuperGlideScanResult.EmptyUseSystemPicker
+        val signaler = bleSignaler
+        val scanning = signaler?.startScanning() == true
+        if (scanning && signaler != null && signaler.discoveredSuperGlideSsids.value.isEmpty()) {
+            withTimeoutOrNull(2_000L) {
+                signaler.discoveredSuperGlideSsids.first { it.isNotEmpty() }
+            }
+        }
+        val bleBeacons = signaler?.discoveredSuperGlideSsids?.value.orEmpty()
+        return dev.glide.transport.lan.network.AndroidWifiBridgeScanner.scanDetailed(
+            ctx,
+            triggerActiveScan,
+            bleBeacons
+        )
+    }
+
+    fun inspectLocalWifiLink(): dev.glide.transport.lan.network.AndroidActiveWifiSnapshot? {
+        val ctx = appContext ?: return null
+        return dev.glide.transport.lan.network.AndroidWifiLinkInspector.inspect(ctx)
+    }
+
+    suspend fun joinPcHotspot(ssid: String): Boolean {
+        val ctx = appContext ?: return false
+        val joined = dev.glide.transport.lan.network.AndroidHotspotConnections.joinPcDirectBridge(ctx, ssid)
+        if (joined) {
+            notifyHotspotInterfaceChanged()
+        }
+        return joined
+    }
+
+    fun disconnectPcHotspot() {
+        dev.glide.transport.lan.network.AndroidHotspotConnections.cancelJoin()
+        notifyHotspotInterfaceChanged()
+    }
+
+    fun notifyHotspotInterfaceChanged() {
+        if (allowLoopbackEndpointsForTesting) return
+        val scopes = synchronized(lock) {
+            listOfNotNull(
+                receiverResources?.networkScope,
+                pairReadyResources?.standaloneNetworkScope,
+                senderHostResources?.networkScope
+            )
+        }
+        scopes.forEach { scope ->
+            runCatching { scope.refreshExtraLocalInterfaces() }
+        }
+    }
+
     @SuppressLint("NewApi")
     fun startReceiver(
         ownerScope: CoroutineScope,

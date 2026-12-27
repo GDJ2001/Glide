@@ -5,6 +5,9 @@ import Foundation
 public struct BonjourPeer: Equatable, Sendable, Identifiable {
     public var id: String { presenceToken }
     public let name: String
+    public var friendlyDisplayName: String {
+        FriendlyDeviceNameResolver.formatDisplayName(name)
+    }
     public let endpoint: String
     public let presenceToken: String
     public let deviceType: String

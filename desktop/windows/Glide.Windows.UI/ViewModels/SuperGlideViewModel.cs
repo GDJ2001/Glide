@@ -1,0 +1,366 @@
+using System.Collections.ObjectModel;
+using System.Windows;
+using System.Windows.Media;
+using Glide.Core.Discovery;
+using Glide.Core.Pairing;
+using Glide.Core.Security;
+using Glide.Desktop;
+using Glide.Desktop.Network;
+using Glide.Desktop.Pairing;
+using Glide.Desktop.Services;
+using Glide.Transport.Discovery;
+using Glide.Transport.Sockets;
+using Glide.Windows.UI.Common;
+using Glide.Windows.UI.Services;
+
+namespace Glide.Windows.UI.ViewModels;
+
+/// <summary>
+/// Self-contained ViewModel for the independent Hotspot Share direct link experience.
+/// Owns its own <see cref="DesktopPairingCoordinator"/> completely isolated from the
+/// Wi-Fi Router &amp; Ethernet pairing coordinator in <see cref="MainViewModel"/>.
+/// </summary>
+public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
+{
+    private readonly DesktopPairingCoordinator _pairing;
+    private readonly IDesktopHotspotService _hotspotService;
+    private readonly Func<DiscoveredPeer, TrustedDeviceViewModel?> _findTrustedPeer;
+    private readonly Action<DiscoveredPeer> _onSendToPeer;
+    private readonly Action _onPeerPaired;
+    private readonly Action<Action> _runOnUi;
+
+    private string _renderedOwnQrUri = string.Empty;
+    private ImageSource? _ownPairQrImage;
+    private HotspotPeerRowViewModel? _activeInlinePairingRow;
+    private WifiCapabilityProfile? _localCapability;
+    private HotspotActiveLinkTelemetry? _activeTelemetry;
+    private WifiLinkAssessment? _activeAssessment;
+    private bool _isFirewallWarningVisible;
+    private string _firewallWarningText = string.Empty;
+    private string _statusBannerText = "Connect phones and laptops directly at high speed — no router or cable needed.";
+    private bool _isActive;
+    private bool _disposed;
+
+    public DesktopPairingCoordinator PairingCoordinator => _pairing;
+
+    public ObservableCollection<HotspotPeerRowViewModel> SuperGlidePeers { get; } = [];
+    public ObservableCollection<DiscoveredHotspotViewModel> VisibleNetworks { get; } = [];
+
+    public RelayCommand ShowOwnSuperGlideCodeCommand { get; }
+    public RelayCommand CancelOwnSuperGlideCodeCommand { get; }
+    public RelayCommand CopyOwnSuperGlideLinkCommand { get; }
+    public RelayCommand ApproveSuperGlidePairCommand { get; }
+    public RelayCommand DeclineSuperGlidePairCommand { get; }
+    public RelayCommand DismissOwnPairingResultCommand { get; }
+
+    public SuperGlideViewModel(
+        DesktopPersistentTrustManager? trustManager,
+        DesktopInvitationManager invitationManager,
+        MdnsDiscoveryService mdnsService,
+        IDesktopHotspotService hotspotService,
+        Func<CancellationToken, Task<TlsSocketListener>> ensureListenerAsync,
+        Action releaseListener,
+        Func<bool> isTransferBusy,
+        Func<DiscoveredPeer, TrustedDeviceViewModel?> findTrustedPeer,
+        Action<DiscoveredPeer> onSendToPeer,
+        Action onPeerPaired,
+        Action<Action> runOnUi)
+    {
+        _hotspotService = hotspotService ?? throw new ArgumentNullException(nameof(hotspotService));
+        _findTrustedPeer = findTrustedPeer ?? throw new ArgumentNullException(nameof(findTrustedPeer));
+        _onSendToPeer = onSendToPeer ?? throw new ArgumentNullException(nameof(onSendToPeer));
+        _onPeerPaired = onPeerPaired ?? throw new ArgumentNullException(nameof(onPeerPaired));
+        _runOnUi = runOnUi ?? throw new ArgumentNullException(nameof(runOnUi));
+
+        _pairing = new DesktopPairingCoordinator(
+            trustManager,
+            invitationManager,
+            mdnsService,
+            () => Environment.MachineName,
+            ensureListenerAsync,
+            releaseListener,
+            isTransferBusy);
+
+        _pairing.Changed += snapshot => _runOnUi(() => ApplyPairingSnapshot(snapshot));
+        _pairing.PeerPaired += peer => _runOnUi(() =>
+        {
+            _activeInlinePairingRow?.MarkPaired();
+            _activeInlinePairingRow = null;
+            _onPeerPaired();
+        });
+
+        ShowOwnSuperGlideCodeCommand = new RelayCommand(() => _ = _pairing.StartReadyAsync());
+        CancelOwnSuperGlideCodeCommand = new RelayCommand(() =>
+        {
+            _activeInlinePairingRow = null;
+            _pairing.Cancel();
+        });
+        CopyOwnSuperGlideLinkCommand = new RelayCommand(() =>
+        {
+            if (!string.IsNullOrWhiteSpace(_pairing.Snapshot.QrUri))
+            {
+                Clipboard.SetText(_pairing.Snapshot.QrUri);
+                StatusBannerText = "Hotspot Share pairing link copied.";
+            }
+        });
+        ApproveSuperGlidePairCommand = new RelayCommand(() => _pairing.Approve());
+        DeclineSuperGlidePairCommand = new RelayCommand(() => _pairing.DeclineApproval());
+        DismissOwnPairingResultCommand = new RelayCommand(() => _pairing.Cancel());
+
+        RefreshLocalCapability();
+    }
+
+    public bool IsPairingSessionBusy =>
+        _pairing.IsBusy || _pairing.IsReadyWindowActive || _activeInlinePairingRow != null;
+
+    public bool IsActive
+    {
+        get => _isActive;
+        set => SetProperty(ref _isActive, value);
+    }
+
+    public string StatusBannerText
+    {
+        get => _statusBannerText;
+        set => SetProperty(ref _statusBannerText, value);
+    }
+
+    public bool IsShowingOwnPairCode => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetReady;
+    public bool HasPendingApproval => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetApproval;
+    public bool IsOwnPairVerifying => _pairing.Snapshot.Phase == DesktopPairingPhase.Verifying && _activeInlinePairingRow == null;
+    public bool IsOwnPairResultVisible => _pairing.Snapshot.Phase is DesktopPairingPhase.Success or DesktopPairingPhase.Failed && _activeInlinePairingRow == null;
+    public string OwnPairCode => _pairing.Snapshot.Code;
+    public string OwnPairCodeExpiryText => _pairing.Snapshot.ExpiryText;
+    public string OwnPairResultMessage => _pairing.Snapshot.Message;
+    public string PendingApprovalPeerName => _pairing.Snapshot.PeerName;
+
+    public ImageSource? OwnPairQrImage
+    {
+        get => _ownPairQrImage;
+        private set
+        {
+            if (SetProperty(ref _ownPairQrImage, value))
+            {
+                OnPropertyChanged(nameof(IsOwnPairQrVisible));
+            }
+        }
+    }
+
+    public bool IsOwnPairQrVisible => IsShowingOwnPairCode && OwnPairQrImage != null;
+
+    public WifiCapabilityProfile? LocalCapability
+    {
+        get => _localCapability;
+        private set
+        {
+            if (SetProperty(ref _localCapability, value))
+            {
+                OnPropertyChanged(nameof(LocalWifiCapabilityText));
+                RecomputeAssessment();
+            }
+        }
+    }
+
+    public string LocalWifiCapabilityText =>
+        $"This PC: {WifiTechnologyAdvisor.FormatCapabilityLabel(_localCapability)}";
+
+    public string ActiveWifiLinkSummaryText
+    {
+        get
+        {
+            if (_activeTelemetry == null)
+            {
+                return "No active wireless link telemetry yet.";
+            }
+            int linkRate = Math.Max(_activeTelemetry.RxRateMbps, _activeTelemetry.TxRateMbps);
+            return _activeAssessment?.FormatCompactSummary(_activeTelemetry.Band, linkRate)
+                   ?? _activeTelemetry.Band;
+        }
+    }
+
+    public string ActiveWifiSuitabilityBadge => _activeAssessment?.SuitabilityBadge ?? string.Empty;
+    public string ActiveWifiGuidanceText => _activeAssessment?.SuitabilityGuidance ?? string.Empty;
+    public bool HasActiveWifiSuitability => !string.IsNullOrWhiteSpace(ActiveWifiSuitabilityBadge);
+    public bool IsPeerTierLimited => _activeAssessment?.IsPeerTierLimited == true;
+    public bool IsWifiNotRecommended => _activeAssessment?.Suitability == LinkSuitability.NotRecommended;
+
+    public bool IsFirewallWarningVisible
+    {
+        get => _isFirewallWarningVisible;
+        private set => SetProperty(ref _isFirewallWarningVisible, value);
+    }
+
+    public string FirewallWarningText
+    {
+        get => _firewallWarningText;
+        private set => SetProperty(ref _firewallWarningText, value);
+    }
+
+    public void RefreshLocalCapability()
+    {
+        try
+        {
+            WifiCapabilityProfile? cap = _hotspotService.GetLocalWifiCapability();
+            if (cap != null)
+            {
+                LocalCapability = cap;
+            }
+        }
+        catch { }
+    }
+
+    public void UpdateLinkTelemetry(HotspotActiveLinkTelemetry? telemetry)
+    {
+        _activeTelemetry = telemetry;
+        RecomputeAssessment();
+    }
+
+    public void UpdateFirewallStatus(BridgeFirewallStatus? status)
+    {
+        if (status is { IsReady: false })
+        {
+            IsFirewallWarningVisible = true;
+            FirewallWarningText = status.Detail;
+        }
+        else
+        {
+            IsFirewallWarningVisible = false;
+            FirewallWarningText = string.Empty;
+        }
+    }
+
+    public void RebuildPeers(IEnumerable<DiscoveredPeer> peers)
+    {
+        // Preserve in-progress inline PIN input per endpoint across background refreshes.
+        var previousPins = new Dictionary<string, (string Pin, bool Busy, string Status)>(StringComparer.OrdinalIgnoreCase);
+        foreach (HotspotPeerRowViewModel existing in SuperGlidePeers)
+        {
+            previousPins[existing.EndpointText] = (existing.InlinePinInput, existing.IsPairingInProgress, existing.InlineStatusText);
+        }
+
+        SuperGlidePeers.Clear();
+        foreach (DiscoveredPeer peer in peers)
+        {
+            bool isTrusted = _findTrustedPeer(peer) is not null;
+            var row = new HotspotPeerRowViewModel(
+                peer,
+                isTrusted,
+                onPairInline: r => _ = PairPeerInlineAsync(r),
+                onSendInline: r => _onSendToPeer(r.Peer));
+
+            if (!isTrusted && previousPins.TryGetValue(row.EndpointText, out var prev))
+            {
+                row.InlinePinInput = prev.Pin;
+                row.IsPairingInProgress = prev.Busy;
+                row.InlineStatusText = prev.Status;
+            }
+            SuperGlidePeers.Add(row);
+        }
+    }
+
+    public void RebuildVisibleNetworks(IReadOnlyList<DiscoveredHotspotNetwork> networks, bool showAllWifi)
+    {
+        bool hasStrong5Ghz = networks.Any(static n =>
+            WifiTechnologyAdvisor.IsHighFrequencyBand(n.Band) && n.SignalPercent >= 56);
+
+        VisibleNetworks.Clear();
+        IEnumerable<DiscoveredHotspotNetwork> filtered = showAllWifi
+            ? networks
+            : networks.Where(static n => n.IsGlideHotspot || n.IsConnected);
+        foreach (DiscoveredHotspotNetwork item in filtered)
+        {
+            VisibleNetworks.Add(new DiscoveredHotspotViewModel(item, hasStrong5Ghz, _localCapability));
+        }
+    }
+
+    public async Task PairPeerInlineAsync(HotspotPeerRowViewModel row)
+    {
+        if (row == null || row.IsTrustedPeer || row.IsPairingInProgress) return;
+        string pin = row.InlinePinInput.Trim();
+        if (pin.Length != 6)
+        {
+            row.InlineStatusText = "Enter the 6-digit code shown on the other device.";
+            return;
+        }
+
+        _activeInlinePairingRow = row;
+        row.IsPairingInProgress = true;
+        row.InlineStatusText = $"Verifying code with {row.DeviceName}...";
+        StatusBannerText = $"Verifying Hotspot Share pairing with {row.DeviceName}...";
+
+        try
+        {
+            _pairing.SelectPeer(row.Peer);
+            await _pairing.PairWithSelectedPeerAsync(pin);
+        }
+        catch (Exception ex)
+        {
+            row.IsPairingInProgress = false;
+            row.InlineStatusText = ex.Message;
+            _activeInlinePairingRow = null;
+        }
+    }
+
+    private void ApplyPairingSnapshot(DesktopPairingSnapshot snapshot)
+    {
+        if (!string.Equals(_renderedOwnQrUri, snapshot.QrUri, StringComparison.Ordinal))
+        {
+            _renderedOwnQrUri = snapshot.QrUri;
+            OwnPairQrImage = string.IsNullOrWhiteSpace(snapshot.QrUri)
+                ? null
+                : QrImageHelper.GenerateQrImageSource(snapshot.QrUri);
+        }
+
+        if (_activeInlinePairingRow != null)
+        {
+            if (snapshot.Phase == DesktopPairingPhase.Success)
+            {
+                _activeInlinePairingRow.MarkPaired();
+                StatusBannerText = snapshot.Message;
+                _activeInlinePairingRow = null;
+            }
+            else if (snapshot.Phase is DesktopPairingPhase.Failed or DesktopPairingPhase.InitiatorPinEntry &&
+                     !string.IsNullOrWhiteSpace(snapshot.Message))
+            {
+                _activeInlinePairingRow.IsPairingInProgress = false;
+                _activeInlinePairingRow.InlineStatusText = snapshot.Message;
+                StatusBannerText = snapshot.Message;
+                _activeInlinePairingRow = null;
+            }
+        }
+        else if (snapshot.Phase is DesktopPairingPhase.Success or DesktopPairingPhase.Failed)
+        {
+            StatusBannerText = snapshot.Message;
+        }
+
+        OnPropertyChanged(nameof(IsShowingOwnPairCode));
+        OnPropertyChanged(nameof(HasPendingApproval));
+        OnPropertyChanged(nameof(IsOwnPairVerifying));
+        OnPropertyChanged(nameof(IsOwnPairResultVisible));
+        OnPropertyChanged(nameof(OwnPairCode));
+        OnPropertyChanged(nameof(OwnPairCodeExpiryText));
+        OnPropertyChanged(nameof(OwnPairResultMessage));
+        OnPropertyChanged(nameof(PendingApprovalPeerName));
+        OnPropertyChanged(nameof(IsOwnPairQrVisible));
+    }
+
+    private void RecomputeAssessment()
+    {
+        _activeAssessment = _activeTelemetry != null
+            ? HotspotBandScorer.AssessLink(_activeTelemetry, _localCapability)
+            : null;
+        OnPropertyChanged(nameof(ActiveWifiLinkSummaryText));
+        OnPropertyChanged(nameof(ActiveWifiSuitabilityBadge));
+        OnPropertyChanged(nameof(ActiveWifiGuidanceText));
+        OnPropertyChanged(nameof(HasActiveWifiSuitability));
+        OnPropertyChanged(nameof(IsPeerTierLimited));
+        OnPropertyChanged(nameof(IsWifiNotRecommended));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _pairing.Dispose();
+    }
+}

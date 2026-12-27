@@ -1041,7 +1041,7 @@ public sealed class BoundedTransferDiagnosticSink : IDesktopTransferDiagnostics,
             return infoVersion;
         }
 
-        return "1.0.0";
+        return "1.1.0";
     }
 
     public void Dispose()
@@ -1538,7 +1538,7 @@ public sealed class BoundedTransferDiagnosticSink : IDesktopTransferDiagnostics,
                 "Release";
 #endif
 
-            string appVersion = typeof(BoundedTransferDiagnosticSink).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+            string appVersion = typeof(BoundedTransferDiagnosticSink).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
             string commit = ResolveFullSourceCommit();
 
             return new CachedHostSnapshot(
@@ -2355,7 +2355,7 @@ public sealed class BoundedTransferDiagnosticSink : IDesktopTransferDiagnostics,
                     SchemaVersion: R3DiagnosticReport.CurrentSchemaVersion,
                     AttemptId: AttemptId,
                     TimestampUtc: DateTimeOffset.UtcNow.ToString("O"),
-                    SourceCommit: string.IsNullOrWhiteSpace(BuildCommit) || BuildCommit == "1.0.0"
+                    SourceCommit: !IsLikelyCommitSha(BuildCommit)
                         ? host.SourceCommit
                         : BuildCommit,
                     ArtifactSha256: host.ArtifactSha256,
@@ -2536,6 +2536,18 @@ public sealed class BoundedTransferDiagnosticSink : IDesktopTransferDiagnostics,
 
         private static double TicksToMs(long stopwatchTicks) =>
             (stopwatchTicks * 1000.0) / Stopwatch.Frequency;
+
+        private static bool IsLikelyCommitSha(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string trimmed = value.Trim();
+            if (trimmed.Length is < 7 or > 40) return false;
+            foreach (char ch in trimmed)
+            {
+                if (!Uri.IsHexDigit(ch)) return false;
+            }
+            return true;
+        }
 
         public void Dispose()
         {

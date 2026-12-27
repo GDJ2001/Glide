@@ -22,6 +22,8 @@ public actor LanRecordChannel {
     private let connection: NWConnection
     public nonisolated let remoteSpkiSha256Hex: String?
     private var prefixBuffer = Data()
+    private var pendingBulkWrites = Data()
+    private let maxCoalesceBytes = 512 * 1024
 
     public init(connection: NWConnection, remoteSpkiSha256Hex: String? = nil) {
         self.connection = connection
@@ -81,16 +83,23 @@ public actor LanRecordChannel {
         guard count >= 0, count <= LanRecordCodec.maxRecordPayloadSize else {
             throw LanChannelError.payloadTooLarge(count)
         }
+        if count == 0 {
+            return Data()
+        }
         var accumulated = Data()
         if !prefixBuffer.isEmpty {
             let take = min(count, prefixBuffer.count)
+            accumulated.reserveCapacity(count)
             accumulated.append(prefixBuffer.prefix(take))
             prefixBuffer.removeFirst(take)
+            if accumulated.count == count {
+                return accumulated
+            }
         }
         while accumulated.count < count {
             let needed = count - accumulated.count
             let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: needed) { content, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: needed, maximumLength: needed) { content, _, isComplete, error in
                     if let error = error {
                         continuation.resume(throwing: error)
                         return
@@ -106,6 +115,12 @@ public actor LanRecordChannel {
             }
             if chunk.isEmpty && accumulated.count < count {
                 throw LanChannelError.connectionClosed
+            }
+            if accumulated.isEmpty && chunk.count == count {
+                return chunk
+            }
+            if accumulated.isEmpty {
+                accumulated.reserveCapacity(count)
             }
             accumulated.append(chunk)
         }
@@ -139,20 +154,45 @@ public actor LanRecordChannel {
         }
 
         let payloadData = try await readExact(count: payloadSize)
-        var fullFrame = Data()
-        fullFrame.append(headerData)
-        fullFrame.append(payloadData)
-
-        return try LanRecordCodec.decode(fullFrame)
+        return try LanRecordCodec.decode(kind: kind, payload: payloadData)
     }
 
-    /// Encodes and sends a `LanRecord` frame atomically.
+    /// Encodes and sends a `LanRecord` frame atomically, flushing any coalesced bulk frames first.
     public func writeRecord(_ record: LanRecord) async throws {
+        try await flushPendingWrites()
         let frameData = try LanRecordCodec.encode(record)
-        try await writeRaw(frameData)
+        try await writeRawImmediate(frameData)
+    }
+
+    /// Coalesces encoded bulk DATA frames up to 512 KiB before issuing a single NWConnection send.
+    public func enqueueDataFrame(_ frameData: Data) async throws {
+        guard !frameData.isEmpty else { return }
+        if !pendingBulkWrites.isEmpty && pendingBulkWrites.count + frameData.count > maxCoalesceBytes {
+            try await flushPendingWrites()
+        }
+        if pendingBulkWrites.isEmpty {
+            pendingBulkWrites.reserveCapacity(maxCoalesceBytes)
+        }
+        pendingBulkWrites.append(frameData)
+        if pendingBulkWrites.count >= maxCoalesceBytes {
+            try await flushPendingWrites()
+        }
+    }
+
+    /// Flushes any queued coalesced bulk DATA frames immediately in order.
+    public func flushPendingWrites() async throws {
+        guard !pendingBulkWrites.isEmpty else { return }
+        let batch = pendingBulkWrites
+        pendingBulkWrites.removeAll(keepingCapacity: true)
+        try await writeRawImmediate(batch)
     }
 
     public func writeRaw(_ frameData: Data) async throws {
+        try await flushPendingWrites()
+        try await writeRawImmediate(frameData)
+    }
+
+    private func writeRawImmediate(_ frameData: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: frameData, isComplete: false, completion: .contentProcessed { error in
                 if let error = error {

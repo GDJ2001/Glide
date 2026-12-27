@@ -1,21 +1,21 @@
 [versions]
-agp = "9.5.1"
-kotlin = "2.4.21"
-ksp = "2.3.13"
-compose-bom = "2026.09.00"
-hilt = "2.60.1"
+agp = "9.5.3"
+kotlin = "2.5.0"
+ksp = "2.3.16"
+compose-bom = "2026.12.00"
+hilt = "2.61"
 room = "2.8.5"
 datastore = "1.3.0"
 coroutines = "1.11.0"
-serialization = "1.12.0"
+serialization = "1.13.0"
 nearby = "19.5.1"
-lifecycle = "2.11.0"
-activity = "1.13.0"
-core-ktx = "1.19.1"
+lifecycle = "2.11.1"
+activity = "1.13.1"
+core-ktx = "1.20.0"
 material-adaptive = "1.3.0"
-navigation3 = "1.2.1"
+navigation3 = "1.2.2"
 work = "2.12.0"
-coil = "3.6.3"
+coil = "3.7.0"
 junit = "4.13.2"
 androidx-test-ext = "1.3.0"
 androidx-test-rules = "1.7.0"
@@ -23,9 +23,9 @@ espresso = "3.7.0"
 profileinstaller = "1.4.1"
 benchmark = "1.5.0"
 uiautomator = "2.4.1"
-camerax = "1.6.2"
-zxing = "3.5.4"
-conscrypt = "2.5.3"
+camerax = "1.7.0"
+zxing = "3.6.0"
+conscrypt = "2.10.0"
 
 [libraries]
 # AndroidX Core & Lifecycle
@@ -59,6 +59,7 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 # Dagger Hilt
 hilt-android = { group = "com.google.dagger", name = "hilt-android", version.ref = "hilt" }
 hilt-compiler = { group = "com.google.dagger", name = "hilt-compiler", version.ref = "hilt" }
+kotlin-metadata-jvm = { group = "org.jetbrains.kotlin", name = "kotlin-metadata-jvm", version.ref = "kotlin" }
 
 # Room
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }

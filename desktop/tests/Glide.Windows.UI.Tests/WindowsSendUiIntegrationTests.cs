@@ -71,7 +71,7 @@ public sealed class WindowsSendUiIntegrationTests
                 Assert.Equal(Visibility.Collapsed, offerOverlay.Visibility);
                 stage = "offer overlay closed";
 
-                string[] destinations = ["Send files", "Receive files", "Transfer activity", "Pair devices", "Settings"];
+                string[] destinations = ["Send files", "Receive files", "Hotspot Share direct link", "Transfer activity", "Pair devices", "Settings"];
                 foreach (string destination in destinations)
                 {
                     RadioButton navigationButton = Descendants(window).OfType<RadioButton>()
@@ -81,11 +81,16 @@ public sealed class WindowsSendUiIntegrationTests
                 }
                 window.Width = 820;
                 window.Height = 560;
-                foreach (string tab in new[] { "Send", "Receive", "Activity", "Pair devices", "Settings" })
+                foreach (string tab in new[] { "Send", "Receive", "Hotspot Share", "Activity", "Pair devices", "Settings" })
                 {
                     viewModel.CurrentTab = tab;
                     window.UpdateLayout();
-                    string pageName = tab == "Pair devices" ? "PairDevicesPage" : $"{tab}Page";
+                    string pageName = tab switch
+                    {
+                        "Pair devices" => "PairDevicesPage",
+                        "Hotspot Share" => "SuperGlidePage",
+                        _ => $"{tab}Page"
+                    };
                     var page = Assert.IsType<ScrollViewer>(window.FindName(pageName));
                     Assert.Equal(Visibility.Visible, page.Visibility);
                     Assert.True(page.ViewportWidth > 0);
@@ -107,13 +112,15 @@ public sealed class WindowsSendUiIntegrationTests
                 var receiveButton = Assert.IsType<Button>(window.FindName("ReceiveControlButton"));
                 var receivePage = Assert.IsType<ScrollViewer>(window.FindName("ReceivePage"));
                 var pairDevicesPage = Assert.IsType<ScrollViewer>(window.FindName("PairDevicesPage"));
+                var superGlidePage = Assert.IsType<ScrollViewer>(window.FindName("SuperGlidePage"));
                 var directBridgeCard = Assert.IsType<Border>(window.FindName("DirectBridgeCard"));
-                Assert.Contains(directBridgeCard, Descendants(pairDevicesPage));
+                Assert.Contains(directBridgeCard, Descendants(superGlidePage));
+                Assert.DoesNotContain(directBridgeCard, Descendants(pairDevicesPage));
                 Assert.DoesNotContain(directBridgeCard, Descendants(receivePage));
                 Assert.NotNull(window.FindName("SendDirectBridgeShortcutButton"));
-                Assert.NotNull(window.FindName("ReceiveDirectBridgeShortcutButton"));
+                Assert.Null(window.FindName("ReceiveDirectBridgeShortcutButton"));
                 viewModel.OpenDirectBridgeCommand.Execute(null);
-                Assert.Equal("Pair devices", viewModel.CurrentTab);
+                Assert.Equal("Hotspot Share", viewModel.CurrentTab);
                 viewModel.CurrentTab = "Receive";
                 window.UpdateLayout();
                 Assert.True(receiveButton.ActualWidth <= receivePage.ViewportWidth);

@@ -333,8 +333,9 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
         if (!string.IsNullOrEmpty(connectedSsid) &&
             string.Equals(connectedSsid, ssid, StringComparison.Ordinal))
         {
+            string? existingGw = TryGetCurrentWifiGatewayIp();
             return previousIp != null
-                ? new DesktopHotspotJoinResult(true, $"Already connected to '{ssid}' ({previousIp}).", previousIp)
+                ? new DesktopHotspotJoinResult(true, $"Already connected to '{ssid}' ({previousIp}).", previousIp, interfaceName, existingGw)
                 : new DesktopHotspotJoinResult(false, $"Connected to '{ssid}', but no IPv4 address is assigned yet.");
         }
 
@@ -347,14 +348,27 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
 
         if (string.IsNullOrEmpty(passphrase) && security != HotspotInvitationCodec.SecurityOpen)
         {
-            (int upCode, _, _) = await RunNmcliAsync(["connection", "up", ssid], cancellationToken).ConfigureAwait(false);
+            (int upCode, string upOut, string upErr) = await RunNmcliAsync(["connection", "up", ssid], cancellationToken).ConfigureAwait(false);
             if (upCode == 0)
             {
                 string? upIp = await WaitForWifiIpOnSsidAsync(ssid, connectedSsid, previousIp, cancellationToken)
                     .ConfigureAwait(false);
+                string? upGw = TryGetCurrentWifiGatewayIp();
                 return upIp != null
-                    ? new DesktopHotspotJoinResult(true, $"Connected to '{ssid}' ({upIp}).", upIp)
+                    ? new DesktopHotspotJoinResult(true, $"Connected to '{ssid}' ({upIp}).", upIp, interfaceName, upGw)
                     : new DesktopHotspotJoinResult(false, $"Joined '{ssid}', but waiting for an IPv4 address timed out.");
+            }
+
+            string upDetail = string.IsNullOrWhiteSpace(upErr) ? upOut : upErr;
+            if (upDetail.Contains("secrets", StringComparison.OrdinalIgnoreCase) ||
+                upDetail.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+                upDetail.Contains("auth", StringComparison.OrdinalIgnoreCase) ||
+                upDetail.Contains("unknown connection", StringComparison.OrdinalIgnoreCase))
+            {
+                return new DesktopHotspotJoinResult(
+                    Succeeded: false,
+                    Message: $"Saved Wi-Fi password did not work for '{ssid}'. Enter the current hotspot password.",
+                    RequiresPasswordRetry: true);
             }
         }
 

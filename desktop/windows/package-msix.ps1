@@ -12,7 +12,7 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [ValidatePattern('^\d+\.\d+\.\d+\.0$')]
-    [string]$Version = "1.0.0.0",
+    [string]$Version = "1.1.0.0",
     [ValidateSet("win-x64")]
     [string]$Runtime = "win-x64",
     [string]$DisplayName = "Glide",
@@ -24,7 +24,7 @@ param(
     [string]$CertificatePassword = "",
     [switch]$SignForLocalTest,
     [switch]$SkipWack,
-    [string]$SdkBuildToolsVersion = "10.0.26100.9457"
+    [string]$SdkBuildToolsVersion = "10.0.28000.3231"
 )
 
 $ErrorActionPreference = "Stop"
@@ -126,6 +126,7 @@ dotnet publish $project `
     --runtime $Runtime `
     --self-contained true `
     /p:PublishSingleFile=false `
+    /p:PublishReadyToRun=true `
     /p:DebugType=portable `
     /p:DebugSymbols=true `
     /p:Version=$Version `

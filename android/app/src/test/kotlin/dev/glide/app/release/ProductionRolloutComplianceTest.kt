@@ -17,7 +17,7 @@ import java.security.MessageDigest
  * GLIDE-065 controlled-rollout verification.
  *
  * Historical rollout runbook/document checks remain valid evidence. Materialized artifact checks
- * verify `android/app/build/outputs/...` for version `1.0.0` against `SHA256SUMS.txt` and
+ * verify `android/app/build/outputs/...` for version `1.1.0` against `SHA256SUMS.txt` and
  * `output-metadata.json`, failing closed when `-Dglide.requireReleaseArtifacts=true`
  * (or `GLIDE_REQUIRE_RELEASE_ARTIFACTS=true`) is set.
  */
@@ -99,7 +99,7 @@ class ProductionRolloutComplianceTest {
             }
         } else {
             assumeTrue(
-                "Rollout artifact identity is checked only when a 1.0.0 candidate is materialized.",
+                "Rollout artifact identity is checked only when a 1.1.0 candidate is materialized.",
                 artifacts.all { it.exists() }
             )
         }
@@ -118,7 +118,7 @@ class ProductionRolloutComplianceTest {
         assertEquals("release", metadata["variantName"]?.jsonPrimitive?.content)
         val firstElement = metadata["elements"]?.jsonArray?.firstOrNull()?.jsonObject
         assertNotNull("output-metadata.json must contain an element", firstElement)
-        assertEquals("1.0.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
+        assertEquals("1.1.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
         assertTrue((firstElement["versionCode"]?.jsonPrimitive?.intOrNull ?: 0) >= 1)
         assertEquals("app-release.apk", firstElement["outputFile"]?.jsonPrimitive?.content)
     }

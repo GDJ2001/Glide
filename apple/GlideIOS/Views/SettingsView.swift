@@ -77,7 +77,7 @@ public struct SettingsView: View {
                     HStack {
                         Text("Glide Version")
                         Spacer()
-                        Text("1.0.0")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0")
                             .foregroundColor(.secondary)
                     }
                 }

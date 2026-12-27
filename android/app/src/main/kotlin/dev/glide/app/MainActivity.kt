@@ -113,7 +113,8 @@ class MainActivity : ComponentActivity() {
                             receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
                                 receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
                         lanSenderHostState = senderHostState,
-                        isPairOnlyActive = pairOnlyState !is dev.glide.app.lan.LanPairOnlyState.Idle
+                        isPairOnlyActive = pairOnlyState !is dev.glide.app.lan.LanPairOnlyState.Idle,
+                        allowUnpairedPresence = true
                     )
                 }.collect { shouldStart ->
                     if (shouldStart) {
@@ -132,7 +133,8 @@ class MainActivity : ComponentActivity() {
                                     receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
                                         receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
                                 lanSenderHostState = transferRuntime.lanSenderHostState.value,
-                                isPairOnlyActive = transferRuntime.pairOnlyState.value !is dev.glide.app.lan.LanPairOnlyState.Idle
+                                isPairOnlyActive = transferRuntime.pairOnlyState.value !is dev.glide.app.lan.LanPairOnlyState.Idle,
+                                allowUnpairedPresence = true
                             )
                         ) {
                             TransferService.startLanReceiver(
@@ -142,6 +144,22 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Watch SoftAP transitions while foregrounded so turning Personal Hotspot on/off
+        // immediately refreshes LAN interfaces and UDP 45848 presence.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var lastHotspotState: Boolean? = null
+                while (true) {
+                    val active = dev.glide.app.connectivity.isPhoneHotspotActive(this@MainActivity)
+                    if (lastHotspotState != null && active != lastHotspotState) {
+                        transferRuntime.notifyHotspotInterfaceChanged()
+                    }
+                    lastHotspotState = active
+                    delay(2_500L)
                 }
             }
         }
@@ -353,9 +371,10 @@ internal fun shouldAutoStartTrustedLanReceiver(
     pairingState: dev.glide.app.ui.pairing.PairingUiState,
     isNearbyAdvertisingActive: Boolean = false,
     lanSenderHostState: dev.glide.app.lan.LanSenderHostState = dev.glide.app.lan.LanSenderHostState.Idle,
-    isPairOnlyActive: Boolean = false
+    isPairOnlyActive: Boolean = false,
+    allowUnpairedPresence: Boolean = false
 ): Boolean {
-    if (!hasTrustedPeers || lanReceiverState !is LanReceiverRuntimeState.Idle || isSessionActive) {
+    if ((!hasTrustedPeers && !allowUnpairedPresence) || lanReceiverState !is LanReceiverRuntimeState.Idle || isSessionActive) {
         return false
     }
     if (isNearbyAdvertisingActive || lanSenderHostState !is dev.glide.app.lan.LanSenderHostState.Idle || isPairOnlyActive) {

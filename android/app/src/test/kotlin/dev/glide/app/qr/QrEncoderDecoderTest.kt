@@ -221,22 +221,19 @@ class QrEncoderDecoderTest {
     }
 
     private open class FakeImageProxy(
-        private val width: Int,
-        private val height: Int
+        override val width: Int,
+        override val height: Int
     ) : ImageProxy {
 
         var isClosed: Boolean = false
 
         private val fakePlane = object : ImageProxy.PlaneProxy {
-            private val buffer = ByteBuffer.allocate(width * height)
-            override fun getBuffer(): ByteBuffer = buffer
-            override fun getPixelStride(): Int = 1
-            override fun getRowStride(): Int = width
+            override val buffer: ByteBuffer = ByteBuffer.allocate(width * height)
+            override val pixelStride: Int = 1
+            override val rowStride: Int = width
         }
 
-        override fun getWidth(): Int = width
-        override fun getHeight(): Int = height
-        override fun getFormat(): Int = android.graphics.ImageFormat.YUV_420_888
+        override val format: Int = android.graphics.ImageFormat.YUV_420_888
         override fun getPlanes(): Array<ImageProxy.PlaneProxy> = arrayOf(fakePlane)
         override fun getImageInfo(): ImageInfo = object : ImageInfo {
             override fun getTagBundle(): androidx.camera.core.impl.TagBundle =
@@ -245,7 +242,8 @@ class QrEncoderDecoderTest {
             override fun getRotationDegrees(): Int = 0
             override fun populateExifData(builder: androidx.camera.core.impl.utils.ExifData.Builder) {}
         }
-        override fun getCropRect(): android.graphics.Rect = android.graphics.Rect(0, 0, width, height)
+        override val cropRect: android.graphics.Rect
+            get() = android.graphics.Rect(0, 0, width, height)
         override fun setCropRect(rect: android.graphics.Rect?) {}
         override fun getImage(): android.media.Image? = null
         override fun close() {

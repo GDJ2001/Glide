@@ -366,22 +366,27 @@ private fun PairedDeviceCard(
                 )
                 if (isOnline) {
                     Text(
-                        text = "Available nearby",
+                        text = "Online · Tap to send files",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                } else if (peer.lastSeenAtMs > 0) {
+                } else {
                     Text(
-                        text = "Last seen $whenText",
+                        text = if (peer.lastSeenAtMs > 0) "Offline · Last seen $whenText" else "Offline · Tap to connect",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+            Text(
+                text = if (isOnline) "Send" else "Connect",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
     }
 }

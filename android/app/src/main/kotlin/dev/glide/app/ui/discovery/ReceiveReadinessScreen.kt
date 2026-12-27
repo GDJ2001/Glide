@@ -70,7 +70,11 @@ fun ReceiveReadinessScreen(
     onSelectHotspotSender: ((HotspotSenderNearby) -> Unit)? = null,
     isConnectingHotspotSender: Boolean = false,
     hotspotJoinNotice: String? = null,
-    onResolveBlocker: ((BlockedReason) -> Unit)? = null
+    onResolveBlocker: ((BlockedReason) -> Unit)? = null,
+    pcHotspots: List<dev.glide.transport.lan.network.DiscoveredPcHotspot> = emptyList(),
+    isJoiningPcHotspot: Boolean = false,
+    pcBridgeStatus: String? = null,
+    onJoinPcHotspot: ((String) -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
     val context = LocalContext.current
@@ -84,6 +88,65 @@ fun ReceiveReadinessScreen(
     ) {
         GlideCompactTopBar("Receive files") {
             GlideIconAction(Icons.Default.Stop, "Stop receiving", onStopReceiving, tone = ActionTone.Destructive)
+        }
+
+        if (pcHotspots.isNotEmpty() && onJoinPcHotspot != null) {
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Nearby Hotspot Share Device",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    pcBridgeStatus?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    pcHotspots.forEach { pc ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = pc.hostDisplayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        "Auto-connect",
+                                        pc.bandLabel.takeIf { it.isNotBlank() },
+                                        "${pc.signalPercent}%"
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onJoinPcHotspot(pc.ssid) },
+                                enabled = !isJoiningPcHotspot,
+                                shape = PrimaryButtonShape
+                            ) {
+                                Text(if (isJoiningPcHotspot) "Joining…" else "Connect")
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (nearbyHotspotSenders.isNotEmpty() && onSelectHotspotSender != null) {
@@ -284,9 +347,9 @@ fun ReceiveReadinessScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text("Mobile Hotspot active · Ready to receive", style = MaterialTheme.typography.titleLarge)
+                            Text("Hotspot Share active · Ready to receive", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "Paired PCs and phones on this hotspot can send directly, or scan/copy your QR link below.",
+                                "Paired PCs and phones on this Hotspot Share link can send directly, or scan/copy your QR link below.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -315,7 +378,7 @@ fun ReceiveReadinessScreen(
                             shape = PrimaryButtonShape,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) {
-                            Text("Use Hotspot / Show QR instead")
+                            Text("Use Hotspot Share / Show QR instead")
                         }
                     }
                 }

@@ -17,7 +17,7 @@ import java.security.MessageDigest
  * GLIDE-064 production-release gate verification.
  *
  * Historical V1 approval documentation controls remain testable in ordinary source CI.
- * Release-candidate artifact checks target `android/app/build/outputs/...` for version `1.0.0`,
+ * Release-candidate artifact checks target `android/app/build/outputs/...` for version `1.1.0`,
  * skipping via `assumeTrue` when unmaterialized unless `-Dglide.requireReleaseArtifacts=true`
  * (or `GLIDE_REQUIRE_RELEASE_ARTIFACTS=true`) is specified.
  */
@@ -73,7 +73,7 @@ class ProductionReleaseGateTest {
     }
 
     @Test
-    fun test0_buildConfiguration_targetsVersion1_0_0() {
+    fun test0_buildConfiguration_targetsVersion1_1_0() {
         val root = resolveProjectRoot()
         val buildGradle = File(root, "android/app/build.gradle.kts")
         assertTrue("android/app/build.gradle.kts must exist", buildGradle.exists())
@@ -84,8 +84,8 @@ class ProductionReleaseGateTest {
             Regex("""customApplicationId[\s\S]*?\.getOrElse\("dev\.glide\.app"\)""").containsMatchIn(content)
         )
         assertTrue(
-            "Default versionName must be 1.0.0",
-            Regex("""customVersionName[\s\S]*?\.getOrElse\("1\.0\.0"\)""").containsMatchIn(content)
+            "Default versionName must be 1.1.0",
+            Regex("""customVersionName[\s\S]*?\.getOrElse\("1\.1\.0"\)""").containsMatchIn(content)
         )
         val versionCodeMatch = Regex("""customVersionCode[\s\S]*?\.getOrElse\((\d+)\)""").find(content)
         assertNotNull("Default customVersionCode must be declared", versionCodeMatch)
@@ -127,7 +127,7 @@ class ProductionReleaseGateTest {
             }
         } else {
             assumeTrue(
-                "Release artifact hash verification requires materialized 1.0.0 candidate outputs; ordinary source CI intentionally has none.",
+                "Release artifact hash verification requires materialized 1.1.0 candidate outputs; ordinary source CI intentionally has none.",
                 artifacts.all { it.exists() }
             )
         }
@@ -146,7 +146,7 @@ class ProductionReleaseGateTest {
         assertEquals("release", metadata["variantName"]?.jsonPrimitive?.content)
         val firstElement = metadata["elements"]?.jsonArray?.firstOrNull()?.jsonObject
         assertNotNull("output-metadata.json must contain an element", firstElement)
-        assertEquals("1.0.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
+        assertEquals("1.1.0", firstElement!!["versionName"]?.jsonPrimitive?.content)
         assertTrue((firstElement["versionCode"]?.jsonPrimitive?.intOrNull ?: 0) >= 1)
         assertEquals("app-release.apk", firstElement["outputFile"]?.jsonPrimitive?.content)
     }

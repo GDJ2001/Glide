@@ -19,7 +19,12 @@ enum class DeviceType {
             return when {
                 lower.contains("tab") || lower.contains("pad") -> Tablet
                 lower.contains("mac") || lower.contains("book") || lower.contains("pc") || lower.contains("laptop") || lower.contains("desktop") -> Computer
-                lower.contains("pixel") || lower.contains("phone") || lower.contains("galaxy") || lower.contains("iphone") -> Phone
+                lower.contains("pixel") || lower.contains("phone") || lower.contains("galaxy") || lower.contains("iphone") ||
+                    lower.contains("oppo") || lower.contains("reno") || lower.contains("xiaomi") || lower.contains("redmi") ||
+                    lower.contains("poco") || lower.contains("oneplus") || lower.contains("realme") || lower.contains("vivo") ||
+                    lower.contains("iqoo") || lower.contains("huawei") || lower.contains("honor") || lower.contains("motorola") ||
+                    lower.contains("moto") || lower.contains("nothing") || lower.contains("xperia") || lower.contains("nokia") ||
+                    lower.contains("infinix") || lower.contains("tecno") -> Phone
                 else -> Phone
             }
         }

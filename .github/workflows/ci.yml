@@ -209,7 +209,7 @@ jobs:
 
       - name: Build self-contained Windows portable artifact
         shell: pwsh
-        run: ./desktop/windows/package-windows.ps1 -Configuration Release -Version 1.0.0 -SkipInstaller
+        run: ./desktop/windows/package-windows.ps1 -Configuration Release -Version 1.1.0 -SkipInstaller
 
       - name: Upload Windows test reports
         if: always()

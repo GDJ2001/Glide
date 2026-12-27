@@ -22,7 +22,7 @@ class SettingsViewModel(
     private val fileManager: PrivateFileManager,
     private val trustedPeerDao: TrustedPeerDao? = null,
     private val transferRuntime: TransferRuntime? = null,
-    private val appVersionName: String = "1.0.0",
+    private val appVersionName: String = "1.1.0",
     private val appBuildNumber: String = "1",
     private val diagnosticsProvider: (() -> NearbyDiagnosticsState)? = null
 ) : ViewModel() {
@@ -357,7 +357,7 @@ class SettingsViewModel(
             fileManager: PrivateFileManager,
             trustedPeerDao: TrustedPeerDao? = null,
             transferRuntime: TransferRuntime? = null,
-            appVersionName: String = "1.0.0",
+            appVersionName: String = "1.1.0",
             appBuildNumber: String = "1",
             diagnosticsProvider: (() -> NearbyDiagnosticsState)? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {

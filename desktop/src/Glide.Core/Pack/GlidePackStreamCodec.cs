@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 
@@ -185,8 +186,10 @@ public static class GlidePackStreamCodec
         }
 
         using var packHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var itemHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var itemDigests = new Dictionary<string, string>(items.Count, StringComparer.Ordinal);
-        byte[] buffer = new byte[CopyBufferBytes];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
+        byte[] rawItemHash = new byte[32];
         long totalStreamBytes = 0;
         long totalPayloadBytes = 0;
 
@@ -198,69 +201,75 @@ public static class GlidePackStreamCodec
             totalStreamBytes += data.Length;
         }
 
-        byte[] packHeader = BuildPackHeader(items.Count);
-        await EmitAsync(packHeader).ConfigureAwait(false);
-
-        for (int idx = 0; idx < items.Count; idx++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            PackPlanItem item = items[idx];
+            byte[] packHeader = BuildPackHeader(items.Count);
+            await EmitAsync(packHeader).ConfigureAwait(false);
 
-            byte[] entryHeader = BuildEntryHeader(item.ItemId, item.SizeBytes);
-            await EmitAsync(entryHeader).ConfigureAwait(false);
-
-            using var itemHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            long itemBytes = 0;
-            await using (Stream source = await openSourceAsync(item, cancellationToken).ConfigureAwait(false))
+            for (int idx = 0; idx < items.Count; idx++)
             {
-                while (true)
+                cancellationToken.ThrowIfCancellationRequested();
+                PackPlanItem item = items[idx];
+
+                byte[] entryHeader = BuildEntryHeader(item.ItemId, item.SizeBytes);
+                await EmitAsync(entryHeader).ConfigureAwait(false);
+
+                long itemBytes = 0;
+                await using (Stream source = await openSourceAsync(item, cancellationToken).ConfigureAwait(false))
                 {
-                    int read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
-                    if (read <= 0) break;
-                    itemBytes = checked(itemBytes + read);
-                    if (itemBytes > item.SizeBytes)
+                    while (true)
                     {
-                        throw new IOException($"Source '{item.Name}' grew beyond declared size {item.SizeBytes} bytes.");
+                        int read = await source.ReadAsync(buffer.AsMemory(0, CopyBufferBytes), cancellationToken).ConfigureAwait(false);
+                        if (read <= 0) break;
+                        itemBytes = checked(itemBytes + read);
+                        if (itemBytes > item.SizeBytes)
+                        {
+                            throw new IOException($"Source '{item.Name}' grew beyond declared size {item.SizeBytes} bytes.");
+                        }
+                        itemHash.AppendData(buffer.AsSpan(0, read));
+                        await EmitAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                        totalPayloadBytes += read;
+                        onProgress?.Invoke(idx, item, totalPayloadBytes);
                     }
-                    itemHash.AppendData(buffer.AsSpan(0, read));
-                    await EmitAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
-                    totalPayloadBytes += read;
+                }
+
+                if (itemBytes != item.SizeBytes)
+                {
+                    throw new EndOfStreamException($"Source '{item.Name}' ended early: expected {item.SizeBytes} bytes, read {itemBytes}.");
+                }
+
+                itemHash.GetHashAndReset(rawItemHash);
+                string itemDigestHex = Convert.ToHexStringLower(rawItemHash);
+                if (item.ExpectedDigestHex != null &&
+                    !string.Equals(item.ExpectedDigestHex, itemDigestHex, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new PackIntegrityException($"Source '{item.Name}' digest changed after offer.");
+                }
+
+                byte[] trailer = BuildEntryTrailer(itemBytes, rawItemHash);
+                await EmitAsync(trailer).ConfigureAwait(false);
+
+                itemDigests[item.ItemId] = itemDigestHex;
+                if (onItemCompletedAsync != null)
+                {
+                    await onItemCompletedAsync(idx, item, itemDigestHex, cancellationToken).ConfigureAwait(false);
+                }
+                if (item.SizeBytes == 0)
+                {
                     onProgress?.Invoke(idx, item, totalPayloadBytes);
                 }
             }
 
-            if (itemBytes != item.SizeBytes)
-            {
-                throw new EndOfStreamException($"Source '{item.Name}' ended early: expected {item.SizeBytes} bytes, read {itemBytes}.");
-            }
-
-            byte[] rawItemHash = itemHash.GetHashAndReset();
-            string itemDigestHex = Convert.ToHexStringLower(rawItemHash);
-            if (item.ExpectedDigestHex != null &&
-                !string.Equals(item.ExpectedDigestHex, itemDigestHex, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new PackIntegrityException($"Source '{item.Name}' digest changed after offer.");
-            }
-
-            byte[] trailer = BuildEntryTrailer(itemBytes, rawItemHash);
-            await EmitAsync(trailer).ConfigureAwait(false);
-
-            itemDigests[item.ItemId] = itemDigestHex;
-            if (onItemCompletedAsync != null)
-            {
-                await onItemCompletedAsync(idx, item, itemDigestHex, cancellationToken).ConfigureAwait(false);
-            }
-            if (item.SizeBytes == 0)
-            {
-                onProgress?.Invoke(idx, item, totalPayloadBytes);
-            }
+            await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+            return new PackWriteResult(
+                ActualStreamBytes: totalStreamBytes,
+                PackDigestHex: Convert.ToHexStringLower(packHash.GetHashAndReset()),
+                ItemDigestsHex: itemDigests);
         }
-
-        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-        return new PackWriteResult(
-            ActualStreamBytes: totalStreamBytes,
-            PackDigestHex: Convert.ToHexStringLower(packHash.GetHashAndReset()),
-            ItemDigestsHex: itemDigests);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public static async Task<PackReadResult> DemuxPackStreamAsync(
@@ -278,6 +287,7 @@ public static class GlidePackStreamCodec
         }
 
         using var packHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var itemHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long totalStreamBytes = 0;
         long totalPayloadBytes = 0;
 
@@ -303,74 +313,81 @@ public static class GlidePackStreamCodec
 
         byte[] entryHeader = new byte[EntryHeaderBytes];
         byte[] entryTrailer = new byte[EntryTrailerBytes];
-        byte[] buffer = new byte[CopyBufferBytes];
+        byte[] actualRawHash = new byte[32];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
 
-        for (int idx = 0; idx < expectedItems.Count; idx++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            PackPlanItem item = expectedItems[idx];
-
-            await ReadExactAsync(entryHeader, EntryHeaderBytes, $"entry header #{idx}").ConfigureAwait(false);
-            ValidateEntryHeader(entryHeader, item, idx);
-
-            using var itemHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            long remaining = item.SizeBytes;
-            bool entryVerified = false;
-            try
+            for (int idx = 0; idx < expectedItems.Count; idx++)
             {
-                await using (Stream staging = await openEntryStagingAsync(item, cancellationToken).ConfigureAwait(false))
+                cancellationToken.ThrowIfCancellationRequested();
+                PackPlanItem item = expectedItems[idx];
+
+                await ReadExactAsync(entryHeader, EntryHeaderBytes, $"entry header #{idx}").ConfigureAwait(false);
+                ValidateEntryHeader(entryHeader, item, idx);
+
+                long remaining = item.SizeBytes;
+                bool entryVerified = false;
+                try
                 {
-                    while (remaining > 0)
+                    await using (Stream staging = await openEntryStagingAsync(item, cancellationToken).ConfigureAwait(false))
                     {
-                        int toRead = (int)Math.Min(remaining, buffer.Length);
-                        int read = await input.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-                        if (read <= 0)
+                        while (remaining > 0)
                         {
-                            throw new EndOfStreamException($"Unexpected end of pack stream during payload for '{item.Name}'.");
+                            int toRead = (int)Math.Min(remaining, CopyBufferBytes);
+                            int read = await input.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                            if (read <= 0)
+                            {
+                                throw new EndOfStreamException($"Unexpected end of pack stream during payload for '{item.Name}'.");
+                            }
+                            await staging.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                            itemHash.AppendData(buffer.AsSpan(0, read));
+                            packHash.AppendData(buffer.AsSpan(0, read));
+                            totalStreamBytes += read;
+                            totalPayloadBytes += read;
+                            remaining -= read;
+                            onProgress?.Invoke(idx, item, totalPayloadBytes);
                         }
-                        await staging.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                        itemHash.AppendData(buffer.AsSpan(0, read));
-                        packHash.AppendData(buffer.AsSpan(0, read));
-                        totalStreamBytes += read;
-                        totalPayloadBytes += read;
-                        remaining -= read;
+                        await staging.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await ReadExactAsync(entryTrailer, EntryTrailerBytes, $"entry trailer #{idx}").ConfigureAwait(false);
+                    itemHash.GetHashAndReset(actualRawHash);
+                    string actualDigestHex = ValidateEntryTrailer(entryTrailer, item, actualRawHash);
+
+                    entryVerified = true;
+                    await onEntryVerifiedAsync(idx, item, item.SizeBytes, actualDigestHex, cancellationToken).ConfigureAwait(false);
+                    if (item.SizeBytes == 0)
+                    {
                         onProgress?.Invoke(idx, item, totalPayloadBytes);
                     }
-                    await staging.FlushAsync(cancellationToken).ConfigureAwait(false);
                 }
-
-                await ReadExactAsync(entryTrailer, EntryTrailerBytes, $"entry trailer #{idx}").ConfigureAwait(false);
-                byte[] actualRawHash = itemHash.GetHashAndReset();
-                string actualDigestHex = ValidateEntryTrailer(entryTrailer, item, actualRawHash);
-
-                entryVerified = true;
-                await onEntryVerifiedAsync(idx, item, item.SizeBytes, actualDigestHex, cancellationToken).ConfigureAwait(false);
-                if (item.SizeBytes == 0)
+                catch (Exception ex)
                 {
-                    onProgress?.Invoke(idx, item, totalPayloadBytes);
+                    if (!entryVerified && onEntryFailedAsync != null)
+                    {
+                        await onEntryFailedAsync(idx, item, ex, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    throw;
                 }
             }
-            catch (Exception ex)
+
+            byte[] trailing = new byte[1];
+            int extra = await input.ReadAsync(trailing.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
+            if (extra > 0)
             {
-                if (!entryVerified && onEntryFailedAsync != null)
-                {
-                    await onEntryFailedAsync(idx, item, ex, CancellationToken.None).ConfigureAwait(false);
-                }
-                throw;
+                throw new PackIntegrityException("Unexpected trailing bytes after final pack entry trailer.");
             }
-        }
 
-        byte[] trailing = new byte[1];
-        int extra = await input.ReadAsync(trailing.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
-        if (extra > 0)
+            return new PackReadResult(
+                ActualStreamBytes: totalStreamBytes,
+                PackDigestHex: Convert.ToHexStringLower(packHash.GetHashAndReset()),
+                VerifiedCount: expectedItems.Count,
+                TotalVerifiedBytes: totalPayloadBytes);
+        }
+        finally
         {
-            throw new PackIntegrityException("Unexpected trailing bytes after final pack entry trailer.");
+            ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        return new PackReadResult(
-            ActualStreamBytes: totalStreamBytes,
-            PackDigestHex: Convert.ToHexStringLower(packHash.GetHashAndReset()),
-            VerifiedCount: expectedItems.Count,
-            TotalVerifiedBytes: totalPayloadBytes);
     }
 }

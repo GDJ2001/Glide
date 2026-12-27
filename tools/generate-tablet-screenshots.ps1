@@ -1,5 +1,5 @@
 # tools/generate-tablet-screenshots.ps1
-# High-fidelity tablet screenshot generator for Glide v1.0.0 Play Store listing.
+# High-fidelity tablet screenshot generator for Glide v1.1.0 Play Store listing.
 # Produces 24-bit RGB PNG screenshots (no alpha) for 7-inch (1920x1200) and 10-inch (2560x1600).
 
 [CmdletBinding()]
@@ -1071,7 +1071,7 @@ public static class TabletScreenshotComposer {
         }
         using (Font cf = new Font("Segoe UI", 14f * scale, FontStyle.Regular))
         using (SolidBrush tb = new SolidBrush(OnBgLight)) {
-            g.DrawString("Glide Version 1.0.0 (Build 1, targetSdk 37)", cf, tb, aCard.X + 24f * scale, aCard.Y + 66f * scale);
+            g.DrawString("Glide Version 1.1.0 (Build 13, targetSdk 37)", cf, tb, aCard.X + 24f * scale, aCard.Y + 66f * scale);
             g.DrawString("Production Release Candidate \u2022 16 KB Page Aligned", cf, tb, aCard.X + 24f * scale, aCard.Y + 98f * scale);
         }
         DrawOutlinedButton(g, new RectangleF(aCard.X + 24f * scale, aCard.Y + 134f * scale, 180f * scale, 38f * scale), "Open source licenses", OutlineLight, OnBgLight, scale);

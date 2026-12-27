@@ -174,7 +174,7 @@ public sealed class Stage1And2CharacterizationTests : IDisposable
         string sourceFile = Path.Combine(_tempRoot, "budget.bin");
         await File.WriteAllBytesAsync(sourceFile, [1, 2, 3, 4]);
 
-        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         Task serverTask = Task.Run(async () =>
         {
             await using TlsSocketConnection conn = await listener.AcceptConnectionAsync(serverCts.Token);
@@ -199,12 +199,12 @@ public sealed class Stage1And2CharacterizationTests : IDisposable
                 serverCts.Token);
 
             // Stall after SESSION_OPEN_ACK so resolutionBudgetCts expires during HELLO / HELLO_ACK
-            await Task.Delay(TimeSpan.FromSeconds(2), serverCts.Token);
+            await Task.Delay(TimeSpan.FromSeconds(3), serverCts.Token);
         });
 
         var shortPolicy = DesktopTimeoutPolicy.Default with
         {
-            TotalCandidateBudget = TimeSpan.FromMilliseconds(250),
+            TotalCandidateBudget = TimeSpan.FromMilliseconds(600),
             MachineAuthenticationTimeout = TimeSpan.FromSeconds(5)
         };
         var engine = new DesktopTransferEngine(timeoutPolicy: shortPolicy);

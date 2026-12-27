@@ -22,17 +22,17 @@ Outputs are under `build/distributions/runs/<commit>-<UTC>/linux/`. `BUILD-MANIF
 
 The Debian package declares dependencies for Ubuntu 24.04. The RPM declares .NET and Avalonia native libraries for Fedora qualification. These follow [Microsoft's Ubuntu dependency list](https://learn.microsoft.com/en-us/dotnet/core/install/linux-ubuntu-decision#dependencies), [Fedora dependency list](https://learn.microsoft.com/en-us/dotnet/core/install/linux-fedora#dependencies), and [Avalonia's desktop Linux guidance](https://docs.avaloniaui.net/docs/platform-specific-guides/linux). Fedora 44 installation and GUI runtime remain a separate qualification gate.
 
-During the later installation phase, install a matching architecture package with `sudo apt install ./glide_1.0.0_amd64.deb` or `sudo dnf install ./glide-1.0.0-1.x86_64.rpm`. Remove it with `sudo apt remove glide` or `sudo dnf remove glide`. For portable use, extract the archive and run `./usr/bin/glide-desktop`; native libraries must already be installed. Uninstalling removes application files, while user configuration and received files remain in the user's directories.
+During the later installation phase, install a matching architecture package with `sudo apt install ./glide_1.1.0_amd64.deb` or `sudo dnf install ./glide-1.1.0-1.x86_64.rpm`. Remove it with `sudo apt remove glide` or `sudo dnf remove glide`. For portable use, extract the archive and run `./usr/bin/glide-desktop`; native libraries must already be installed. Uninstalling removes application files, while user configuration and received files remain in the user's directories.
 
 ### Universal installer (`glide-<version>-<runtime>-installer.run`)
 
 For distributions without `.deb`/`.rpm` support, or for a no-root install, use the self-extracting installer:
 
 ```sh
-chmod +x glide-1.0.0-linux-x64-installer.run
-./glide-1.0.0-linux-x64-installer.run            # per-user, under ~/.local
-sudo ./glide-1.0.0-linux-x64-installer.run       # all users, under /usr/local
-./glide-1.0.0-linux-x64-installer.run --help     # all options
+chmod +x glide-1.1.0-linux-x64-installer.run
+./glide-1.1.0-linux-x64-installer.run            # per-user, under ~/.local
+sudo ./glide-1.1.0-linux-x64-installer.run       # all users, under /usr/local
+./glide-1.1.0-linux-x64-installer.run --help     # all options
 ```
 
 It verifies its embedded SHA-256 payload, checks the CPU architecture and native libraries (printing the right install command for apt, dnf, zypper or pacman if any are missing), installs the GUI, CLI/daemon, launcher entry and hicolor icons with absolute paths, and records every file it creates. It refuses `/usr` so it never collides with a packaged install. Re-running it upgrades in place. `--enable-service` additionally installs the systemd user unit, which is never enabled automatically. Remove it with `glide-uninstall`; settings and received files are kept. `--verify`, `--extract DIR` and `--info` support inspection without installing.

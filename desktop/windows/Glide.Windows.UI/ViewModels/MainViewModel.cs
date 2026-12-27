@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 using Glide.Core.Security;
 using Glide.Core.Storage;
@@ -69,12 +70,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     private readonly MdnsDiscoveryService _mdnsService = new();
     private readonly DesktopInvitationManager _pairInvitationManager = new();
     private readonly DesktopPairingCoordinator _pairing;
+    public SuperGlideViewModel SuperGlide { get; }
     private readonly IDesktopHotspotService _hotspotService = new WindowsHotspotService();
     private readonly DesktopHotspotDiscoveryService _hotspotDiscovery;
     private readonly DesktopDirectBridgeService _directBridge;
     private HotspotDiscoverySnapshot _hotspotDiscoverySnapshot = HotspotDiscoverySnapshot.Initial;
     private DirectBridgeSnapshot _directBridgeSnapshot = DirectBridgeSnapshot.Initial;
-    private bool _showAllWifiHotspots;
+    private bool _showAllWifiHotspots = true;
     private bool _isHotspotDiscoveryExpanded;
     private bool _showManualHotspotFallback;
     private bool _showHostManualCredentials;
@@ -84,7 +86,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     private bool _isPcHotspotBusy;
     private string _pcHotspotSsid = "";
     private string _pcHotspotPassphrase = "";
-    private string _pcHotspotStatusText = "Start an offline Wi-Fi hotspot so phones or another laptop can connect without a router or Ethernet.";
+    private string _pcHotspotStatusText = "Start Hotspot Share so phones or another laptop can connect directly without a router or cable.";
     private int _disposed;
     private string _pairPin = "";
     private string _pairAddress = "";
@@ -126,7 +128,6 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     private SendMethodChoice _sendMethod;
     private PairDirectionChoice _pairDirection = PairDirectionChoice.UseInvitation;
     private bool _isTrustedDevicePickerVisible;
-    private bool _isSavedDeviceConnectVisible;
     private string _pairingStatusText = "Paste a current invitation, or choose a nearby device below.";
     private readonly LanInvitationAuthority _invitationAuthority = new();
     private CancellationTokenSource? _prewarmCts;
@@ -179,6 +180,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     public RelayCommand ShowTrustedDevicePickerCommand { get; }
     public RelayCommand CloseTrustedDevicePickerCommand { get; }
     public RelayCommand SelectTrustedDeviceCommand { get; }
+    public RelayCommand SendToTrustedDeviceCommand { get; }
     public RelayCommand ConnectSavedDeviceCommand { get; }
     public RelayCommand CloseSavedDeviceConnectCommand { get; }
     public RelayCommand ShowSavedDeviceQrCommand { get; }
@@ -304,10 +306,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     public bool IsDirectBridgeHosting => _directBridgeSnapshot.IsHosting;
     public bool IsDirectBridgeBusy => _directBridgeSnapshot.IsBusy || IsPcHotspotBusy;
     public bool IsDirectBridgeActive => _directBridgeSnapshot.IsActive;
-    public bool IsDirectBridgeIdleActionsVisible => !IsDirectBridgeActive && !IsDirectBridgeBusy;
-    public bool IsDirectBridgeCancelVisible => IsDirectBridgeBusy && !IsDirectBridgeActive;
-    public bool IsDirectBridgeConnectedBarVisible => IsDirectBridgeActive;
-    public bool IsDirectBridgeClientConnected => _directBridgeSnapshot.IsActive && !_directBridgeSnapshot.IsHosting;
+    public bool IsPhoneHotspotConnected => !IsDirectBridgeActive && _hotspotDiscoverySnapshot.IsConnectedToHotspot;
+    public bool IsOfflineHotspotActive => IsDirectBridgeActive || IsPhoneHotspotConnected;
+    public bool IsDirectBridgeIdleActionsVisible => !IsOfflineHotspotActive && !IsDirectBridgeBusy && !IsHotspotJoining;
+    public bool IsDirectBridgeCancelVisible => (IsDirectBridgeBusy || IsHotspotJoining) && !IsOfflineHotspotActive;
+    public bool IsDirectBridgeConnectedBarVisible => IsOfflineHotspotActive;
+    public bool IsDirectBridgeClientConnected => (IsDirectBridgeActive && !_directBridgeSnapshot.IsHosting) || IsPhoneHotspotConnected;
     public bool HasDirectBridgeCandidates => DirectBridgeCandidates.Count > 0;
     public bool HasDirectBridgeSteps => DirectBridgeSteps.Count > 0;
     public bool IsDirectBridgeStepsVisible => HasDirectBridgeSteps && _directBridgeSnapshot.Phase != DirectBridgePhase.Bridged;
@@ -315,25 +319,42 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
     {
         get
         {
+            if (IsPhoneHotspotConnected)
+            {
+                return _hotspotDiscoverySnapshot.HotspotPeers.Count > 0
+                    ? $"Connected to {FriendlyPeerNameFormatter.FormatDisplayName(_hotspotDiscoverySnapshot.HotspotPeers[0].DeviceName)}"
+                    : $"Connected to {_hotspotDiscoverySnapshot.ConnectedSsid}";
+            }
             if (_directBridgeSnapshot.Phase == DirectBridgePhase.Bridged && _directBridgeSnapshot.BridgedPeers.Count > 0)
             {
-                return $"Connected to {_directBridgeSnapshot.BridgedPeers[0].DeviceName}";
+                return $"Connected to {FriendlyPeerNameFormatter.FormatDisplayName(_directBridgeSnapshot.BridgedPeers[0].DeviceName)}";
             }
             if (IsDirectBridgeHosting)
             {
-                return "Hosting Direct Bridge";
+                return "Hotspot Share active";
             }
             if (!string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveHostDisplayName))
             {
                 return $"Connected to {_directBridgeSnapshot.ActiveHostDisplayName}";
             }
-            return "Direct Bridge active";
+            return "Hotspot Share active";
         }
     }
     public string DirectBridgeConnectedMetaText
     {
         get
         {
+            if (IsPhoneHotspotConnected)
+            {
+                var phoneParts = new List<string>(3);
+                if (!string.IsNullOrWhiteSpace(_hotspotDiscoverySnapshot.ConnectedSsid))
+                    phoneParts.Add(_hotspotDiscoverySnapshot.ConnectedSsid);
+                if (!string.IsNullOrWhiteSpace(_hotspotDiscoverySnapshot.ConnectedLocalIp))
+                    phoneParts.Add(_hotspotDiscoverySnapshot.ConnectedLocalIp);
+                if (_hotspotDiscoverySnapshot.HotspotPeers.Count == 0)
+                    phoneParts.Add("Searching for Glide...");
+                return phoneParts.Count > 0 ? string.Join(" · ", phoneParts) : HotspotDiscoveryStatusText;
+            }
             var parts = new List<string>(3);
             string? band = !string.IsNullOrWhiteSpace(_directBridgeSnapshot.ActiveBand) &&
                            !string.Equals(_directBridgeSnapshot.ActiveBand, "Auto", StringComparison.OrdinalIgnoreCase)
@@ -360,7 +381,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             return parts.Count > 0 ? string.Join(" · ", parts) : DirectBridgeStatusText;
         }
     }
-    public bool HasBridgedTrustedSendShortcut => IsDirectBridgeActive && FindPrimaryBridgedTrustedPeer() is not null;
+    public bool HasBridgedTrustedSendShortcut => IsOfflineHotspotActive && FindPrimaryBridgedTrustedPeer() is not null;
     public string PrimaryBridgedTrustedPeerName => FindPrimaryBridgedTrustedPeer()?.DisplayName ?? string.Empty;
     public bool IsPrimaryBridgedTrustedPeerSelected =>
         FindPrimaryBridgedTrustedPeer() is { } p &&
@@ -381,8 +402,11 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         DirectBridgeFixAction.Retry => "Retry",
         _ => "Retry"
     };
-    public string DirectBridgeStatusText => _directBridgeSnapshot.StatusMessage;
-    public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop bridge" : "Host bridge";
+    public string DirectBridgeStatusText =>
+        _directBridgeSnapshot.Phase == DirectBridgePhase.Idle
+            ? "Connect phones and laptops directly at high speed — no router or cable needed."
+            : _directBridgeSnapshot.StatusMessage;
+    public string DirectBridgeHostButtonText => IsDirectBridgeHosting ? "Stop Hotspot Share" : "Start Hotspot Share on this PC";
 
     public bool ShowAllWifiHotspots
     {
@@ -595,6 +619,22 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             _trustManager, _pairInvitationManager, _mdnsService,
             () => Environment.MachineName, EnsurePairListenerAsync, ReleasePairListener,
             () => IsTransferActive || _transferRuntime.IsBusy || Transfer.IsPaused);
+        SuperGlide = new SuperGlideViewModel(
+            _trustManager,
+            _pairInvitationManager,
+            _mdnsService,
+            _hotspotService,
+            EnsurePairListenerAsync,
+            ReleasePairListener,
+            () => IsTransferActive || _transferRuntime.IsBusy || Transfer.IsPaused,
+            FindTrustedDeviceForPeer,
+            peer => _ = SendToSuperGlidePeerDirectlyAsync(peer),
+            () =>
+            {
+                RefreshTrustedDevices();
+                RefreshSuperGlideFirewallStatus();
+            },
+            RunOnUi);
         _pairing.Changed += snapshot => RunOnUi(() =>
         {
             if (snapshot.Phase is DesktopPairingPhase.Idle or DesktopPairingPhase.Success or DesktopPairingPhase.Failed)
@@ -626,7 +666,10 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             _hotspotService,
             (IDesktopHotspotScanner)_hotspotService,
             (localIp, timeout, ct) => _mdnsService.RefreshSubnetPeersAsync(localIp, timeout, ct),
-            () => _mdnsService.Snapshot.Peers);
+            () => _mdnsService.Snapshot.Peers,
+            probeUnicastPeerAsync: (localIp, targetIp, timeout, interval, ct) =>
+                _mdnsService.ProbeUnicastPeerAsync(localIp, targetIp, timeout, interval, ct),
+            isRadioQuietRequired: () => IsTransferActive || _transferRuntime.IsBusy || Transfer.IsPaused || _pairing.IsBusy || SuperGlide.IsPairingSessionBusy);
         _hotspotDiscovery.SnapshotChanged += snapshot => RunOnUi(() => ApplyHotspotDiscoverySnapshot(snapshot));
         _directBridge = new DesktopDirectBridgeService(
             _hotspotService,
@@ -637,7 +680,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             probeUnicastPeerAsync: (localIp, targetIp, timeout, interval, ct) =>
                 _mdnsService.ProbeUnicastPeerAsync(localIp, targetIp, timeout, interval, ct),
             onBridgeSessionTagChanged: tag => _mdnsService.SetBridgeSessionTag(tag),
-            isNeighborReachable: LanSubnetPresenceBeacon.IsNeighborInArpTable);
+            isNeighborReachable: LanSubnetPresenceBeacon.IsNeighborInArpTable,
+            isRadioQuietRequired: () => IsTransferActive || _transferRuntime.IsBusy || Transfer.IsPaused || _pairing.IsBusy || SuperGlide.IsPairingSessionBusy);
         _directBridge.SnapshotChanged += snapshot => RunOnUi(() => ApplyDirectBridgeSnapshot(snapshot));
         _ = Task.Run(async () =>
         {
@@ -666,8 +710,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         DisconnectDirectBridgeCommand = new RelayCommand(() => _ = DisconnectDirectBridgeSafelyAsync());
         StartBridgePairReadyCommand = new RelayCommand(() =>
         {
-            CurrentTab = "Pair devices";
-            _ = _pairing.StartReadyAsync();
+            CurrentTab = "Hotspot Share";
+            _ = SuperGlide.PairingCoordinator.StartReadyAsync();
         });
         ToggleManualHotspotFallbackCommand = new RelayCommand(() => ShowManualHotspotFallback = !ShowManualHotspotFallback);
         ExecuteDirectBridgeFixCommand = new RelayCommand(() => _ = ExecuteDirectBridgeFixSafelyAsync());
@@ -676,7 +720,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             try
             {
                 Clipboard.SetText(_directBridge.ExportDiagnostics());
-                StatusMessage = "Direct Bridge diagnostics copied to clipboard.";
+                StatusMessage = "Hotspot Share diagnostics copied to clipboard.";
             }
             catch (Exception ex)
             {
@@ -689,17 +733,14 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             IsHotspotDiscoveryExpanded = true;
             _ = ScanHotspotsSafelyAsync();
         }, () => !IsHotspotScanning && !IsHotspotJoining);
-        OpenDirectBridgeCommand = new RelayCommand(() => CurrentTab = "Pair devices");
+        OpenDirectBridgeCommand = new RelayCommand(() => CurrentTab = "Hotspot Share");
         SelectBridgedTrustedPeerCommand = new RelayCommand(() =>
         {
             TrustedDeviceViewModel? trusted = FindPrimaryBridgedTrustedPeer();
             if (trusted is null) return;
-            SelectTrustedDeviceCommand?.Execute(trusted);
-            StatusMessage = SelectedFiles.Count > 0
-                ? $"{trusted.DisplayName} selected on this bridge ({SelectedFiles.Count} file(s) ready). Click Send."
-                : $"{trusted.DisplayName} selected on this bridge. Add files to send.";
+            SendToTrustedDeviceCommand?.Execute(trusted);
         });
-        OpenHotspotDiscoveryCommand = new RelayCommand(() => CurrentTab = "Pair devices");
+        OpenHotspotDiscoveryCommand = new RelayCommand(() => CurrentTab = "Hotspot Share");
         SelectHotspotToJoinCommand = new RelayCommand(param =>
         {
             if (param is not DiscoveredHotspotViewModel row || IsHotspotScanning || IsHotspotJoining) return;
@@ -744,27 +785,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         ConnectHotspotPeerCommand = new RelayCommand(param =>
         {
             if (param is not HotspotPeerRowViewModel row) return;
-            if (row.IsPairReady)
+            if (!row.IsTrustedPeer)
             {
-                CurrentTab = "Pair devices";
-                _pairing.SelectPeer(row.Peer);
+                _ = SuperGlide.PairPeerInlineAsync(row);
                 return;
             }
-
-            TrustedDeviceViewModel? trusted = FindTrustedDeviceForPeer(row.Peer);
-            if (trusted is not null)
-            {
-                SelectTrustedDeviceCommand?.Execute(trusted);
-                CurrentTab = "Send";
-                StatusMessage = SelectedFiles.Count > 0
-                    ? $"{trusted.DisplayName} selected on this bridge ({SelectedFiles.Count} file(s) ready). Click Send."
-                    : $"{trusted.DisplayName} selected on this bridge. Add files to send.";
-                return;
-            }
-
-            CurrentTab = "Pair devices";
-            _pairing.BeginFindDevices();
-            StatusMessage = $"Open Pair devices on {row.Peer.DeviceName} to show a 6-digit pairing code.";
+            _ = SendToSuperGlidePeerDirectlyAsync(row.Peer);
         });
         CopyPcHotspotCredentialsCommand = new RelayCommand(() =>
         {
@@ -779,12 +805,26 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                     _hostedSendRequest != null ? HotspotInvitationCodec.RoleSender : HotspotInvitationCodec.RoleReceiver))
                 : $"SSID: {PcHotspotSsid}\nPassword: {PcHotspotPassphrase}";
             Clipboard.SetText(payload);
-            StatusMessage = "Hotspot credentials copied to clipboard.";
+            StatusMessage = "Hotspot Share credentials copied to clipboard.";
         }, () => IsPcHotspotActive);
         _pairInvitationManager.SnapshotProvider.NetworkAddressChanged += (_, _) =>
         {
             _mdnsService.NotifyNetworkInterfacesChanged();
-            RunOnUi(() => { if (_pairing.IsReadyWindowActive) _pairing.Cancel(); });
+            RunOnUi(() =>
+            {
+                // Keep active pairing windows alive when a peer joins Hotspot Share and triggers DHCP/adapter events.
+                if (IsOfflineHotspotActive || SuperGlide.IsActive || SuperGlide.IsPairingSessionBusy)
+                {
+                    RefreshNetworkInfo();
+                    return;
+                }
+                var readiness = DesktopInvitationManager.EvaluateReadiness(
+                    SystemNetworkSnapshotProvider.Instance.GetSnapshot());
+                if (readiness.CandidateAddresses.Count == 0 && _pairing.IsReadyWindowActive)
+                {
+                    _pairing.Cancel();
+                }
+            });
         };
 
         SwitchTabCommand = new RelayCommand(param => CurrentTab = param?.ToString() ?? "Send");
@@ -1000,6 +1040,11 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             OnPropertyChanged(nameof(PairingSheetInstruction));
             IsSavedDeviceConnectVisible = false;
         });
+        SendToTrustedDeviceCommand = new RelayCommand(param =>
+        {
+            if (param is not TrustedDeviceViewModel device) return;
+            _ = SendToTrustedDeviceDirectlyAsync(device);
+        });
         ConnectSavedDeviceCommand = new RelayCommand(() =>
         {
             if (_selectedTrustedDevice is null || SelectedFiles.Count == 0 || IsTransferActive)
@@ -1154,6 +1199,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         _pairing.NotifyPeerCount(DiscoveredPeers.Count(p => p.IsPairReady));
         _hotspotDiscovery.NotifyDiscoverySnapshot(snapshot);
         _directBridge.NotifyDiscoverySnapshot(snapshot);
+        UpdateTrustedDevicesReachability();
     }
 
     public string CurrentTab
@@ -1165,18 +1211,28 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             {
                 OnPropertyChanged(nameof(IsSendSelected));
                 OnPropertyChanged(nameof(IsReceiveSelected));
+                OnPropertyChanged(nameof(IsSuperGlideSelected));
                 OnPropertyChanged(nameof(IsActivitySelected));
                 OnPropertyChanged(nameof(IsSettingsSelected));
                 OnPropertyChanged(nameof(IsPairDevicesSelected));
                 OnPropertyChanged(nameof(IsTransferBannerVisible));
                 if (value != "Pair devices") _pairing.OnPageLeft();
                 if (value is "Activity" or "Send") _ = RefreshResumeEntriesAsync();
+                if (value is "Hotspot Share" or "Pair devices" or "Send")
+                {
+                    SuperGlide.RefreshLocalCapability();
+                    RefreshSuperGlideFirewallStatus();
+                    _ = RefreshSuperGlideTelemetrySafelyAsync();
+                    if (!IsOfflineHotspotActive && !IsDirectBridgeBusy)
+                        _ = DetectAlreadyConnectedHotspotSafelyAsync();
+                }
             }
         }
     }
 
     public bool IsSendSelected => CurrentTab == "Send";
     public bool IsReceiveSelected => CurrentTab == "Receive";
+    public bool IsSuperGlideSelected => CurrentTab == "Hotspot Share";
     public bool IsActivitySelected => CurrentTab == "Activity";
     public bool IsTransferBannerVisible => Transfer.IsActiveOrPaused && !IsActivitySelected;
     public bool IsSettingsSelected => CurrentTab == "Settings";
@@ -1215,11 +1271,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
 
     public bool IsSavedDeviceConnectVisible
     {
-        get => _isSavedDeviceConnectVisible;
-        set => SetProperty(ref _isSavedDeviceConnectVisible, value);
+        get => false;
+        set { }
     }
 
     public string SelectedTrustedDeviceName => _selectedTrustedDevice?.DisplayName ?? "saved device";
+
+    public string AppVersionText => typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
 
     public string AppearanceMode
     {
@@ -1839,7 +1897,9 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         }
 
         ListeningPort = _listener.BoundPort;
+        if (_hotspotService is WindowsHotspotService whs) whs.ActiveTcpPort = ListeningPort;
         IsListening = true;
+        RefreshSuperGlideFirewallStatus();
 
         RefreshReceiverInvitation();
         _invitationRotationCts?.Dispose();
@@ -1896,8 +1956,12 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 LanSessionDispatchKind kind = await LanSessionPreambleInspector.InspectAndPrepareAsync(conn);
                 if (kind == LanSessionDispatchKind.Profile2Gld2)
                 {
+                    DesktopPairingCoordinator targetPairing = SuperGlide.PairingCoordinator.IsReadyWindowActive
+                        ? SuperGlide.PairingCoordinator
+                        : _pairing;
+                    bool acceptTrusted = _trustManager != null && (IsListening || TrustedDevices.Count > 0 || SuperGlide.IsActive);
                     await DesktopProfile2Router.RouteAsync(
-                        conn, _pairing, IsListening ? HandleTrustedIncomingAsync : null,
+                        conn, targetPairing, acceptTrusted ? HandleTrustedIncomingAsync : null,
                         openDeadline: null, CancellationToken.None, HandleResumeConnectionAsync);
                 }
                 else if (kind == LanSessionDispatchKind.Profile1LanRecord &&
@@ -1928,6 +1992,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         try { _listener = new TlsSocketListener(ListenerPortPreference); }
         catch { _listener = new TlsSocketListener(0); }
         ListeningPort = _listener.BoundPort;
+        if (_hotspotService is WindowsHotspotService whs) whs.ActiveTcpPort = ListeningPort;
         _ = Task.Run(RunListenerLoopAsync);
         return Task.FromResult(_listener);
     }
@@ -1939,13 +2004,13 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             RunOnUi(RefreshReceiverInvitation);
             return;
         }
-        if (HasRetainedResumeWork && ListeningPort > 0)
+        if ((HasRetainedResumeWork || TrustedDevices.Count > 0 || SuperGlide.IsActive) && ListeningPort > 0)
         {
             _mdnsService.StartAdvertising(
                 deviceName: Environment.MachineName,
                 port: ListeningPort,
-                presenceId: _backgroundResumePresenceId,
-                pairReady: false,
+                presenceId: SuperGlide.PairingCoordinator.ActiveWindowPresenceId ?? _pairing.ActiveWindowPresenceId ?? _backgroundResumePresenceId,
+                pairReady: _pairing.IsReadyWindowActive || SuperGlide.PairingCoordinator.IsReadyWindowActive,
                 trustedReconnectSupported: true);
             return;
         }
@@ -2637,6 +2702,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 }
 
                 RebuildHotspotPeers();
+                UpdateTrustedDevicesReachability();
             });
         }
         catch (Exception ex)
@@ -3055,7 +3121,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             }
 
             _lastBridgeActionWasHost = true;
-            PcHotspotStatusText = "Starting Direct Bridge host...";
+            PcHotspotStatusText = "Starting Hotspot Share...";
             DesktopHotspotHostInfo? info = await _directBridge.StartHostingBridgeAsync(Environment.MachineName);
             if (info == null)
             {
@@ -3069,8 +3135,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             PcHotspotPassphrase = info.Passphrase;
             IsPcHotspotActive = true;
             PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
-                ? $"Direct Bridge '{info.Ssid}' active. Waiting for the other laptop."
-                : $"Direct Bridge '{info.Ssid}' active on {info.LocalIpAddress}.";
+                ? $"Hotspot Share '{info.Ssid}' active. Waiting for the other device."
+                : $"Hotspot Share '{info.Ssid}' active on {info.LocalIpAddress}.";
             OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
             _mdnsService.NotifyNetworkInterfacesChanged();
             RefreshNetworkInfo();
@@ -3086,7 +3152,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         catch (Exception ex)
         {
             IsPcHotspotActive = false;
-            PcHotspotStatusText = $"Could not start Direct Bridge: {ex.Message}";
+            PcHotspotStatusText = $"Could not start Hotspot Share: {ex.Message}";
             OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
             StatusMessage = PcHotspotStatusText;
         }
@@ -3133,7 +3199,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Direct Bridge error: {ex.Message}";
+            StatusMessage = $"Hotspot Share error: {ex.Message}";
         }
     }
 
@@ -3149,22 +3215,65 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Direct Bridge error: {ex.Message}";
+            StatusMessage = $"Hotspot Share error: {ex.Message}";
         }
+    }
+
+    private async Task DetectAlreadyConnectedHotspotSafelyAsync()
+    {
+        try
+        {
+            if (_hotspotService is not IDesktopHotspotScanner scanner) return;
+            string? ssid = await scanner.GetConnectedSsidAsync();
+            if (string.IsNullOrWhiteSpace(ssid)) return;
+            (string? localIp, string? gatewayIp) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+            if (string.IsNullOrWhiteSpace(localIp)) return;
+            await _hotspotDiscovery.DetectAlreadyConnectedHotspotAsync(localIp, gatewayIp, ssid);
+            await RefreshSuperGlideTelemetrySafelyAsync();
+        }
+        catch { }
+    }
+
+    private async Task RefreshSuperGlideTelemetrySafelyAsync()
+    {
+        try
+        {
+            HotspotActiveLinkTelemetry? telemetry = await _hotspotService.GetActiveLinkTelemetryAsync();
+            SuperGlide.UpdateLinkTelemetry(telemetry);
+        }
+        catch { }
     }
 
     private async Task DisconnectDirectBridgeSafelyAsync()
     {
         try
         {
+            if (IsPhoneHotspotConnected)
+            {
+                await _hotspotDiscovery.DisconnectHotspotAsync();
+                PcHotspotStatusText = _hotspotDiscovery.Snapshot.RestoredNetworkMessage ?? "Disconnected from hotspot.";
+                OnPropertyChanged(nameof(IsPhoneHotspotConnected));
+                OnPropertyChanged(nameof(IsOfflineHotspotActive));
+                OnPropertyChanged(nameof(IsDirectBridgeIdleActionsVisible));
+                OnPropertyChanged(nameof(IsDirectBridgeConnectedBarVisible));
+                OnPropertyChanged(nameof(IsDirectBridgeClientConnected));
+                OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+                OnPropertyChanged(nameof(HasBridgedTrustedSendShortcut));
+                RebuildHotspotPeers();
+                _mdnsService.NotifyNetworkInterfacesChanged();
+                RefreshNetworkInfo();
+                if (IsListening) RefreshReceiverInvitation();
+                return;
+            }
             _hotspotDiscovery.StopBackgroundHostPeerWatch();
             await _directBridge.DisconnectBridgeAsync();
             IsPcHotspotActive = false;
             ShowHostManualCredentials = false;
             PcHotspotSsid = "";
             PcHotspotPassphrase = "";
-            PcHotspotStatusText = _directBridge.Snapshot.RestoredNetworkMessage ?? "Direct Bridge stopped.";
+            PcHotspotStatusText = _directBridge.Snapshot.RestoredNetworkMessage ?? "Hotspot Share stopped.";
             OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+            RebuildHotspotPeers();
             _transferRuntime.UpdateAdaptiveIoOptions(DesktopTransferIoOptions.Default);
             if (_listener != null) _listener.SocketBufferBytes = DesktopTransferIoOptions.DefaultSocketBufferBytes;
             _mdnsService.NotifyNetworkInterfacesChanged();
@@ -3188,8 +3297,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
                 PcHotspotPassphrase = info.Passphrase;
                 IsPcHotspotActive = true;
                 PcHotspotStatusText = string.IsNullOrWhiteSpace(info.LocalIpAddress)
-                    ? $"Direct Bridge '{info.Ssid}' ({info.ActiveBand}) active."
-                    : $"Direct Bridge '{info.Ssid}' ({info.ActiveBand}) active on {info.LocalIpAddress}.";
+                    ? $"Hotspot Share '{info.Ssid}' ({info.ActiveBand}) active."
+                    : $"Hotspot Share '{info.Ssid}' ({info.ActiveBand}) active on {info.LocalIpAddress}.";
                 _mdnsService.NotifyNetworkInterfacesChanged();
                 RefreshNetworkInfo();
             }
@@ -3271,6 +3380,8 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(IsDirectBridgeHosting));
         OnPropertyChanged(nameof(IsDirectBridgeBusy));
         OnPropertyChanged(nameof(IsDirectBridgeActive));
+        OnPropertyChanged(nameof(IsPhoneHotspotConnected));
+        OnPropertyChanged(nameof(IsOfflineHotspotActive));
         OnPropertyChanged(nameof(IsDirectBridgeIdleActionsVisible));
         OnPropertyChanged(nameof(IsDirectBridgeCancelVisible));
         OnPropertyChanged(nameof(IsDirectBridgeConnectedBarVisible));
@@ -3300,8 +3411,15 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(HasDirectBridgeSteps));
         OnPropertyChanged(nameof(IsDirectBridgeStepsVisible));
 
+        SuperGlide.IsActive = snapshot.IsActive || IsPhoneHotspotConnected;
+        SuperGlide.UpdateLinkTelemetry(snapshot.ActiveLinkTelemetry);
+        SuperGlide.UpdateFirewallStatus(
+            snapshot.Failure?.Code == DirectBridgeFailureCode.FirewallBlockedLocal
+                ? new BridgeFirewallStatus(false, false, false, false, true, snapshot.Failure.TechnicalDetail, snapshot.Failure.Explanation)
+                : null);
+
         DesktopTransferIoOptions tuned = snapshot.IsActive
-            ? AdaptiveLinkTransportTuner.CreateIoOptions(snapshot.ActiveLinkScore)
+            ? AdaptiveLinkTransportTuner.CreateIoOptions(snapshot.ActiveLinkScore, telemetry: snapshot.ActiveLinkTelemetry)
             : DesktopTransferIoOptions.Default;
         _transferRuntime.UpdateAdaptiveIoOptions(tuned);
         if (_listener != null)
@@ -3317,6 +3435,9 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(HasDirectBridgeCandidates));
 
         RebuildHotspotPeers();
+        SuperGlide.RebuildVisibleNetworks(_hotspotDiscoverySnapshot.Networks, ShowAllWifiHotspots);
+        SuperGlide.IsActive = IsDirectBridgeActive || _hotspotDiscoverySnapshot.IsConnectedToHotspot;
+        UpdateTrustedDevicesReachability();
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -3356,9 +3477,30 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(IsHotspotScanning));
         OnPropertyChanged(nameof(IsHotspotJoining));
         OnPropertyChanged(nameof(HotspotDiscoveryStatusText));
+        OnPropertyChanged(nameof(IsPhoneHotspotConnected));
+        OnPropertyChanged(nameof(IsOfflineHotspotActive));
+        OnPropertyChanged(nameof(IsDirectBridgeIdleActionsVisible));
+        OnPropertyChanged(nameof(IsDirectBridgeCancelVisible));
+        OnPropertyChanged(nameof(IsDirectBridgeConnectedBarVisible));
+        OnPropertyChanged(nameof(IsDirectBridgeClientConnected));
+        OnPropertyChanged(nameof(DirectBridgeConnectedTitle));
+        OnPropertyChanged(nameof(DirectBridgeConnectedMetaText));
         OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
         RebuildVisibleHotspots();
         RebuildHotspotPeers();
+        _ = RefreshSuperGlideTelemetrySafelyAsync();
+
+        if (snapshot.RequiresPasswordRetry && !string.IsNullOrWhiteSpace(snapshot.PasswordRetrySsid))
+        {
+            DiscoveredHotspotViewModel? match = VisibleHotspots.FirstOrDefault(h =>
+                string.Equals(h.Ssid, snapshot.PasswordRetrySsid, StringComparison.Ordinal));
+            if (match != null)
+            {
+                SelectedHotspotForJoin = match;
+                HotspotJoinPassphrase = string.Empty;
+                StatusMessage = $"Saved password did not work for '{match.DisplayName}'. Enter the current hotspot password.";
+            }
+        }
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -3373,20 +3515,39 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             VisibleHotspots.Add(new DiscoveredHotspotViewModel(item));
         }
 
+        SuperGlide.RebuildVisibleNetworks(_hotspotDiscoverySnapshot.Networks, ShowAllWifiHotspots);
         OnPropertyChanged(nameof(HasVisibleHotspots));
     }
 
     private void RebuildHotspotPeers()
     {
         HotspotPeers.Clear();
+        if (!IsPcHotspotActive && !_directBridgeSnapshot.IsActive && !IsPhoneHotspotConnected)
+        {
+            SuperGlide.RebuildPeers(Array.Empty<DiscoveredPeer>());
+            UpdateTrustedDevicesReachability();
+            OnPropertyChanged(nameof(HasHotspotPeers));
+            OnPropertyChanged(nameof(HasNoHotspotPeers));
+            OnPropertyChanged(nameof(HasConnectedOrHostedHotspot));
+            OnPropertyChanged(nameof(DirectBridgeConnectedTitle));
+            OnPropertyChanged(nameof(DirectBridgeConnectedMetaText));
+            OnPropertyChanged(nameof(HasBridgedTrustedSendShortcut));
+            OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerName));
+            OnPropertyChanged(nameof(IsPrimaryBridgedTrustedPeerSelected));
+            OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerActionText));
+            return;
+        }
+
         var merged = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
         foreach (DiscoveredPeer peer in _directBridgeSnapshot.BridgedPeers)
         {
-            merged[$"{peer.Host}:{peer.Port}"] = peer;
+            string key = HotspotPeerDedupeKey(peer);
+            merged[key] = peer;
         }
         foreach (DiscoveredPeer peer in _hotspotDiscoverySnapshot.HotspotPeers)
         {
-            merged.TryAdd($"{peer.Host}:{peer.Port}", peer);
+            string key = HotspotPeerDedupeKey(peer);
+            merged.TryAdd(key, peer);
         }
 
         foreach (DiscoveredPeer peer in merged.Values)
@@ -3394,6 +3555,9 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
             bool isTrusted = FindTrustedDeviceForPeer(peer) is not null;
             HotspotPeers.Add(new HotspotPeerRowViewModel(peer, isTrusted));
         }
+
+        SuperGlide.RebuildPeers(merged.Values);
+        UpdateTrustedDevicesReachability();
 
         OnPropertyChanged(nameof(HasHotspotPeers));
         OnPropertyChanged(nameof(HasNoHotspotPeers));
@@ -3404,6 +3568,16 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerName));
         OnPropertyChanged(nameof(IsPrimaryBridgedTrustedPeerSelected));
         OnPropertyChanged(nameof(PrimaryBridgedTrustedPeerActionText));
+    }
+
+    private string HotspotPeerDedupeKey(DiscoveredPeer peer)
+    {
+        TrustedDeviceViewModel? trusted = FindTrustedDeviceForPeer(peer);
+        if (trusted is not null && !string.IsNullOrWhiteSpace(trusted.FingerprintHex))
+        {
+            return $"fp:{trusted.FingerprintHex}";
+        }
+        return $"host:{peer.Host}";
     }
 
     private TrustedDeviceViewModel? FindPrimaryBridgedTrustedPeer()
@@ -3423,12 +3597,104 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
 
     private TrustedDeviceViewModel? FindTrustedDeviceForPeer(DiscoveredPeer peer)
     {
-        if (!peer.SupportsTrustedReconnect) return null;
+        string peerFriendly = FriendlyPeerNameFormatter.FormatDisplayName(peer.DeviceName);
 
-        List<TrustedDeviceViewModel> matches = TrustedDevices
-            .Where(device => string.Equals(device.DisplayName, peer.DeviceName, StringComparison.OrdinalIgnoreCase))
+        // 1. Exact raw or normalized friendly display name match.
+        List<TrustedDeviceViewModel> nameMatches = TrustedDevices
+            .Where(device =>
+                string.Equals(device.DisplayName, peer.DeviceName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(FriendlyPeerNameFormatter.FormatDisplayName(device.DisplayName), peerFriendly, StringComparison.OrdinalIgnoreCase))
             .ToList();
-        return matches.Count == 1 ? matches[0] : null;
+        if (nameMatches.Count == 1) return nameMatches[0];
+
+        // 2. Last known IP match on the active subnet (handles renamed devices).
+        List<TrustedDeviceViewModel> hostMatches = TrustedDevices
+            .Where(device =>
+                !string.IsNullOrWhiteSpace(device.LastKnownHost) &&
+                string.Equals(device.LastKnownHost.Trim(), peer.Host.Trim(), StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (hostMatches.Count == 1) return hostMatches[0];
+
+        // 3. Single paired device affinity on an active Hotspot Share peer list when trusted reconnect is advertised.
+        if (peer.SupportsTrustedReconnect && TrustedDevices.Count == 1 && IsOfflineHotspotActive)
+        {
+            return TrustedDevices[0];
+        }
+
+        return null;
+    }
+
+    private void UpdateTrustedDevicesReachability()
+    {
+        foreach (TrustedDeviceViewModel trusted in TrustedDevices)
+        {
+            bool onSuperGlide = HotspotPeers.Any(row =>
+            {
+                TrustedDeviceViewModel? matched = FindTrustedDeviceForPeer(row.Peer);
+                return matched != null && string.Equals(matched.FingerprintHex, trusted.FingerprintHex, StringComparison.OrdinalIgnoreCase);
+            });
+            if (onSuperGlide)
+            {
+                trusted.UpdateReachability(true, "Online · Hotspot Share");
+                continue;
+            }
+
+            bool onLan = DiscoveredPeers.Any(row =>
+            {
+                TrustedDeviceViewModel? matched = FindTrustedDeviceForPeer(row.Peer);
+                return matched != null && string.Equals(matched.FingerprintHex, trusted.FingerprintHex, StringComparison.OrdinalIgnoreCase);
+            });
+            trusted.UpdateReachability(onLan, onLan ? "Online · Wi-Fi / Ethernet" : null);
+        }
+    }
+
+    private async Task SendToSuperGlidePeerDirectlyAsync(DiscoveredPeer peer)
+    {
+        TrustedDeviceViewModel? trusted = FindTrustedDeviceForPeer(peer);
+        if (trusted == null)
+        {
+            StatusMessage = $"Pair with {FriendlyPeerNameFormatter.FormatDisplayName(peer.DeviceName)} first using the 6-digit code.";
+            return;
+        }
+        await SendToTrustedDeviceDirectlyAsync(trusted);
+    }
+
+    private async Task SendToTrustedDeviceDirectlyAsync(TrustedDeviceViewModel device)
+    {
+        if (IsTransferActive) return;
+        SelectSendMethod(SendMethodChoice.Trusted);
+        _pairedInvitation = null;
+        _selectedPeer = null;
+        _selectedTrustedDevice = device;
+        NotifySendState();
+        OnPropertyChanged(nameof(SelectedTrustedDeviceName));
+
+        if (SelectedFiles.Count == 0)
+        {
+            ExecuteAddFiles();
+            if (SelectedFiles.Count == 0)
+            {
+                CurrentTab = "Send";
+                StatusMessage = $"Add files to send to {device.DisplayName}.";
+                return;
+            }
+        }
+
+        CurrentTab = "Send";
+        await ExecuteSendFilesSafelyAsync();
+    }
+
+    private void RefreshSuperGlideFirewallStatus()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                BridgeFirewallStatus fw = await _hotspotService.CheckFirewallReadinessAsync();
+                RunOnUi(() => SuperGlide.UpdateFirewallStatus(fw));
+            }
+            catch { }
+        });
     }
 
     private async Task ExecuteJoinHotspotInvitationAsync(HotspotInvitation hotspot)
@@ -3475,6 +3741,7 @@ public partial class MainViewModel : ViewModelBase, IDesktopTransferInteraction,
         _prewarmCts?.Cancel();
         _prewarmCts?.Dispose();
         HotspotJoinPassphrase = string.Empty;
+        SuperGlide.Dispose();
         _directBridge.Dispose();
         _hotspotDiscovery.Dispose();
         _pairing.Dispose();

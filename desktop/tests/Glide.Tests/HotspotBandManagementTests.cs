@@ -22,6 +22,12 @@ public sealed class HotspotBandManagementTests
         Assert.False(scoreClose5.RecommendLongRange24GhzFallback);
         Assert.Equal(HotspotTransportTier.UltraMultiGigOr5Ghz, scoreClose5.Tier);
 
+        // Medium range (-72 dBm, 56% signal) 5 GHz Wi-Fi 6 must stay comfortably above downshift threshold.
+        var medium5G = new DiscoveredHotspotNetwork("GLIDE-BR1-7K3M-HOST", "WPA2", 56, "5 GHz", Kind: DiscoveredHotspotKind.GlideDirectBridge, RadioType: "802.11ax", Channel: 36);
+        HotspotBandScoreResult scoreMedium5 = HotspotBandScorer.EvaluateScanCandidate(medium5G);
+        Assert.True(scoreMedium5.Score >= 60, $"Expected -72 dBm 5 GHz Wi-Fi 6 score >= 60, got {scoreMedium5.Score}");
+        Assert.False(scoreMedium5.RecommendLongRange24GhzFallback);
+
         // Long distance: 5 GHz collapses to 22% (-89 dBm), 2.4 GHz holds 50% (-75 dBm).
         var weak5G = new DiscoveredHotspotNetwork("GLIDE-BR1-7K3M-HOST", "WPA2", 22, "5 GHz", Kind: DiscoveredHotspotKind.GlideDirectBridge, RadioType: "802.11ax", Channel: 36);
         var steady24G = new DiscoveredHotspotNetwork("GLIDE-BR1-7K3M-HOST", "WPA2", 50, "2.4 GHz", Kind: DiscoveredHotspotKind.GlideDirectBridge, RadioType: "802.11ax", Channel: 11);
@@ -83,36 +89,41 @@ public sealed class HotspotBandManagementTests
     }
 
     [Fact]
-    public void ShouldDownshiftTo24Ghz_Enforces3SampleHysteresisBusyGuardAndOneShotLatch()
+    public void ShouldDownshiftTo24Ghz_Enforces4SampleHysteresisBusyGuardAndOneShotLatch()
     {
-        var weak = new HotspotBandScoreResult(22, 40, HotspotTransportTier.LongRange24Ghz, "5 GHz", "Weak — Fallback Recommended", true);
+        var weak = new HotspotBandScoreResult(20, 40, HotspotTransportTier.LongRange24Ghz, "5 GHz", "Weak — Fallback Recommended", true);
         var strong = new HotspotBandScoreResult(88, 820, HotspotTransportTier.UltraMultiGigOr5Ghz, "5 GHz", "Optimal", false);
 
         Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
         Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
-        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([strong, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
-        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak], isTransferBusy: true, alreadyDownshiftedThisSession: false));
-        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: true));
-        Assert.True(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
+        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
+        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([strong, weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
+        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak, weak], isTransferBusy: true, alreadyDownshiftedThisSession: false));
+        Assert.False(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: true));
+        Assert.True(HotspotBandScorer.ShouldDownshiftTo24Ghz([weak, weak, weak, weak], isTransferBusy: false, alreadyDownshiftedThisSession: false));
     }
 
     [Fact]
-    public void AdaptiveLinkTransportTuner_MapsAllThreeTiersAndDefault()
+    public void AdaptiveLinkTransportTuner_MapsAllThreeTiersBdpScalingAndDefault()
     {
         DesktopTransferIoOptions defaultOpts = AdaptiveLinkTransportTuner.CreateIoOptions(null);
         Assert.Equal(DesktopTransferIoOptions.DefaultSocketBufferBytes, defaultOpts.SocketBufferBytes);
 
-        var ultra = new HotspotBandScoreResult(95, 1100, HotspotTransportTier.UltraMultiGigOr5Ghz, "5 GHz", "Ultra", false);
+        var ultra = new HotspotBandScoreResult(95, 1100, HotspotTransportTier.UltraMultiGigOr5Ghz, "5 GHz (802.11ax · Ch 36)", "Ultra", false);
         DesktopTransferIoOptions ultraOpts = AdaptiveLinkTransportTuner.CreateIoOptions(ultra);
-        Assert.Equal(8 * 1024 * 1024, ultraOpts.SocketBufferBytes);
+        Assert.Equal(2 * 1024 * 1024, ultraOpts.SocketBufferBytes);
         Assert.Equal(2 * 1024 * 1024, ultraOpts.WriteCoalesceBufferBytes);
-        Assert.Equal(128, ultraOpts.QueueBufferCount);
+        Assert.Equal(96, ultraOpts.QueueBufferCount);
 
-        var standard = new HotspotBandScoreResult(68, 300, HotspotTransportTier.Standard5Ghz, "5 GHz", "Good", false);
+        var standard = new HotspotBandScoreResult(68, 300, HotspotTransportTier.Standard5Ghz, "5 GHz (802.11ax · Ch 36)", "Good", false);
         DesktopTransferIoOptions stdOpts = AdaptiveLinkTransportTuner.CreateIoOptions(standard);
-        Assert.Equal(4 * 1024 * 1024, stdOpts.SocketBufferBytes);
+        Assert.Equal(2 * 1024 * 1024, stdOpts.SocketBufferBytes);
         Assert.Equal(1 * 1024 * 1024, stdOpts.WriteCoalesceBufferBytes);
         Assert.Equal(64, stdOpts.QueueBufferCount);
+
+        var standardWifi5 = new HotspotBandScoreResult(68, 300, HotspotTransportTier.Standard5Ghz, "5 GHz (802.11ac · Ch 36)", "Good", false);
+        DesktopTransferIoOptions wifi5Opts = AdaptiveLinkTransportTuner.CreateIoOptions(standardWifi5);
+        Assert.Equal(3 * 512 * 1024, wifi5Opts.SocketBufferBytes);
 
         var longRange = new HotspotBandScoreResult(40, 80, HotspotTransportTier.LongRange24Ghz, "2.4 GHz", "Long-Range", false);
         DesktopTransferIoOptions lrOpts = AdaptiveLinkTransportTuner.CreateIoOptions(longRange);
@@ -120,6 +131,14 @@ public sealed class HotspotBandManagementTests
         Assert.Equal(256 * 1024, lrOpts.WriteCoalesceBufferBytes);
         Assert.Equal(32, lrOpts.QueueBufferCount);
         Assert.Equal(TimeSpan.FromMilliseconds(1), lrOpts.MaxWriteBatchDelay);
+
+        // Explicit BDP scaling (~20 ms RTT budget clamped to [512 KiB, 4 MiB])
+        var midTel = new HotspotActiveLinkTelemetry("GLIDE-BR1-7K3M-HOST", "5 GHz", 36, "802.11ax", 85, -55, 1201, 1201);
+        Assert.Equal(3_002_500, AdaptiveLinkTransportTuner.CreateIoOptions(ultra, telemetry: midTel).SocketBufferBytes);
+        var lowTel = new HotspotActiveLinkTelemetry("GLIDE-BR1-7K3M-HOST", "2.4 GHz", 6, "802.11ax", 60, -70, 144, 144);
+        Assert.Equal(512 * 1024, AdaptiveLinkTransportTuner.CreateIoOptions(longRange, telemetry: lowTel).SocketBufferBytes);
+        var highTel = new HotspotActiveLinkTelemetry("GLIDE-BR1-7K3M-HOST", "5 GHz", 36, "802.11be", 95, -45, 2400, 2400);
+        Assert.Equal(4 * 1024 * 1024, AdaptiveLinkTransportTuner.CreateIoOptions(ultra, telemetry: highTel).SocketBufferBytes);
     }
 
     [Fact]
@@ -228,7 +247,7 @@ public sealed class HotspotBandManagementTests
     }
 
     [Fact]
-    public async Task DirectBridgeService_AutoDownshiftsHostTo24GhzAfter3DegradedIdleSamplesOnly()
+    public async Task DirectBridgeService_AutoDownshiftsHostTo24GhzAfter4DegradedIdleSamplesOnly()
     {
         var fake = new FakeBandHotspotService
         {
@@ -249,7 +268,8 @@ public sealed class HotspotBandManagementTests
         await service.StartHostingBridgeAsync("HOST-PC", HotspotBandPreference.SmartAuto5GhzPriority);
         Assert.Equal(HotspotBandPreference.SmartAuto5GhzPriority, fake.StartedPreferences[0]);
 
-        // While transfer is busy, even 3+ degraded samples must NOT trigger a downshift.
+        // While transfer is busy, even 4+ degraded samples must NOT trigger a downshift.
+        await service.ProbeBridgedPeersAsync();
         await service.ProbeBridgedPeersAsync();
         await service.ProbeBridgedPeersAsync();
         await service.ProbeBridgedPeersAsync();

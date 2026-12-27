@@ -15,7 +15,7 @@ Maintained alongside desktop/windows/package-windows.ps1 (NSIS).
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$Runtime = "win-x64",
     [string]$StageDirectory = "",
     [string]$OutputDirectory = "",
@@ -68,6 +68,7 @@ if (-not (Test-Path -LiteralPath $StageDirectory) -or -not (Test-Path -LiteralPa
         --self-contained true `
         /p:PublishSingleFile=true `
         /p:IncludeNativeLibrariesForSelfExtract=true `
+        /p:PublishReadyToRun=true `
         /p:DebugType=None `
         /p:DebugSymbols=false `
         /p:Version=$Version `

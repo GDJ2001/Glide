@@ -91,6 +91,8 @@ class BaselineProfilePackagingTest {
             "Ldev/glide/core/coordinator/TransferReducer;",
             "Ldev/glide/core/stream/StreamHasher;",
             "Ldev/glide/core/stream/StreamProgressSampler;",
+            "Ldev/glide/core/pack/GlidePackStreamCodec;",
+            "Ldev/glide/transport/lan/framing/LanStreamBridge;",
             "Ldev/glide/data/store/AndroidReceiveStore;",
             "Ldev/glide/data/media/BoundedThumbnailDecoder;"
         )

@@ -148,8 +148,8 @@ public sealed class WindowsHotspotServiceTests
         Assert.True(row.IsDirectBridge);
         Assert.False(row.RequiresPassphrase);
         Assert.Equal("LAPTOP-0DL5ABDM", row.DisplayName);
-        Assert.Equal("Instant Bridge", row.BadgeText);
-        Assert.Equal("Bridge", row.ActionText);
+        Assert.Equal("Hotspot Share · Auto-connect", row.BadgeText);
+        Assert.Equal("Auto-connect", row.ActionText);
     }
 
     [Theory]

@@ -163,6 +163,135 @@ class TransferRuntime private constructor(
     val discoveredHotspotHosts: StateFlow<List<DiscoveredHotspotHost>> =
         lanController?.discoveredHotspotHosts ?: _fallbackHotspotHosts.asStateFlow()
 
+    fun notifyHotspotInterfaceChanged() {
+        lanController?.notifyHotspotInterfaceChanged()
+    }
+
+    private val _discoveredPcHotspots =
+        MutableStateFlow<List<dev.glide.transport.lan.network.DiscoveredPcHotspot>>(emptyList())
+    val discoveredPcHotspots: StateFlow<List<dev.glide.transport.lan.network.DiscoveredPcHotspot>> =
+        _discoveredPcHotspots.asStateFlow()
+
+    private val _activePcBridgeSsid = MutableStateFlow<String?>(null)
+    val activePcBridgeSsid: StateFlow<String?> = _activePcBridgeSsid.asStateFlow()
+
+    private val _pcBridgeStatus = MutableStateFlow<String?>(null)
+    val pcBridgeStatus: StateFlow<String?> = _pcBridgeStatus.asStateFlow()
+
+    private val _isJoiningPcHotspot = MutableStateFlow(false)
+    val isJoiningPcHotspot: StateFlow<Boolean> = _isJoiningPcHotspot.asStateFlow()
+
+    private val _localWifiSnapshot = MutableStateFlow<dev.glide.transport.lan.network.AndroidActiveWifiSnapshot?>(null)
+    val localWifiSnapshot: StateFlow<dev.glide.transport.lan.network.AndroidActiveWifiSnapshot?> = _localWifiSnapshot.asStateFlow()
+
+    fun refreshLocalWifiSnapshot() {
+        val controller = lanController ?: return
+        lanPeerDiscoveryScope.launch {
+            _localWifiSnapshot.value = runCatching { controller.inspectLocalWifiLink() }.getOrNull()
+        }
+    }
+
+    fun scanNearbyPcHotspots(triggerActiveScan: Boolean = true) {
+        val controller = lanController ?: return
+        _pcBridgeStatus.value = "Checking for nearby Hotspot Share devices…"
+        lanPeerDiscoveryScope.launch {
+            refreshLocalWifiSnapshot()
+            val result = runCatching { controller.scanSuperGlideDetailed(triggerActiveScan) }
+                .getOrDefault(dev.glide.transport.lan.network.SuperGlideScanResult.EmptyUseSystemPicker)
+            when (result) {
+                is dev.glide.transport.lan.network.SuperGlideScanResult.Found -> {
+                    _discoveredPcHotspots.value = result.links
+                    _pcBridgeStatus.value = "Found ${result.links.size} Hotspot Share device(s) ready to connect."
+                }
+                dev.glide.transport.lan.network.SuperGlideScanResult.PermissionNeeded -> {
+                    _discoveredPcHotspots.value = emptyList()
+                    _pcBridgeStatus.value = "Allow Nearby Devices / Bluetooth permission to detect Hotspot Share automatically, or use Open Wi-Fi settings."
+                }
+                dev.glide.transport.lan.network.SuperGlideScanResult.RadiosOff -> {
+                    _discoveredPcHotspots.value = emptyList()
+                    _pcBridgeStatus.value = "Turn on Wi-Fi and Bluetooth to discover nearby Hotspot Share devices."
+                }
+                dev.glide.transport.lan.network.SuperGlideScanResult.EmptyUseSystemPicker -> {
+                    _discoveredPcHotspots.value = emptyList()
+                    _pcBridgeStatus.value = "No Hotspot Share beacons found yet. Start Hotspot Share on your PC or tap Open Wi-Fi settings to connect directly."
+                }
+            }
+        }
+    }
+
+    fun joinPcHotspot(ssid: String, onJoined: (() -> Unit)? = null) {
+        val controller = lanController ?: return
+        if (_isJoiningPcHotspot.value) return
+        _isJoiningPcHotspot.value = true
+        _pcBridgeStatus.value = "Connecting via Hotspot Share…"
+        lanPeerDiscoveryScope.launch {
+            try {
+                val ok = runCatching { controller.joinPcHotspot(ssid) }.getOrDefault(false)
+                if (ok) {
+                    val hostLabel = dev.glide.core.pairing.GlideHotspotBridgeCodec
+                        .tryParseBridgeSsid(ssid)?.hostDisplayName?.ifBlank { ssid } ?: ssid
+                    _activePcBridgeSsid.value = ssid
+                    _pcBridgeStatus.value = "Connected to $hostLabel. Looking for Glide…"
+                    applicationContext?.let { ctx ->
+                        TransferService.startHotspotShareKeepAlive(ctx, ssid)
+                    }
+                    val pairPeers = runCatching { controller.probePairReadyPeers(timeoutMs = 1_200L) }
+                        .getOrDefault(emptyList())
+                    if (pairPeers.isNotEmpty()) {
+                        _pairReadyPeers.value = pairPeers
+                    }
+                    var matchedTrusted = false
+                    val trusted = _trustState.value.trustedPeers
+                    if (trusted.isNotEmpty()) {
+                        val candidates = runCatching { controller.probeTrustedReconnectCandidates(timeoutMs = 1_200L) }
+                            .getOrDefault(emptyList())
+                        if (candidates.isNotEmpty()) {
+                            val online = trusted.filter { peer ->
+                                val peerFriendly = dev.glide.core.ports.FriendlyDeviceNameResolver.resolve(peer.displayName)
+                                candidates.any {
+                                    it.displayName.equals(peer.displayName, ignoreCase = true) ||
+                                        dev.glide.core.ports.FriendlyDeviceNameResolver.resolve(it.displayName)
+                                            .equals(peerFriendly, ignoreCase = true)
+                                } || (candidates.size == 1 && trusted.size == 1)
+                            }.map { peer ->
+                                DiscoveredPeer(
+                                    id = lanTrustedPeerId(peer.peerFingerprintHex),
+                                    displayName = peer.displayName,
+                                    deviceType = DeviceType.fromDeviceName(peer.displayName),
+                                    routeSubtitle = "Hotspot Share · Direct Wi-Fi"
+                                )
+                            }
+                            if (online.isNotEmpty()) {
+                                _onlineLanPeers.value = online
+                                matchedTrusted = true
+                            }
+                        }
+                    }
+                    _pcBridgeStatus.value = if (pairPeers.isNotEmpty() || matchedTrusted) {
+                        "Connected to $hostLabel — ready to pair or send."
+                    } else {
+                        "Connected to $hostLabel — open Glide on the PC and tap Refresh."
+                    }
+                    refreshLocalWifiSnapshot()
+                    onJoined?.invoke()
+                } else {
+                    _pcBridgeStatus.value = "Could not connect via Hotspot Share. Make sure Start Hotspot Share is active on your laptop."
+                }
+            } finally {
+                _isJoiningPcHotspot.value = false
+            }
+        }
+    }
+
+    fun disconnectPcHotspot() {
+        lanController?.disconnectPcHotspot()
+        _activePcBridgeSsid.value = null
+        _pcBridgeStatus.value = null
+        applicationContext?.let { ctx ->
+            TransferService.stopHotspotShareKeepAlive(ctx)
+        }
+    }
+
     fun startHotspotBleScan(): Boolean = lanController?.startHotspotBleScan() ?: false
 
     fun stopHotspotBleScan() {
@@ -201,6 +330,29 @@ class TransferRuntime private constructor(
     private val _pairReadyPeers = MutableStateFlow<List<PairReadyLanPeer>>(emptyList())
     val pairReadyPeers: StateFlow<List<PairReadyLanPeer>> = _pairReadyPeers.asStateFlow()
     private var pairOnlyDiscoveryJob: Job? = null
+
+    init {
+        lanPeerDiscoveryScope.launch {
+            var hadPersistentBridge = false
+            dev.glide.transport.lan.network.AndroidHotspotConnections.activePersistentBridgeSsid.collect { ssid ->
+                if (ssid != null) {
+                    hadPersistentBridge = true
+                    _activePcBridgeSsid.value = ssid
+                } else if (hadPersistentBridge || _activePcBridgeSsid.value != null) {
+                    hadPersistentBridge = false
+                    _activePcBridgeSsid.value = null
+                    if (_pcBridgeStatus.value?.startsWith("Connected to ") == true ||
+                        _pcBridgeStatus.value?.startsWith("Connected via Hotspot Share") == true
+                    ) {
+                        _pcBridgeStatus.value = null
+                    }
+                    applicationContext?.let { ctx ->
+                        TransferService.stopHotspotShareKeepAlive(ctx)
+                    }
+                }
+            }
+        }
+    }
 
     private val _isSessionActive = MutableStateFlow(false)
     val isSessionActive: StateFlow<Boolean> = _isSessionActive.asStateFlow()
@@ -1850,14 +2002,23 @@ class TransferRuntime private constructor(
                     refreshPersistentTrustState()
                 }
                 while (true) {
+                    // Freeze background UDP broadcast probes during active transfers so Wi-Fi stays at peak PHY rate.
+                    if (_isSessionActive.value) {
+                        delay(1_800L)
+                        continue
+                    }
                     val trusted = _trustState.value.trustedPeers
                     if (trusted.isNotEmpty()) {
                         val candidates = runCatching {
                             controller.probeTrustedReconnectCandidates(timeoutMs = 1_100L)
                         }.getOrDefault(emptyList())
                         val matched = trusted.filter { peer ->
-                            candidates.any { it.displayName.equals(peer.displayName, ignoreCase = true) } ||
-                                (candidates.size == 1 && trusted.size == 1)
+                            val peerFriendly = dev.glide.core.ports.FriendlyDeviceNameResolver.resolve(peer.displayName)
+                            candidates.any {
+                                it.displayName.equals(peer.displayName, ignoreCase = true) ||
+                                    dev.glide.core.ports.FriendlyDeviceNameResolver.resolve(it.displayName)
+                                        .equals(peerFriendly, ignoreCase = true)
+                            } || (candidates.size == 1 && trusted.size == 1)
                         }.map { peer ->
                             DiscoveredPeer(
                                 id = lanTrustedPeerId(peer.peerFingerprintHex),
@@ -1928,6 +2089,10 @@ class TransferRuntime private constructor(
             if (pairOnlyDiscoveryJob?.isActive == true) return
             pairOnlyDiscoveryJob = lanPeerDiscoveryScope.launch {
                 while (isActive) {
+                    if (_isSessionActive.value) {
+                        delay(1_800L)
+                        continue
+                    }
                     val found = runCatching {
                         controller.probePairReadyPeers(timeoutMs = 1_100L)
                     }.getOrDefault(emptyList())

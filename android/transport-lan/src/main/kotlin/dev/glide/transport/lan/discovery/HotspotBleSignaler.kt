@@ -78,7 +78,11 @@ class HotspotBleSignaler(
     private val _discoveredHosts = MutableStateFlow<List<DiscoveredHotspotHost>>(emptyList())
     val discoveredHosts: StateFlow<List<DiscoveredHotspotHost>> = _discoveredHosts.asStateFlow()
 
+    private val _discoveredSuperGlideSsids = MutableStateFlow<List<DiscoveredSuperGlideBleBeacon>>(emptyList())
+    val discoveredSuperGlideSsids: StateFlow<List<DiscoveredSuperGlideBleBeacon>> = _discoveredSuperGlideSsids.asStateFlow()
+
     private val hostsByKey = LinkedHashMap<String, DiscoveredHotspotHost>()
+    private val superGlideBySsid = LinkedHashMap<String, DiscoveredSuperGlideBleBeacon>()
 
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -290,6 +294,9 @@ class HotspotBleSignaler(
             val filters = listOf(
                 ScanFilter.Builder()
                     .setServiceUuid(ParcelUuid(GLIDE_HOTSPOT_SERVICE_UUID))
+                    .build(),
+                ScanFilter.Builder()
+                    .setManufacturerData(SUPER_GLIDE_COMPANY_ID, SUPER_GLIDE_BLE_MAGIC, SUPER_GLIDE_BLE_MAGIC_MASK)
                     .build()
             )
             val settings = ScanSettings.Builder()
@@ -509,6 +516,21 @@ class HotspotBleSignaler(
     }
 
     private fun recordScanResult(result: ScanResult) {
+        val mfg = result.scanRecord?.getManufacturerSpecificData(SUPER_GLIDE_COMPANY_ID)
+        val parsedSuperGlideSsid = mfg?.let(::decodeSuperGlideSsidBeacon)
+        if (parsedSuperGlideSsid != null) {
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                superGlideBySsid[parsedSuperGlideSsid] = DiscoveredSuperGlideBleBeacon(
+                    ssid = parsedSuperGlideSsid,
+                    rssi = result.rssi,
+                    lastSeenEpochMs = now
+                )
+                _discoveredSuperGlideSsids.value = superGlideBySsid.values.sortedByDescending { it.rssi }
+            }
+            return
+        }
+
         val address = result.device?.address?.takeIf { it.isNotBlank() } ?: return
         val serviceData = result.scanRecord?.getServiceData(ParcelUuid(GLIDE_HOTSPOT_META_UUID))
         val parsedMeta = serviceData?.let(::decodeScanMeta)
@@ -546,6 +568,17 @@ class HotspotBleSignaler(
                 }
             }
             if (removed) publishSortedHostsLocked()
+            val sgIter = superGlideBySsid.entries.iterator()
+            var sgRemoved = false
+            while (sgIter.hasNext()) {
+                if (sgIter.next().value.lastSeenEpochMs < cutoff) {
+                    sgIter.remove()
+                    sgRemoved = true
+                }
+            }
+            if (sgRemoved) {
+                _discoveredSuperGlideSsids.value = superGlideBySsid.values.sortedByDescending { it.rssi }
+            }
         }
     }
 
@@ -581,9 +614,29 @@ class HotspotBleSignaler(
         val senderName: String
     )
 
+    data class DiscoveredSuperGlideBleBeacon(
+        val ssid: String,
+        val rssi: Int,
+        val lastSeenEpochMs: Long
+    )
+
     companion object {
         private const val TAG = "HotspotBleSignaler"
         private const val AdvertiseTxPowerLevelHighCompat = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+
+        const val SUPER_GLIDE_COMPANY_ID: Int = 0xFFFF
+        internal val SUPER_GLIDE_BLE_MAGIC: ByteArray = byteArrayOf('G'.code.toByte(), '1'.code.toByte())
+        internal val SUPER_GLIDE_BLE_MAGIC_MASK: ByteArray = byteArrayOf(0xFF.toByte(), 0xFF.toByte())
+
+        fun decodeSuperGlideSsidBeacon(bytes: ByteArray): String? {
+            if (bytes.size !in 7..23) return null
+            if (bytes[0] != 'G'.code.toByte() || bytes[1] != '1'.code.toByte()) return null
+            val nonce = String(bytes, 2, 4, StandardCharsets.US_ASCII)
+            val slug = String(bytes, 6, bytes.size - 6, StandardCharsets.US_ASCII).trim()
+            if (slug.isEmpty()) return null
+            val ssid = "${dev.glide.core.pairing.GlideHotspotBridgeCodec.SSID_PREFIX}$nonce-$slug"
+            return ssid.takeIf { dev.glide.core.pairing.GlideHotspotBridgeCodec.tryParseBridgeSsid(it) != null }
+        }
 
         val GLIDE_HOTSPOT_SERVICE_UUID: UUID = UUID.fromString("7e576c69-6465-486f-7473-706f74563100")
         val GLIDE_HOTSPOT_META_UUID: UUID = UUID.fromString("0000fd69-0000-1000-8000-00805f9b34fb")

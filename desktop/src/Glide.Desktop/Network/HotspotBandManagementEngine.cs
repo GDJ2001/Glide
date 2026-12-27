@@ -1,3 +1,4 @@
+using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 
 namespace Glide.Desktop.Network;
@@ -44,9 +45,9 @@ public sealed record BridgeBandOption(
 /// </summary>
 public static class HotspotBandScorer
 {
-    public const int LongRangeDownshiftScoreThreshold = 32;
-    public const int LongRangeRssiThresholdDbm = -84;
-    public const int RequiredConsecutiveDegradedSamples = 3;
+    public const int LongRangeDownshiftScoreThreshold = 24;
+    public const int LongRangeRssiThresholdDbm = -83;
+    public const int RequiredConsecutiveDegradedSamples = 4;
 
     public static HotspotBandScoreResult EvaluateScanCandidate(DiscoveredHotspotNetwork network)
     {
@@ -156,6 +157,31 @@ public static class HotspotBandScorer
         return true;
     }
 
+    public static WifiLinkAssessment AssessLink(
+        HotspotActiveLinkTelemetry? telemetry,
+        WifiCapabilityProfile? adapterCapability = null)
+    {
+        if (telemetry is null)
+        {
+            return new WifiLinkAssessment(
+                WifiGeneration.Unknown,
+                "Wi-Fi",
+                WifiTechnologyAdvisor.FormatCapabilityLabel(adapterCapability),
+                LinkSuitability.Acceptable,
+                "Checking Wi-Fi link",
+                "Connect to a router or start Hotspot Share to inspect your active link speed.",
+                IsPeerTierLimited: false);
+        }
+
+        return WifiTechnologyAdvisor.Assess(
+            band: telemetry.Band,
+            radioType: telemetry.RadioType,
+            rssiDbm: telemetry.RssiDbm,
+            rxRateMbps: telemetry.RxRateMbps,
+            txRateMbps: telemetry.TxRateMbps,
+            adapterCapability: adapterCapability);
+    }
+
     public static bool IsHighFrequencyBand(string? band)
     {
         if (string.IsNullOrWhiteSpace(band)) return false;
@@ -188,7 +214,7 @@ public static class HotspotBandScorer
         }
 
         int cliffPenalty = !isMloOrDualLink && isHighBand && rssiDbm <= LongRangeRssiThresholdDbm
-            ? 16
+            ? 22
             : 0;
 
         double rawScore = (19.0 * Math.Log(1.0 + (estimatedGoodput / 14.0))) + bandBonus - cliffPenalty;
@@ -235,13 +261,19 @@ public static class HotspotBandScorer
             {
                 return 0.90 + (0.10 * Math.Clamp((signalPercent - 70.0) / 30.0, 0.0, 1.0));
             }
+            if (rssiDbm >= -75)
+            {
+                // Keep 5 GHz links at -66..-75 dBm (e.g. -72 dBm) comfortably above downshift
+                // threshold (~65-70/100 on Wi-Fi 6) instead of falsely collapsing to 2.4 GHz.
+                return 0.65 + (0.25 * Math.Clamp((rssiDbm + 75.0) / 10.0, 0.0, 1.0));
+            }
             if (rssiDbm >= -78)
             {
-                return 0.50 + (0.40 * Math.Clamp((signalPercent - 44.0) / 26.0, 0.0, 1.0));
+                return 0.50 + (0.15 * Math.Clamp((rssiDbm + 78.0) / 3.0, 0.0, 1.0));
             }
             if (rssiDbm >= LongRangeRssiThresholdDbm)
             {
-                return 0.18 + (0.32 * Math.Clamp((signalPercent - 32.0) / 12.0, 0.0, 1.0));
+                return 0.18 + (0.32 * Math.Clamp((rssiDbm - LongRangeRssiThresholdDbm) / (double)(-78 - LongRangeRssiThresholdDbm), 0.0, 1.0));
             }
             return 0.04 + (0.14 * Math.Clamp((signalPercent - 10.0) / 22.0, 0.0, 1.0));
         }

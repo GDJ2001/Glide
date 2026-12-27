@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds full self-contained Linux release distributions and installers (.deb, .run, .tar.gz) for Glide.
 .DESCRIPTION
@@ -8,6 +8,7 @@
 
 param(
     [string]$Configuration = "Release",
+    [string]$Version = "1.1.0",
     [string[]]$Runtimes = @("linux-x64")
 )
 
@@ -45,6 +46,8 @@ foreach ($rid in $Runtimes) {
         --self-contained true `
         /p:PublishSingleFile=true `
         /p:IncludeNativeLibrariesForSelfExtract=true `
+        /p:Version=$Version `
+        /p:PublishReadyToRun=true `
         -o $publishDir
 
     if ($LASTEXITCODE -ne 0) {
@@ -62,7 +65,7 @@ foreach ($rid in $Runtimes) {
     tar -czf $tarPath -C $publishDir .
 
     # Build .deb package and .run self-extracting installer with Linux tools.
-    Write-Host "[3/4] Building Debian/Ubuntu package (glide_1.0.0_amd64.deb) and Universal Installer (Glide-Installer-v1.0.0-$rid.run)..." -ForegroundColor Yellow
+    Write-Host "[3/4] Building Debian/Ubuntu package (glide_${Version}_amd64.deb) and Universal Installer (Glide-Installer-v$Version-$rid.run)..." -ForegroundColor Yellow
 
     $linuxPublishDir = Convert-ToLinuxPath $publishDir
     $linuxOutputDir = Convert-ToLinuxPath $OutputDir
@@ -100,7 +103,7 @@ INSTALLED_KB=$(du -sk "$DEB_ROOT/usr" | cut -f1)
 
 cat > "$DEB_ROOT/DEBIAN/control" << EOF
 Package: glide
-Version: 1.0.0
+Version: __VERSION__
 Section: net
 Priority: optional
 Architecture: amd64
@@ -127,14 +130,14 @@ exit 0
 EOF
 chmod 0755 "$DEB_ROOT/DEBIAN/prerm"
 
-dpkg-deb --build --root-owner-group "$DEB_ROOT" "__WSL_OUTPUT_DIR__/glide_1.0.0_amd64.deb"
+dpkg-deb --build --root-owner-group "$DEB_ROOT" "__WSL_OUTPUT_DIR__/glide___VERSION___amd64.deb"
 
 # Build Universal Self-Extracting .run Installer
-RUN_FILE="__WSL_OUTPUT_DIR__/Glide-Installer-v1.0.0-__RID__.run"
+RUN_FILE="__WSL_OUTPUT_DIR__/Glide-Installer-v__VERSION__-__RID__.run"
 cat > "$RUN_FILE" << 'HEADER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-APP_VERSION="1.0.0"
+APP_VERSION="__VERSION__"
 
 if [[ "${1:-}" == "--verify" ]]; then
     echo "Glide Linux Installer v${APP_VERSION} self-verification OK."
@@ -188,6 +191,7 @@ rm -rf "$DEB_ROOT"
         Replace("__WSL_PUBLISH_DIR__", $linuxPublishDir).
         Replace("__WSL_OUTPUT_DIR__", $linuxOutputDir).
         Replace("__WSL_TAR_PATH__", $linuxTarPath).
+        Replace("__VERSION__", $Version).
         Replace("__RID__", $rid)
 
     $tempSh = Join-Path $OutputDir "build-deb-run.sh"
@@ -201,8 +205,8 @@ rm -rf "$DEB_ROOT"
     Remove-Item -Force $tempSh -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $publishDir -ErrorAction SilentlyContinue
 
-    $debItem = Get-Item (Join-Path $OutputDir "glide_1.0.0_amd64.deb")
-    $runItem = Get-Item (Join-Path $OutputDir "Glide-Installer-v1.0.0-$rid.run")
+    $debItem = Get-Item (Join-Path $OutputDir "glide_${Version}_amd64.deb")
+    $runItem = Get-Item (Join-Path $OutputDir "Glide-Installer-v$Version-$rid.run")
     $tarItem = Get-Item $tarPath
     Write-Host "[SUCCESS] Debian Package:      $($debItem.FullName) ($($debItem.Length) bytes)" -ForegroundColor Green
     Write-Host "[SUCCESS] Linux .run Installer: $($runItem.FullName) ($($runItem.Length) bytes)" -ForegroundColor Green

@@ -17,7 +17,7 @@ xcode_version="$(xcodebuild -version)"
   echo "Xcode 26.6 is required for the baseline build." >&2; exit 2;
 }
 commit="$(git -C "$repo" rev-parse HEAD)"
-version="${GLIDE_PACKAGE_VERSION:-1.0.0}"
+version="${GLIDE_PACKAGE_VERSION:-1.1.0}"
 run_id="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$repo/build/distributions/runs/${commit}-${run_id}/apple/ios"
 derived="$repo/build/apple-derived/${commit}-${run_id}"

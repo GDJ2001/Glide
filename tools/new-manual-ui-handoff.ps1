@@ -16,8 +16,8 @@ $sources = @{
     Android = Join-Path $repo 'build/distributions/android'
 }
 $files = @{
-    Linux = @('glide_1.0.0_amd64.deb', 'glide-1.0.0-1.x86_64.rpm', 'glide-1.0.0-linux-x64.tar.gz', 'BUILD-MANIFEST.txt', 'SHA256SUMS-linux-x64.txt')
-    Windows = @('Glide-Setup-1.0.0-win-x64.exe', 'glide-windows-win-x64.zip', 'BUILD-MANIFEST.txt', 'SHA256SUMS-win-x64.txt')
+    Linux = @('glide_1.1.0_amd64.deb', 'glide-1.1.0-1.x86_64.rpm', 'glide-1.1.0-linux-x64.tar.gz', 'BUILD-MANIFEST.txt', 'SHA256SUMS-linux-x64.txt')
+    Windows = @('Glide-Setup-1.1.0-win-x64.exe', 'glide-windows-win-x64.zip', 'BUILD-MANIFEST.txt', 'SHA256SUMS-win-x64.txt')
     Android = @('app-debug.apk', 'app-debug.aab', 'BUILD-MANIFEST.txt', 'SHA256SUMS.txt')
 }
 foreach ($platform in $sources.Keys) {
@@ -64,11 +64,11 @@ Copy this entire folder to any location on the other PC. No original drive lette
 or repository checkout is required. PowerShell 7 is needed only for verification.
 
 1. Run: pwsh -NoProfile -File ./Verify-Copy.ps1
-2. Windows: open Installers/Windows/Glide-Setup-1.0.0-win-x64.exe.
+2. Windows: open Installers/Windows/Glide-Setup-1.1.0-win-x64.exe.
    Updating the copied build folder alone does not update the installed app.
    Uninstall through Windows Installed apps when running the lifecycle case.
-3. Ubuntu 26 VM: copy Installers/Linux/glide_1.0.0_amd64.deb into Downloads.
-   In a terminal in that directory: sudo apt install ./glide_1.0.0_amd64.deb
+3. Ubuntu 26 VM: copy Installers/Linux/glide_1.1.0_amd64.deb into Downloads.
+   In a terminal in that directory: sudo apt install ./glide_1.1.0_amd64.deb
    Open Glide from the Applications menu. Uninstall: sudo apt remove glide.
    Preserve personal receive folders and app state during ordinary upgrades.
 4. Android: copy Installers/Android/app-debug.apk to the phone and open it.

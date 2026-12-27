@@ -93,3 +93,16 @@ Ldev/glide/data/db/GlideDatabase;
 Ldev/glide/data/media/BoundedThumbnailDecoder;
 HSPLdev/glide/data/media/BoundedThumbnailDecoder;->calculateInSampleSize(IIIIJ)I
 Ldev/glide/data/settings/GlideSettingsRepository;
+
+# --- Coalesced Pack Streaming, Pooled LAN Transport & Offline Bridge Hot Paths (v1.1.0) ---
+Ldev/glide/core/pack/GlidePackStreamCodec;
+Ldev/glide/core/pack/BatchPackagePlanner;
+Ldev/glide/core/pairing/GlideHotspotBridgeCodec;
+Ldev/glide/core/ports/FriendlyDeviceNameResolver;
+Ldev/glide/core/transport/lan/TransferBufferPool;
+Ldev/glide/transport/lan/framing/BufferedLanRecordReader;
+Ldev/glide/transport/lan/framing/LanRecordWriter;
+Ldev/glide/transport/lan/framing/LanStreamBridge;
+Ldev/glide/transport/lan/discovery/LanSubnetPresenceBeacon;
+Ldev/glide/transport/lan/network/AndroidWifiBridgeScanner;
+Ldev/glide/app/ui/pairing/PairDeviceScreenKt;

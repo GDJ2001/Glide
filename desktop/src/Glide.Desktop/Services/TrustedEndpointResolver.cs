@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 using Glide.Core.Security;
 using Glide.Transport.Discovery;
@@ -74,9 +75,16 @@ public static class TrustedEndpointResolver
                     continue;
                 }
 
+                string peerFriendly = FriendlyPeerNameFormatter.FormatDisplayName(peer.DisplayName);
+                string discoveredFriendly = FriendlyPeerNameFormatter.FormatDisplayName(discovered.DeviceName);
+                bool sameSavedHost = !string.IsNullOrWhiteSpace(peer.LastKnownHost) &&
+                    string.Equals(discovered.Host, peer.LastKnownHost.Trim(), StringComparison.OrdinalIgnoreCase);
+
                 int nameRank = string.Equals(discovered.DeviceName, peer.DisplayName, StringComparison.Ordinal)
                     ? 0
-                    : string.Equals(discovered.DeviceName, peer.DisplayName, StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(discovered.DeviceName, peer.DisplayName, StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(discoveredFriendly, peerFriendly, StringComparison.OrdinalIgnoreCase) ||
+                      sameSavedHost
                         ? 1
                         : 2;
 

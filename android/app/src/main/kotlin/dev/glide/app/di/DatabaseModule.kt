@@ -162,8 +162,12 @@ object DatabaseModule {
     fun provideSettingsStore(@ApplicationContext context: Context): dev.glide.core.ports.SettingsStore {
         cachedSettingsStore?.let { return it }
         return synchronized(this) {
+            val appContext = context.applicationContext
             cachedSettingsStore ?: dev.glide.data.settings.DataStoreSettingsStore(
-                context.applicationContext.dataStore
+                dataStore = appContext.dataStore,
+                defaultDeviceNameProvider = {
+                    dev.glide.data.settings.AndroidDeviceNameProvider.resolve(appContext)
+                }
             ).also { cachedSettingsStore = it }
         }
     }

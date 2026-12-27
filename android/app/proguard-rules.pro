@@ -90,9 +90,21 @@
 -dontwarn androidx.camera.**
 
 # --------------------------------------------------------------------------------------------------
-# ZXing Core QR Code Engine (LAN-017)
+# ZXing Core QR Code Engine (LAN-017) — QR-only keep rules so R8 strips unused 1D/Aztec/PDF417 codecs
 # --------------------------------------------------------------------------------------------------
--keep class com.google.zxing.** { *; }
+-keep class com.google.zxing.BarcodeFormat { *; }
+-keep class com.google.zxing.BinaryBitmap { *; }
+-keep class com.google.zxing.Binarizer { *; }
+-keep class com.google.zxing.DecodeHintType { *; }
+-keep class com.google.zxing.EncodeHintType { *; }
+-keep class com.google.zxing.LuminanceSource { *; }
+-keep class com.google.zxing.PlanarYUVLuminanceSource { *; }
+-keep class com.google.zxing.RGBLuminanceSource { *; }
+-keep class com.google.zxing.Result { *; }
+-keep class com.google.zxing.ReaderException { *; }
+-keep class com.google.zxing.WriterException { *; }
+-keep class com.google.zxing.common.** { *; }
+-keep class com.google.zxing.qrcode.** { *; }
 -dontwarn com.google.zxing.**
 
 # --------------------------------------------------------------------------------------------------

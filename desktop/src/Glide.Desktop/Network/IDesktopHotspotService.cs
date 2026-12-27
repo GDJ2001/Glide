@@ -1,3 +1,4 @@
+using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 
 namespace Glide.Desktop.Network;
@@ -42,7 +43,8 @@ public sealed record DesktopHotspotJoinResult(
     string? LocalIpAddress = null,
     string? BridgeInterfaceId = null,
     string? GatewayIpAddress = null,
-    DirectBridgeFailure? Failure = null);
+    DirectBridgeFailure? Failure = null,
+    bool RequiresPasswordRetry = false);
 
 public interface IBridgeNetworkEvents
 {
@@ -80,6 +82,7 @@ public interface IDesktopHotspotService : IDisposable
         JoinHotspotAsync(ssid, passphrase, security, cancellationToken);
     Task<HotspotActiveLinkTelemetry?> GetActiveLinkTelemetryAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult<HotspotActiveLinkTelemetry?>(null);
+    WifiCapabilityProfile? GetLocalWifiCapability() => null;
     Task<bool> IsSixGigahertzSupportedAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(false);
     Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default) =>

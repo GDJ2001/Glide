@@ -866,10 +866,10 @@ class AndroidTransferDiagnosticsObserver(
     }.getOrNull()
 
     private fun queryAppVersion(): String = runCatching {
-        val ctx = context ?: return "1.0.0"
+        val ctx = context ?: return "1.1.0"
         val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-        info.versionName ?: "1.0.0"
-    }.getOrDefault("1.0.0")
+        info.versionName ?: "1.1.0"
+    }.getOrDefault("1.1.0")
 
     private fun queryPlatformAndHardware(): Triple<R3PlatformInfo, R3HardwareInfo, R3RuntimeInfo> {
         val fingerprint: String = (Build.FINGERPRINT as String?).orEmpty()

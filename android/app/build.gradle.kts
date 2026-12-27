@@ -11,6 +11,7 @@ plugins {
 android {
     namespace = "dev.glide.app"
     compileSdk = 37
+    compileSdkMinor = 2
 
     val customApplicationId = providers.environmentVariable("GLIDE_APPLICATION_ID")
         .orElse(providers.gradleProperty("glide.applicationId"))
@@ -19,11 +20,11 @@ android {
     val customVersionCode = providers.environmentVariable("GLIDE_VERSION_CODE")
         .orElse(providers.gradleProperty("glide.versionCode"))
         .map { it.toInt() }
-        .getOrElse(2)
+        .getOrElse(13)
 
     val customVersionName = providers.environmentVariable("GLIDE_VERSION_NAME")
         .orElse(providers.gradleProperty("glide.versionName"))
-        .getOrElse("1.0.0")
+        .getOrElse("1.1.0")
 
     val releaseKeystorePath = providers.environmentVariable("GLIDE_RELEASE_KEYSTORE_PATH")
         .orElse(providers.gradleProperty("glide.release.keystorePath"))
@@ -187,6 +188,7 @@ dependencies {
     // DI Hilt
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
+    ksp(libs.kotlin.metadata.jvm)
 
     // Baseline Profiles & ProfileInstaller
     implementation(libs.androidx.profileinstaller)
@@ -202,4 +204,12 @@ dependencies {
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.test.uiautomator)
+}
+
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "org.jetbrains.kotlin" && requested.name == "kotlin-metadata-jvm") {
+            useVersion(libs.versions.kotlin.get())
+        }
+    }
 }

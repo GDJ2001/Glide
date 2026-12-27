@@ -118,7 +118,7 @@ public struct MacSettingsView: View {
                     HStack {
                         Text("Version:")
                             .frame(width: 140, alignment: .leading)
-                        Text("1.0.0")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0")
                             .foregroundColor(.secondary)
                     }
 

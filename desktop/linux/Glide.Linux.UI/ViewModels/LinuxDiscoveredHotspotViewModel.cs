@@ -1,3 +1,4 @@
+using Glide.Core.Discovery;
 using Glide.Desktop.Network;
 
 namespace Glide.Linux.UI.ViewModels;
@@ -15,15 +16,29 @@ public sealed class LinuxDiscoveredHotspotViewModel : ViewModelBase
     public bool RequiresPassphrase => Network.RequiresPassphrase;
     public string StatusTag => Network.IsConnected ? "Connected" : Network.HasSavedProfile ? "Saved" : string.Empty;
     public bool HasStatusTag => !string.IsNullOrEmpty(StatusTag);
-    public string ActionText => Network.IsConnected ? "Scan devices" : Network.IsDirectBridge ? "Bridge" : "Connect";
+    public string ActionText => Network.IsConnected ? "Scan devices" : Network.IsDirectBridge ? "Auto-connect" : "Connect";
 
     public string DetailsText { get; }
+    public string GenerationLabel { get; }
+    public string SuitabilityBadge { get; }
+    public string SuitabilityGuidance { get; }
+    public bool HasSuitabilityBadge => !string.IsNullOrWhiteSpace(SuitabilityBadge);
 
-    public LinuxDiscoveredHotspotViewModel(DiscoveredHotspotNetwork network)
+    public LinuxDiscoveredHotspotViewModel(DiscoveredHotspotNetwork network, bool hasStrong5GhzAlternative = false)
     {
         Network = network ?? throw new ArgumentNullException(nameof(network));
-        var parts = new List<string>(3) { $"{network.SignalPercent}%" };
+        WifiLinkAssessment assessment = WifiTechnologyAdvisor.AssessCandidate(
+            band: network.Band,
+            radioType: network.RadioType,
+            signalPercent: network.SignalPercent,
+            hasStrong5GhzAlternative: hasStrong5GhzAlternative && !WifiTechnologyAdvisor.IsHighFrequencyBand(network.Band));
+        GenerationLabel = WifiTechnologyAdvisor.FormatShortGenerationLabel(assessment.ActiveGeneration);
+        SuitabilityBadge = assessment.SuitabilityBadge;
+        SuitabilityGuidance = assessment.SuitabilityGuidance;
+
+        var parts = new List<string>(4) { $"{network.SignalPercent}%" };
         if (!string.IsNullOrWhiteSpace(network.Band)) parts.Add(network.Band);
+        if (!string.IsNullOrWhiteSpace(GenerationLabel)) parts.Add(GenerationLabel);
         parts.Add(network.SecurityLabel);
         DetailsText = string.Join(" · ", parts);
     }

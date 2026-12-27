@@ -3,6 +3,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Xml.Linq;
 using Glide.Desktop.Network;
 
 namespace Glide.Windows.UI.Services;
@@ -96,7 +97,33 @@ public static class WindowsWlanProfileManager
         ref WlanConnectionParameters pConnectionParameters,
         IntPtr pReserved);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WlanProfileInfo
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string ProfileName;
+
+        public uint Flags;
+    }
+
+    [DllImport("wlanapi.dll", SetLastError = false)]
+    private static extern uint WlanGetProfileList(
+        IntPtr hClientHandle,
+        ref Guid pInterfaceGuid,
+        IntPtr pReserved,
+        out IntPtr ppProfileList);
+
     [DllImport("wlanapi.dll", SetLastError = false, CharSet = CharSet.Unicode)]
+    private static extern uint WlanGetProfile(
+        IntPtr hClientHandle,
+        ref Guid pInterfaceGuid,
+        string strProfileName,
+        IntPtr pReserved,
+        out IntPtr pstrProfileXml,
+        ref uint pdwFlags,
+        out uint pdwGrantedAccess);
+
+    [DllImport("wlanapi.dll", SetLastError = false)]
     private static extern uint WlanDeleteProfile(
         IntPtr hClientHandle,
         ref Guid pInterfaceGuid,
@@ -349,6 +376,260 @@ public static class WindowsWlanProfileManager
             {
                 try { _ = WlanCloseHandle(clientHandle, IntPtr.Zero); } catch { }
             }
+        }
+    }
+
+    public static HashSet<string> ListSavedProfileSsids(Guid? adapterId = null)
+    {
+        var ssids = new HashSet<string>(StringComparer.Ordinal);
+        if (!OperatingSystem.IsWindows()) return ssids;
+
+        IntPtr clientHandle = IntPtr.Zero;
+        IntPtr interfaceListPtr = IntPtr.Zero;
+        try
+        {
+            if (WlanOpenHandle(WlanApiClientVersion, IntPtr.Zero, out _, out clientHandle) != 0 ||
+                clientHandle == IntPtr.Zero)
+            {
+                return ssids;
+            }
+
+            if (WlanEnumInterfaces(clientHandle, IntPtr.Zero, out interfaceListPtr) != 0 ||
+                interfaceListPtr == IntPtr.Zero)
+            {
+                return ssids;
+            }
+
+            int count = Marshal.ReadInt32(interfaceListPtr, 0);
+            int entrySize = Marshal.SizeOf<WlanInterfaceInfo>();
+            IntPtr currentPtr = IntPtr.Add(interfaceListPtr, 8);
+
+            for (int i = 0; i < count; i++)
+            {
+                WlanInterfaceInfo info = Marshal.PtrToStructure<WlanInterfaceInfo>(currentPtr);
+                currentPtr = IntPtr.Add(currentPtr, entrySize);
+                if (adapterId.HasValue && info.InterfaceGuid != adapterId.Value) continue;
+
+                Guid ifaceGuid = info.InterfaceGuid;
+                foreach (var entry in EnumerateProfilesForInterface(clientHandle, ref ifaceGuid))
+                {
+                    if (!string.IsNullOrWhiteSpace(entry.Ssid))
+                    {
+                        ssids.Add(entry.Ssid);
+                    }
+                    if (!string.IsNullOrWhiteSpace(entry.ProfileName))
+                    {
+                        ssids.Add(entry.ProfileName);
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (interfaceListPtr != IntPtr.Zero)
+            {
+                try { WlanFreeMemory(interfaceListPtr); } catch { }
+            }
+            if (clientHandle != IntPtr.Zero)
+            {
+                try { _ = WlanCloseHandle(clientHandle, IntPtr.Zero); } catch { }
+            }
+        }
+        return ssids;
+    }
+
+    public static (bool Succeeded, string Message, Guid? InterfaceGuid) TryConnectSavedProfileForSsid(
+        string ssid,
+        Guid? preferredAdapterId = null)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(ssid))
+        {
+            return (false, "No saved profile available.", null);
+        }
+
+        IntPtr clientHandle = IntPtr.Zero;
+        IntPtr interfaceListPtr = IntPtr.Zero;
+        try
+        {
+            if (WlanOpenHandle(WlanApiClientVersion, IntPtr.Zero, out _, out clientHandle) != 0 ||
+                clientHandle == IntPtr.Zero)
+            {
+                return (false, "Could not open Windows WLAN handle.", null);
+            }
+
+            if (WlanEnumInterfaces(clientHandle, IntPtr.Zero, out interfaceListPtr) != 0 ||
+                interfaceListPtr == IntPtr.Zero)
+            {
+                return (false, "Could not enumerate Wi-Fi adapters.", null);
+            }
+
+            int count = Marshal.ReadInt32(interfaceListPtr, 0);
+            int entrySize = Marshal.SizeOf<WlanInterfaceInfo>();
+            IntPtr currentPtr = IntPtr.Add(interfaceListPtr, 8);
+
+            for (int i = 0; i < count; i++)
+            {
+                WlanInterfaceInfo info = Marshal.PtrToStructure<WlanInterfaceInfo>(currentPtr);
+                currentPtr = IntPtr.Add(currentPtr, entrySize);
+                if (preferredAdapterId.HasValue && info.InterfaceGuid != preferredAdapterId.Value) continue;
+
+                Guid ifaceGuid = info.InterfaceGuid;
+                var matches = EnumerateProfilesForInterface(clientHandle, ref ifaceGuid)
+                    .Where(p => string.Equals(p.Ssid, ssid, StringComparison.Ordinal) ||
+                                string.Equals(p.ProfileName, ssid, StringComparison.Ordinal))
+                    .ToList();
+
+                foreach (var match in matches)
+                {
+                    var parms = new WlanConnectionParameters
+                    {
+                        ConnectionMode = WlanConnectionModeProfile,
+                        Profile = match.ProfileName,
+                        Dot11SsidPtr = IntPtr.Zero,
+                        DesiredBssidListPtr = IntPtr.Zero,
+                        Dot11BssType = Dot11BssTypeAny,
+                        Flags = 0
+                    };
+                    uint rc = WlanConnect(clientHandle, ref ifaceGuid, ref parms, IntPtr.Zero);
+                    if (rc == 0)
+                    {
+                        return (true, $"Connecting to saved hotspot '{ssid}'...", ifaceGuid);
+                    }
+                }
+            }
+
+            return (false, $"No saved Wi-Fi profile matched '{ssid}'.", null);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+        finally
+        {
+            if (interfaceListPtr != IntPtr.Zero)
+            {
+                try { WlanFreeMemory(interfaceListPtr); } catch { }
+            }
+            if (clientHandle != IntPtr.Zero)
+            {
+                try { _ = WlanCloseHandle(clientHandle, IntPtr.Zero); } catch { }
+            }
+        }
+    }
+
+    public static string? ResolveFriendlyInterfaceName(string? interfaceNameOrGuid)
+    {
+        if (string.IsNullOrWhiteSpace(interfaceNameOrGuid)) return null;
+        if (!Guid.TryParse(interfaceNameOrGuid.Trim(), out Guid parsed))
+        {
+            return interfaceNameOrGuid.Trim();
+        }
+        return ResolveFriendlyInterfaceName(parsed);
+    }
+
+    public static string? ResolveFriendlyInterfaceName(Guid? adapterId)
+    {
+        if (!adapterId.HasValue || adapterId.Value == Guid.Empty) return null;
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (Guid.TryParse(ni.Id, out Guid niId) && niId == adapterId.Value)
+                {
+                    return string.IsNullOrWhiteSpace(ni.Name) ? null : ni.Name;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static List<(string ProfileName, string? Ssid)> EnumerateProfilesForInterface(
+        IntPtr clientHandle,
+        ref Guid ifaceGuid)
+    {
+        var results = new List<(string ProfileName, string? Ssid)>();
+        IntPtr profileListPtr = IntPtr.Zero;
+        try
+        {
+            if (WlanGetProfileList(clientHandle, ref ifaceGuid, IntPtr.Zero, out profileListPtr) != 0 ||
+                profileListPtr == IntPtr.Zero)
+            {
+                return results;
+            }
+
+            int count = Marshal.ReadInt32(profileListPtr, 0);
+            int entrySize = Marshal.SizeOf<WlanProfileInfo>();
+            IntPtr cur = IntPtr.Add(profileListPtr, 8);
+            for (int i = 0; i < count; i++)
+            {
+                WlanProfileInfo p = Marshal.PtrToStructure<WlanProfileInfo>(cur);
+                cur = IntPtr.Add(cur, entrySize);
+                string profileName = p.ProfileName?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(profileName)) continue;
+
+                string? ssid = null;
+                IntPtr xmlPtr = IntPtr.Zero;
+                try
+                {
+                    uint flags = 0;
+                    uint rc = WlanGetProfile(clientHandle, ref ifaceGuid, profileName, IntPtr.Zero, out xmlPtr, ref flags, out _);
+                    if (rc == 0 && xmlPtr != IntPtr.Zero)
+                    {
+                        string? xml = Marshal.PtrToStringUni(xmlPtr);
+                        ssid = ExtractSsidFromProfileXml(xml);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (xmlPtr != IntPtr.Zero)
+                    {
+                        try { WlanFreeMemory(xmlPtr); } catch { }
+                    }
+                }
+
+                results.Add((profileName, ssid));
+            }
+        }
+        catch { }
+        finally
+        {
+            if (profileListPtr != IntPtr.Zero)
+            {
+                try { WlanFreeMemory(profileListPtr); } catch { }
+            }
+        }
+        return results;
+    }
+
+    private static string? ExtractSsidFromProfileXml(string? xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml)) return null;
+        try
+        {
+            XDocument doc = XDocument.Parse(xml);
+            XNamespace ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+            XElement? ssidEl = doc.Root?.Element(ns + "SSIDConfig")?.Element(ns + "SSID");
+            if (ssidEl == null) return null;
+
+            string? hex = ssidEl.Element(ns + "hex")?.Value?.Trim();
+            if (!string.IsNullOrEmpty(hex) && hex.Length % 2 == 0)
+            {
+                try
+                {
+                    return Encoding.UTF8.GetString(Convert.FromHexString(hex));
+                }
+                catch { }
+            }
+
+            string? name = ssidEl.Element(ns + "name")?.Value;
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+        catch
+        {
+            return null;
         }
     }
 

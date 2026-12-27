@@ -90,7 +90,7 @@ public sealed class DirectBridgeTests
         Assert.True(ranked[0].IsDirectBridge);
         Assert.False(ranked[0].RequiresPassphrase);
         Assert.Equal("LAPTOP-HOST", ranked[0].DisplayLabel);
-        Assert.Equal("Instant Bridge", ranked[0].BadgeText);
+        Assert.Equal("Hotspot Share · Auto-connect", ranked[0].BadgeText);
     }
 
     [Fact]

@@ -60,31 +60,6 @@
         </StackPanel>
       </Border>
 
-      <Border Classes="card" Padding="16,14" AutomationProperties.Name="Direct bridge status shortcut">
-        <Grid>
-          <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding !IsDirectBridgeActive}">
-            <TextBlock Grid.Column="0" Text="Sharing between laptops without a router?"
-                       Classes="secondary" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
-            <Button x:Name="ReceiveDirectBridgeShortcutButton" Grid.Column="1" Content="Direct bridge"
-                    Command="{Binding OpenDirectBridgeCommand}" Classes="secondary"
-                    MinHeight="34" Padding="12,6" VerticalAlignment="Center"
-                    AutomationProperties.Name="Open Direct bridge on Pair devices" />
-          </Grid>
-          <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsDirectBridgeActive}">
-            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
-              <TextBlock Text="{Binding DirectBridgeConnectedTitle}" FontWeight="SemiBold" TextWrapping="Wrap" />
-              <TextBlock Text="{Binding DirectBridgeConnectedMetaText}" Classes="muted" TextWrapping="Wrap" />
-            </StackPanel>
-            <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-              <Button Content="Manage" Command="{Binding OpenDirectBridgeCommand}"
-                      Classes="secondary" MinHeight="34" Padding="12,6" Margin="0,0,8,0" />
-              <Button Content="Disconnect" Command="{Binding DisconnectDirectBridgeCommand}"
-                      Classes="secondary" MinHeight="34" Padding="12,6" />
-            </WrapPanel>
-          </Grid>
-        </Grid>
-      </Border>
-
     </StackPanel>
   </ScrollViewer>
 

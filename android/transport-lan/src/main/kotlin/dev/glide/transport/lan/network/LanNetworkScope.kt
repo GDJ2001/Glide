@@ -287,7 +287,7 @@ open class LanNetworkScope(
      * state WITHOUT incrementing [currentGeneration], dropping [network], or closing open sockets.
      */
     @Synchronized
-    fun refreshExtraLocalInterfaces(): LanNetworkState {
+    open fun refreshExtraLocalInterfaces(): LanNetworkState {
         val current = _networkState.value
         if (current is LanNetworkState.Closed) return current
         val (localAddrs, localSubnets) = collectLocalInterfaceSubnets()

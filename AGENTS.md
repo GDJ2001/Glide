@@ -10,7 +10,7 @@ Glide is an offline, peer-to-peer, zero-cloud file transfer system for secure lo
 
 ### Platform Modules & Boundaries
 
-- **Android (`android/`)**: Single-Activity Jetpack Compose application built with Kotlin 2.4.20, AGP 9.4.1, compileSdk 37, and target bytecode Java 17/21+.
+- **Android (`android/`)**: Single-Activity Jetpack Compose application built with Kotlin 2.5.0, AGP 9.5.3, compileSdk 37, and target bytecode Java 17/21+.
   - `:app` (`android/app`): UI, ViewModels, navigation (Navigation 3), Hilt DI composition, Foreground Service (`TransferService`), and `TransferRuntime`.
   - `:transfer-core` (`android/core`): **Pure Kotlin JVM library**. Strictly zero Android/GMS/Compose/Room dependencies. Owns domain models, protocol codec, state reducer, and abstract ports.
   - `:transport-nearby` (`android/transport-nearby`): Google Play Services Nearby Connections adapter. Forbidden from importing UI or database layers.

@@ -44,9 +44,11 @@ public static class WindowsFirewallReadiness
         IReadOnlyList<FirewallRuleSnapshot> rules,
         string executablePath,
         bool isPackagedApp,
-        bool requireDhcpServerPort = false)
+        bool requireDhcpServerPort = false,
+        int? activeTcpPort = null)
     {
         string normalizedExe = NormalizePath(executablePath);
+        int targetTcpPort = activeTcpPort is > 0 and <= 65535 ? activeTcpPort.Value : LanDiscoveryConstants.DefaultPort;
         int tcpProfilesCovered = 0;
         int udpBeaconProfilesCovered = 0;
         int udpDhcpProfilesCovered = 0;
@@ -60,6 +62,7 @@ public static class WindowsFirewallReadiness
 
             int profileBits = rule.Profiles == int.MaxValue ? RequiredProfileMask : rule.Profiles;
             bool coversTcp = rule.Protocol is NetFwIpProtocolTcp or NetFwIpProtocolAny &&
+                             PortListCovers(rule.LocalPorts, targetTcpPort) &&
                              PortListCovers(rule.LocalPorts, LanDiscoveryConstants.DefaultPort);
             bool coversUdpBeacon = rule.Protocol is NetFwIpProtocolUdp or NetFwIpProtocolAny &&
                                    PortListCovers(rule.LocalPorts, LanSubnetPresenceBeacon.DefaultBeaconPort);
@@ -89,19 +92,21 @@ public static class WindowsFirewallReadiness
                 IsTransferPortCovered: true,
                 CanRepairInApp: !isPackagedApp,
                 RepairCommandHint: null,
-                Detail: "Windows Firewall allows Glide Direct Bridge on Private and Public networks.",
+                Detail: "Windows Firewall allows Hotspot Share on Private and Public networks.",
                 IsDhcpPortCovered: dhcpPrivateAndPublic);
         }
 
         var missing = new List<string>();
         if (!udpPrivateAndPublic) missing.Add($"UDP {LanSubnetPresenceBeacon.DefaultBeaconPort} (discovery)");
-        if (!tcpPrivateAndPublic) missing.Add($"TCP {LanDiscoveryConstants.DefaultPort} (transfer)");
-        if (requireDhcpServerPort && !dhcpPrivateAndPublic) missing.Add($"UDP {DhcpServerPort} (bridge DHCP)");
+        if (!tcpPrivateAndPublic) missing.Add(targetTcpPort == LanDiscoveryConstants.DefaultPort
+            ? $"TCP {LanDiscoveryConstants.DefaultPort} (transfer)"
+            : $"TCP {LanDiscoveryConstants.DefaultPort}/{targetTcpPort} (transfer)");
+        if (requireDhcpServerPort && !dhcpPrivateAndPublic) missing.Add($"UDP {DhcpServerPort} (Hotspot Share DHCP)");
         if (!publicCovered) missing.Add("Public network profile");
 
         string detail = isPackagedApp
-            ? $"Windows Firewall is missing {string.Join(", ", missing)} for this packaged app. Update Glide from the Microsoft Store or run Repair firewall."
-            : $"Windows Firewall is missing inbound allow rules for {string.Join(", ", missing)}. Click 'Repair firewall' to add the required rules.";
+            ? $"Windows Firewall is missing {string.Join(", ", missing)} for this packaged app. Update Glide from the Microsoft Store or click Allow Hotspot Share in Windows Firewall."
+            : $"Windows Firewall is missing inbound allow rules for {string.Join(", ", missing)}. Click 'Allow Hotspot Share in Windows Firewall' to enable two-way transfers.";
 
         return new BridgeFirewallStatus(
             IsReady: false,
@@ -109,12 +114,12 @@ public static class WindowsFirewallReadiness
             IsBeaconPortCovered: udpPrivateAndPublic,
             IsTransferPortCovered: tcpPrivateAndPublic,
             CanRepairInApp: true,
-            RepairCommandHint: BuildNetshRepairCommand(executablePath),
+            RepairCommandHint: BuildNetshRepairCommand(executablePath, targetTcpPort),
             Detail: detail,
             IsDhcpPortCovered: dhcpPrivateAndPublic);
     }
 
-    public static BridgeFirewallStatus CheckCurrent(bool requireDhcpServerPort = false)
+    public static BridgeFirewallStatus CheckCurrent(bool requireDhcpServerPort = false, int? activeTcpPort = null)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -131,7 +136,7 @@ public static class WindowsFirewallReadiness
         try
         {
             List<FirewallRuleSnapshot> rules = ReadLiveFirewallRules();
-            return EvaluateRules(rules, exePath, isPackaged, requireDhcpServerPort);
+            return EvaluateRules(rules, exePath, isPackaged, requireDhcpServerPort, activeTcpPort);
         }
         catch (Exception ex)
         {
@@ -142,21 +147,27 @@ public static class WindowsFirewallReadiness
                 IsBeaconPortCovered: true,
                 IsTransferPortCovered: true,
                 CanRepairInApp: true,
-                RepairCommandHint: BuildNetshRepairCommand(exePath),
+                RepairCommandHint: BuildNetshRepairCommand(exePath, activeTcpPort),
                 Detail: $"Could not inspect Windows Firewall rules ({ex.Message}).",
                 IsDhcpPortCovered: true);
         }
     }
 
-    public static string BuildNetshRepairCommand(string executablePath)
+    public static string BuildNetshRepairCommand(string executablePath, int? activeTcpPort = null)
     {
         string safeExe = executablePath.Replace("\"", string.Empty, StringComparison.Ordinal);
+        string tcpLocalPorts = activeTcpPort is > 0 and <= 65535 && activeTcpPort.Value != LanDiscoveryConstants.DefaultPort
+            ? $"{LanDiscoveryConstants.DefaultPort},{activeTcpPort.Value}"
+            : $"{LanDiscoveryConstants.DefaultPort}";
+        // Omit remoteip=localsubnet on the program-scoped TCP rule so Windows ICS (192.168.137.1)
+        // virtual adapter timing never silently drops inbound client-to-host TCP packets.
+        // Glide still enforces strict TLS 1.3 + SPKI/identity + on-link LanAddressValidator checks in-process.
         return
             $"netsh advfirewall firewall delete rule name=\"{RuleTcpName}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleUdpBeaconName}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleUdpMdnsName}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleUdpDhcpName}\" & " +
-            $"netsh advfirewall firewall add rule name=\"{RuleTcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=TCP localport={LanDiscoveryConstants.DefaultPort} remoteip=localsubnet profile=private,public & " +
+            $"netsh advfirewall firewall add rule name=\"{RuleTcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=TCP localport={tcpLocalPorts} profile=private,public & " +
             $"netsh advfirewall firewall add rule name=\"{RuleUdpBeaconName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport={LanSubnetPresenceBeacon.DefaultBeaconPort} remoteip=localsubnet profile=private,public & " +
             $"netsh advfirewall firewall add rule name=\"{RuleUdpMdnsName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport=5353 remoteip=localsubnet profile=private,public & " +
             $"netsh advfirewall firewall add rule name=\"{RuleUdpDhcpName}\" dir=in action=allow program=\"{safeExe}\" protocol=UDP localport={DhcpServerPort} remoteport={HotspotDhcpResponder.DefaultClientPort} profile=private,public";
@@ -164,7 +175,8 @@ public static class WindowsFirewallReadiness
 
     public static async Task<(bool Succeeded, string Message)> RepairAsync(
         string? executablePath = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? activeTcpPort = null)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -179,7 +191,7 @@ public static class WindowsFirewallReadiness
             return (false, "Could not locate Glide.exe to create firewall rules.");
         }
 
-        string cmdBody = BuildNetshRepairCommand(exe);
+        string cmdBody = BuildNetshRepairCommand(exe, activeTcpPort);
         try
         {
             var psi = new ProcessStartInfo
@@ -200,7 +212,7 @@ public static class WindowsFirewallReadiness
             await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             if (proc.ExitCode == 0)
             {
-                return (true, "Windows Firewall rules updated for Direct Bridge (LocalSubnet only).");
+                return (true, "Windows Firewall rules updated for Hotspot Share.");
             }
             return (false, $"Firewall repair exited with code {proc.ExitCode}.");
         }

@@ -70,6 +70,28 @@ public enum LanRecordCodec {
 
     /// Encodes a typed `LanRecord` into its on-wire 5-byte header + payload data frame.
     public static func encode(_ record: LanRecord) throws -> Data {
+        if case .data(let bulkRef, let chunk) = record {
+            // Fast path: write header + 16-byte UUID + payload into a single allocation.
+            guard !chunk.isEmpty, chunk.count <= LanRecordKind.data.maxPayloadSize - 16 else {
+                let (actual, overflow) = chunk.count.addingReportingOverflow(16)
+                throw LanRecordError.payloadOutOfBounds(
+                    kind: .data, actual: overflow ? Int.max : actual,
+                    min: LanRecordKind.data.minPayloadSize, max: LanRecordKind.data.maxPayloadSize)
+            }
+            let payloadCount = 16 + chunk.count
+            var frame = Data(count: headerSize + payloadCount)
+            frame[0] = LanRecordKind.data.rawValue
+            var beLength = UInt32(payloadCount).bigEndian
+            withUnsafeBytes(of: &beLength) { lengthPtr in
+                frame.replaceSubrange(1..<5, with: lengthPtr)
+            }
+            withUnsafeBytes(of: bulkRef.uuid) { uuidPtr in
+                frame.replaceSubrange(5..<21, with: uuidPtr)
+            }
+            frame.replaceSubrange(21..<(21 + chunk.count), with: chunk)
+            return frame
+        }
+
         let payload: Data
         switch record {
         case .bootstrap(let jsonBytes):
@@ -78,20 +100,8 @@ public enum LanRecordCodec {
             payload = jsonBytes
         case .control(let data):
             payload = data
-        case .data(let bulkRef, let chunk):
-            // Validate before adding the UUID prefix or allocating a second buffer.
-            guard !chunk.isEmpty, chunk.count <= LanRecordKind.data.maxPayloadSize - 16 else {
-                let (actual, overflow) = chunk.count.addingReportingOverflow(16)
-                throw LanRecordError.payloadOutOfBounds(
-                    kind: .data, actual: overflow ? Int.max : actual,
-                    min: LanRecordKind.data.minPayloadSize, max: LanRecordKind.data.maxPayloadSize)
-            }
-            var data = Data(count: 16 + chunk.count)
-            withUnsafeBytes(of: bulkRef.uuid) { uuidPtr in
-                data.replaceSubrange(0..<16, with: uuidPtr)
-            }
-            data.replaceSubrange(16..<(16 + chunk.count), with: chunk)
-            payload = data
+        case .data:
+            fatalError("DATA record handled by single-allocation fast path")
         case .streamEnd(let bulkRef, let actualBytes):
             var data = Data(count: 24)
             withUnsafeBytes(of: bulkRef.uuid) { uuidPtr in
@@ -124,19 +134,60 @@ public enum LanRecordCodec {
         return frame
     }
 
+    /// Decodes a validated record payload directly without reconstructing the 5-byte header frame.
+    public static func decode(kind: LanRecordKind, payload: Data) throws -> LanRecord {
+        let length = payload.count
+        guard length <= maxRecordPayloadSize else {
+            throw LanRecordError.payloadExceedsMaxCeiling(actual: length, max: maxRecordPayloadSize)
+        }
+        guard length >= kind.minPayloadSize && length <= kind.maxPayloadSize else {
+            throw LanRecordError.payloadOutOfBounds(
+                kind: kind,
+                actual: length,
+                min: kind.minPayloadSize,
+                max: kind.maxPayloadSize
+            )
+        }
+
+        let start = payload.startIndex
+        switch kind {
+        case .bootstrap:
+            return .bootstrap(jsonBytes: Data(payload))
+        case .bootstrapResult:
+            return .bootstrapResult(jsonBytes: Data(payload))
+        case .control:
+            return .control(payload: Data(payload))
+        case .data:
+            guard length >= 17 else { throw LanRecordError.invalidUuidLength }
+            let uuidEnd = payload.index(start, offsetBy: 16)
+            let uuid = readUuid(from: payload, range: start..<uuidEnd)
+            let chunk = Data(payload[uuidEnd..<payload.endIndex])
+            return .data(bulkRef: uuid, chunk: chunk)
+        case .streamEnd:
+            guard length == 24 else { throw LanRecordError.invalidStreamEndLength }
+            let uuidEnd = payload.index(start, offsetBy: 16)
+            let uuid = readUuid(from: payload, range: start..<uuidEnd)
+            let actualBytes = payload[uuidEnd..<payload.endIndex].reduce(UInt64(0)) {
+                ($0 << 8) | UInt64($1)
+            }
+            return .streamEnd(bulkRef: uuid, actualBytes: actualBytes)
+        }
+    }
+
     /// Decodes an on-wire frame into a typed `LanRecord`.
     public static func decode(_ frame: Data) throws -> LanRecord {
-        let frame = Data(frame)
         guard frame.count >= headerSize else {
             throw LanRecordError.headerTooShort
         }
 
-        let kindByte = frame[0]
+        let start = frame.startIndex
+        let kindByte = frame[start]
         guard let kind = LanRecordKind(rawValue: kindByte) else {
             throw LanRecordError.unknownRecordKind(kindByte)
         }
 
-        let payloadLength = frame.dropFirst().prefix(4).reduce(UInt32(0)) {
+        let headerEnd = frame.index(start, offsetBy: headerSize)
+        let payloadLength = frame[frame.index(after: start)..<headerEnd].reduce(UInt32(0)) {
             ($0 << 8) | UInt32($1)
         }
 
@@ -161,39 +212,17 @@ public enum LanRecordCodec {
             throw LanRecordError.trailingPayload(expected: headerSize + length, actual: frame.count)
         }
 
-        let payload = frame.subdata(in: headerSize..<(headerSize + length))
+        let payload = frame[headerEnd..<frame.endIndex]
+        return try decode(kind: kind, payload: payload)
+    }
 
-        switch kind {
-        case .bootstrap:
-            return .bootstrap(jsonBytes: payload)
-        case .bootstrapResult:
-            return .bootstrapResult(jsonBytes: payload)
-        case .control:
-            return .control(payload: payload)
-        case .data:
-            guard payload.count >= 17 else { throw LanRecordError.invalidUuidLength }
-            let uuidBytes = Array(payload.prefix(16))
-            let uuid = UUID(uuid: (
-                uuidBytes[0], uuidBytes[1], uuidBytes[2], uuidBytes[3],
-                uuidBytes[4], uuidBytes[5], uuidBytes[6], uuidBytes[7],
-                uuidBytes[8], uuidBytes[9], uuidBytes[10], uuidBytes[11],
-                uuidBytes[12], uuidBytes[13], uuidBytes[14], uuidBytes[15]
-            ))
-            let chunk = payload.subdata(in: 16..<payload.count)
-            return .data(bulkRef: uuid, chunk: chunk)
-        case .streamEnd:
-            guard payload.count == 24 else { throw LanRecordError.invalidStreamEndLength }
-            let uuidBytes = Array(payload.prefix(16))
-            let uuid = UUID(uuid: (
-                uuidBytes[0], uuidBytes[1], uuidBytes[2], uuidBytes[3],
-                uuidBytes[4], uuidBytes[5], uuidBytes[6], uuidBytes[7],
-                uuidBytes[8], uuidBytes[9], uuidBytes[10], uuidBytes[11],
-                uuidBytes[12], uuidBytes[13], uuidBytes[14], uuidBytes[15]
-            ))
-            let actualBytes = payload.suffix(8).reduce(UInt64(0)) {
-                ($0 << 8) | UInt64($1)
-            }
-            return .streamEnd(bulkRef: uuid, actualBytes: actualBytes)
-        }
+    private static func readUuid(from data: Data, range: Range<Data.Index>) -> UUID {
+        let s = range.lowerBound
+        return UUID(uuid: (
+            data[s], data[data.index(s, offsetBy: 1)], data[data.index(s, offsetBy: 2)], data[data.index(s, offsetBy: 3)],
+            data[data.index(s, offsetBy: 4)], data[data.index(s, offsetBy: 5)], data[data.index(s, offsetBy: 6)], data[data.index(s, offsetBy: 7)],
+            data[data.index(s, offsetBy: 8)], data[data.index(s, offsetBy: 9)], data[data.index(s, offsetBy: 10)], data[data.index(s, offsetBy: 11)],
+            data[data.index(s, offsetBy: 12)], data[data.index(s, offsetBy: 13)], data[data.index(s, offsetBy: 14)], data[data.index(s, offsetBy: 15)]
+        ))
     }
 }

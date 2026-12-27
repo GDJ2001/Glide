@@ -93,6 +93,7 @@ object GlidePackStreamCodec {
 
         val entryHeader = ByteArray(ENTRY_HEADER_BYTES)
         val entryTrailer = ByteArray(ENTRY_TRAILER_BYTES)
+        val itemHasher = MessageDigest.getInstance("SHA-256")
 
         for ((idx, item) in items.withIndex()) {
             val uuid = UUID.fromString(item.id.value)
@@ -102,7 +103,7 @@ object GlidePackStreamCodec {
             writeLongBe(entryHeader, 20, item.sizeBytes)
             emit(entryHeader)
 
-            val itemHasher = MessageDigest.getInstance("SHA-256")
+            itemHasher.reset()
             var itemBytes = 0L
             openSource(item).use { source ->
                 while (true) {
@@ -192,6 +193,7 @@ object GlidePackStreamCodec {
         val entryHeader = ByteArray(ENTRY_HEADER_BYTES)
         val entryTrailer = ByteArray(ENTRY_TRAILER_BYTES)
         val buffer = ByteArray(COPY_BUFFER_BYTES)
+        val itemHasher = MessageDigest.getInstance("SHA-256")
 
         for ((idx, item) in expectedItems.withIndex()) {
             readExact(entryHeader, ENTRY_HEADER_BYTES, "entry header #$idx")
@@ -209,7 +211,7 @@ object GlidePackStreamCodec {
                 throw PackIntegrityException("Entry size mismatch for '${item.name}': got $declaredSize, expected ${item.sizeBytes}")
             }
 
-            val itemHasher = MessageDigest.getInstance("SHA-256")
+            itemHasher.reset()
             var remaining = declaredSize
             var entryVerified = false
             try {

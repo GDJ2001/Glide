@@ -18,10 +18,14 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import dev.glide.core.pairing.GlideHotspotBridgeCodec
 import dev.glide.core.pairing.HotspotInvitationCodec
 import dev.glide.core.pairing.LanEndpoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -48,13 +52,17 @@ object AndroidHotspotConnections {
     private class Client(
         val network: Network?,
         val release: () -> Unit,
-        val localAddresses: Set<String> = emptySet()
+        val localAddresses: Set<String> = emptySet(),
+        val isPersistentBridge: Boolean = false,
+        val ssid: String? = null
     )
     @Volatile var host: Host? = null
         private set
     @Volatile private var client: Client? = null
     val preferredNetwork: Network? get() = client?.network
     val clientAddresses: Set<String> get() = client?.localAddresses.orEmpty()
+    private val _activePersistentBridgeSsid = MutableStateFlow<String?>(null)
+    val activePersistentBridgeSsid: StateFlow<String?> = _activePersistentBridgeSsid.asStateFlow()
     private var claimedHost: Host? = null
     private var claimedClient: Client? = null
     private var generation = 0L
@@ -155,13 +163,29 @@ object AndroidHotspotConnections {
                     if (host === ownedHost) host = null
                     if (claimedHost === ownedHost) claimedHost = null
                 }
-                if (ownedClient != null && (client === ownedClient || claimedClient === ownedClient)) {
+                if (ownedClient != null && !ownedClient.isPersistentBridge && (client === ownedClient || claimedClient === ownedClient)) {
                     runCatching { ownedClient.release() }
                     if (client === ownedClient) client = null
                     if (claimedClient === ownedClient) claimedClient = null
                 }
             }
         }
+    }
+
+    @Synchronized
+    fun hasPersistentBridgeClient(): Boolean =
+        client?.isPersistentBridge == true || claimedClient?.isPersistentBridge == true
+
+    @Synchronized
+    internal fun setPersistentBridgeClientForTesting(ssid: String, release: () -> Unit) {
+        releaseAllClientsLocked()
+        client = Client(
+            network = null,
+            release = release,
+            isPersistentBridge = true,
+            ssid = ssid
+        )
+        _activePersistentBridgeSsid.value = ssid
     }
 
     @Synchronized
@@ -183,6 +207,7 @@ object AndroidHotspotConnections {
     @Synchronized
     fun claimClientLease(): () -> Unit {
         val ownedClient = client ?: return {}
+        if (ownedClient.isPersistentBridge) return {}
         claimedClient = ownedClient
         return {
             synchronized(this) {
@@ -200,23 +225,27 @@ object AndroidHotspotConnections {
 
     @Synchronized
     fun releaseClaimedClient() {
+        val ownedClient = client ?: claimedClient ?: return
+        if (ownedClient.isPersistentBridge) return
+        runCatching { ownedClient.release() }
+        client = null
+        claimedClient = null
+    }
+
+    private fun releaseAllClientsLocked() {
         val ownedClient = client ?: claimedClient
         if (ownedClient != null) {
             runCatching { ownedClient.release() }
         }
         client = null
         claimedClient = null
+        _activePersistentBridgeSsid.value = null
     }
 
     @Synchronized
     fun cancelJoin() {
         generation++
-        val ownedClient = client ?: claimedClient
-        if (ownedClient != null) {
-            runCatching { ownedClient.release() }
-        }
-        client = null
-        claimedClient = null
+        releaseAllClientsLocked()
     }
 
     @Synchronized
@@ -226,7 +255,7 @@ object AndroidHotspotConnections {
             runCatching { host?.close() }
             host = null
         }
-        if (client !== claimedClient) {
+        if (client !== claimedClient && client?.isPersistentBridge != true) {
             runCatching { client?.release?.invoke() }
             client = null
         }
@@ -247,7 +276,7 @@ object AndroidHotspotConnections {
     private fun beginSetup(forHost: Boolean): Long? {
         pruneStaleHostIfDown()
         // Starting a new client join or hotspot host supersedes any prior client lease.
-        releaseClaimedClient()
+        releaseAllClientsLocked()
         if (forHost && claimedHost != null) {
             // Explicit host request while a previous host was claimed closes the old host first.
             runCatching { claimedHost?.close() }
@@ -624,7 +653,28 @@ object AndroidHotspotConnections {
     }
 
     internal fun computeJoinTimeoutMs(nowEpochSeconds: Long, expiresAtSeconds: Long): Long =
-        ((expiresAtSeconds - nowEpochSeconds) * 1_000L).coerceIn(15_000L, 60_000L)
+        ((expiresAtSeconds - nowEpochSeconds) * 1_000L).coerceIn(15_000L, 90_000L)
+
+    /**
+     * Associates with a Glide PC Hotspot (`GLIDE-BR1-<Nonce4>-<HostSlug>`) using its
+     * deterministic Layer-2 WPA2 passphrase. Transport authentication (TLS 1.3 SPKI pin +
+     * 6-digit pairing or enrolled identity) remains enforced at Layer 4/7.
+     */
+    suspend fun joinPcDirectBridge(context: Context, ssid: String): Boolean {
+        val beacon = GlideHotspotBridgeCodec.tryParseBridgeSsid(ssid) ?: return false
+        val passphrase = runCatching { GlideHotspotBridgeCodec.deriveBridgePassphrase(beacon.ssid) }
+            .getOrNull() ?: return false
+        val expiresAt = java.time.Instant.now().epochSecond + 600L
+        return join(
+            context = context,
+            ssid = beacon.ssid,
+            password = passphrase,
+            expiresAtSeconds = expiresAt,
+            security = HotspotInvitationCodec.SECURITY_WPA2,
+            targetEndpoints = emptyList(),
+            persistentBridge = true
+        )
+    }
 
     @SuppressLint("MissingPermission")
     suspend fun join(
@@ -633,7 +683,8 @@ object AndroidHotspotConnections {
         password: String,
         expiresAtSeconds: Long,
         security: String = if (password.isEmpty()) HotspotInvitationCodec.SECURITY_OPEN else HotspotInvitationCodec.SECURITY_WPA2,
-        targetEndpoints: List<LanEndpoint> = emptyList()
+        targetEndpoints: List<LanEndpoint> = emptyList(),
+        persistentBridge: Boolean = false
     ): Boolean {
         val appContext = context.applicationContext
         closeActiveHost()
@@ -679,7 +730,14 @@ object AndroidHotspotConnections {
                 val release = { runCatching { cm.unregisterNetworkCallback(callback) }; Unit }
                 fun completeIfMatched(network: Network, lp: LinkProperties? = cm.getLinkProperties(network)) {
                     if (continuation.isActive && matchesTargetSubnet(cm, network, lp, targetEndpoints)) {
-                        continuation.resume(Client(network, release)) { _, value, _ -> value.release() }
+                        continuation.resume(
+                            Client(
+                                network = network,
+                                release = release,
+                                isPersistentBridge = persistentBridge,
+                                ssid = ssid
+                            )
+                        ) { _, value, _ -> value.release() }
                     }
                 }
                 callback = object : ConnectivityManager.NetworkCallback() {
@@ -696,9 +754,13 @@ object AndroidHotspotConnections {
                     override fun onLost(network: Network) {
                         synchronized(this@AndroidHotspotConnections) {
                             if (client?.network != null && client?.network == network) {
+                                val lostPersistent = client?.isPersistentBridge == true
                                 release()
                                 client = null
                                 claimedClient = null
+                                if (lostPersistent) {
+                                    _activePersistentBridgeSsid.value = null
+                                }
                             }
                         }
                     }
@@ -904,9 +966,13 @@ object AndroidHotspotConnections {
                     override fun onLost(network: Network) {
                         synchronized(this@AndroidHotspotConnections) {
                             if (client?.network == network) {
+                                val lostPersistent = client?.isPersistentBridge == true
                                 cleanup()
                                 client = null
                                 claimedClient = null
+                                if (lostPersistent) {
+                                    _activePersistentBridgeSsid.value = null
+                                }
                             }
                         }
                     }
@@ -941,14 +1007,18 @@ object AndroidHotspotConnections {
             }
             if (generation == attempt && joined != null && isAlive) {
                 client = joined
-                Handler(Looper.getMainLooper()).postDelayed({
-                    synchronized(this) {
-                        if (client === joined && claimedClient !== joined) {
-                            joined.release()
-                            client = null
+                if (joined.isPersistentBridge) {
+                    _activePersistentBridgeSsid.value = joined.ssid
+                } else {
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        synchronized(this) {
+                            if (client === joined && claimedClient !== joined) {
+                                joined.release()
+                                client = null
+                            }
                         }
-                    }
-                }, remainingMs)
+                    }, remainingMs)
+                }
                 true
             } else {
                 joined?.release?.invoke()

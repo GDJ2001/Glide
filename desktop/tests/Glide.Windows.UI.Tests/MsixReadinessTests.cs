@@ -23,7 +23,8 @@ public sealed class MsixReadinessTests
     {
         bool forwarded = await WindowsSingleInstance.ForwardActivationAsync(
             ["glide://pair/v1#test"],
-            connectTimeoutMs: 50);
+            connectTimeoutMs: 50,
+            pipeNameOverride: $"Glide.Windows.UI.Test.{Guid.NewGuid():N}");
 
         Assert.False(forwarded);
     }
@@ -37,9 +38,16 @@ public sealed class MsixReadinessTests
         bool forwarded = await WindowsSingleInstance.ForwardActivationAsync(
             ["glide://pair/v1#test"],
             connectTimeoutMs: 50,
-            cancellationToken: cts.Token);
+            cancellationToken: cts.Token,
+            pipeNameOverride: $"Glide.Windows.UI.Test.{Guid.NewGuid():N}");
 
         Assert.False(forwarded);
+    }
+
+    [Fact]
+    public void MainViewModel_AppVersionText_MatchesReleaseVersion()
+    {
+        Assert.Equal("1.1.0", typeof(Glide.Windows.UI.ViewModels.MainViewModel).Assembly.GetName().Version?.ToString(3));
     }
 
     [Fact]

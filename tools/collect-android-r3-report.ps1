@@ -25,7 +25,7 @@ param(
     [int]$RepetitionIndex = 1,
     [int]$RepetitionTotal = 1,
     [string]$BuildConfiguration = "Release",
-    [string]$AppVersion = "1.0.0",
+    [string]$AppVersion = "1.1.0",
     [string]$ArtifactPath = "",
     [string]$MacrobenchmarkJsonPath = "",
     [string]$PeerDriverJsonPath = "",

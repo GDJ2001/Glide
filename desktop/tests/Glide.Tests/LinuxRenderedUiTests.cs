@@ -761,7 +761,7 @@ public sealed class LinuxRenderedUiTests
     }
 
     [Fact]
-    public async Task DirectBridgeCard_LivesOnPairPage_AndShortcutsNavigateCleanlyWithoutOverflow()
+    public async Task DirectBridgeCard_LivesOnSuperGlidePage_AndShortcutsNavigateCleanlyWithoutOverflow()
     {
         var session = HeadlessSetup.GetSession();
         await session.Dispatch(() =>
@@ -774,21 +774,23 @@ public sealed class LinuxRenderedUiTests
                 var sendPage = window.GetVisualDescendants().OfType<SendPage>().Single();
                 var receivePage = window.GetVisualDescendants().OfType<ReceivePage>().Single();
                 var pairPage = window.GetVisualDescendants().OfType<PairPage>().Single();
+                var superGlidePage = window.GetVisualDescendants().OfType<SuperGlidePage>().Single();
 
-                Assert.NotNull(pairPage.FindControl<Border>("DirectBridgeCard"));
+                Assert.NotNull(superGlidePage.FindControl<Border>("DirectBridgeCard"));
+                Assert.Null(pairPage.FindControl<Border>("DirectBridgeCard"));
                 Assert.Null(receivePage.FindControl<Border>("DirectBridgeCard"));
                 Assert.NotNull(sendPage.FindControl<Button>("SendDirectBridgeShortcutButton"));
-                Assert.NotNull(receivePage.FindControl<Button>("ReceiveDirectBridgeShortcutButton"));
+                Assert.Null(receivePage.FindControl<Button>("ReceiveDirectBridgeShortcutButton"));
 
                 vm.SwitchTabCommand.Execute("Receive");
                 vm.OpenDirectBridgeCommand.Execute(null);
-                Assert.Equal("Pair", vm.CurrentTab);
+                Assert.Equal("SuperGlide", vm.CurrentTab);
                 window.UpdateLayout();
 
-                var pairScroll = pairPage.GetVisualDescendants().OfType<ScrollViewer>().First();
-                var pairContent = Assert.IsType<StackPanel>(pairScroll.Content);
-                Assert.True(pairContent.Bounds.Width <= pairScroll.Bounds.Width + 1,
-                    $"Pair content overflows at 760 DIP: {pairContent.Bounds.Width} > {pairScroll.Bounds.Width}");
+                var superGlideScroll = superGlidePage.GetVisualDescendants().OfType<ScrollViewer>().First();
+                var superGlideContent = Assert.IsType<StackPanel>(superGlideScroll.Content);
+                Assert.True(superGlideContent.Bounds.Width <= superGlideScroll.Bounds.Width + 1,
+                    $"Hotspot Share content overflows at 760 DIP: {superGlideContent.Bounds.Width} > {superGlideScroll.Bounds.Width}");
 
                 Assert.True(vm.IsDirectBridgeIdleActionsVisible);
                 Assert.False(vm.IsDirectBridgeStepsVisible);

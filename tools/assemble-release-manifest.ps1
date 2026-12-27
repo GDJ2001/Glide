@@ -10,7 +10,7 @@
 #>
 param(
     [string]$Commit = '',
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
     [string]$ArtifactsDir = '',
     [switch]$AllowDirty,
     [switch]$AllowMissing,
@@ -274,12 +274,12 @@ $androidToolchain = if ($androidManifest.ContainsKey('toolchain')) {
     $gradleVer = if (Test-Path $wrapperPath) {
         [regex]::Match((Get-Content $wrapperPath -Raw), 'gradle-([0-9.]+)-').Groups[1].Value
     } else { '' }
-    if (-not $gradleVer) { $gradleVer = '9.9.1' }
+    if (-not $gradleVer) { $gradleVer = '9.9.4' }
     $catalogPath = Join-Path $repoRoot 'android\gradle\libs.versions.toml'
     $agpVer = if (Test-Path $catalogPath) {
         [regex]::Match((Get-Content $catalogPath -Raw), '(?m)^\s*agp\s*=\s*"([^"]+)"').Groups[1].Value
     } else { '' }
-    if (-not $agpVer) { $agpVer = '9.5.1' }
+    if (-not $agpVer) { $agpVer = '9.5.3' }
     "$javaVer, Gradle $gradleVer, AGP $agpVer, compileSdk 37, minSdk 26"
 }
 $androidSigning = if ($androidManifest.ContainsKey('signing_status')) {

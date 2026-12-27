@@ -124,7 +124,7 @@ class SettingsAcceptanceTest {
         advanceUntilIdle()
 
         val state = viewModel.uiState.value
-        assertEquals("1.0.0", state.appVersionName)
+        assertEquals("1.1.0", state.appVersionName)
         assertEquals("1", state.appBuildNumber)
         assertFalse(state.isNearbyDiagnosticsOpen)
         assertFalse(state.isLicensesDialogOpen)

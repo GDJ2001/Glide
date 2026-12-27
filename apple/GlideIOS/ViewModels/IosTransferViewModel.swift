@@ -31,11 +31,15 @@ public struct IosHistoryItem: Identifiable, Sendable {
         ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
     }
 
-    public var formattedDate: String {
+    private static let historyDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-        return formatter.string(from: timestamp)
+        return formatter
+    }()
+
+    public var formattedDate: String {
+        Self.historyDateFormatter.string(from: timestamp)
     }
 }
 

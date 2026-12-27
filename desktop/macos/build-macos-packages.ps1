@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds full self-contained macOS Application Bundles (Glide.app) and Universal Mac Installer for Glide.
 .DESCRIPTION
@@ -14,7 +14,8 @@
 #>
 
 param(
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -116,9 +117,9 @@ cat > "$APP_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>__VERSION__</string>
     <key>CFBundleVersion</key>
-    <string>100</string>
+    <string>__BUILD_NUMBER__</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
@@ -151,14 +152,14 @@ cat > "$APP_DIR/Resources/dev.glide.daemon.plist" << 'EOF'
 </plist>
 EOF
 
-APP_TAR="__WSL_OUTPUT_DIR__/Glide-v1.0.0-macos-universal.app.tar.gz"
+APP_TAR="__WSL_OUTPUT_DIR__/Glide-v__VERSION__-macos-universal.app.tar.gz"
 tar -czf "$APP_TAR" -C "$MAC_STAGE" Glide.app
 
-INSTALLER_FILE="__WSL_OUTPUT_DIR__/Glide-Installer-v1.0.0-macos-universal.command"
+INSTALLER_FILE="__WSL_OUTPUT_DIR__/Glide-Installer-v__VERSION__-macos-universal.command"
 cat > "$INSTALLER_FILE" << 'HEADER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-APP_VERSION="1.0.0"
+APP_VERSION="__VERSION__"
 
 if [[ "${1:-}" == "--verify" ]]; then
     echo "Glide macOS Universal Installer v${APP_VERSION} self-verification OK."
@@ -209,7 +210,9 @@ rm -rf "$MAC_STAGE"
 $macBuildScript = $macBuildScript.
     Replace("__WSL_ARM64_STAGE__", $wslArm64Stage).
     Replace("__WSL_X64_STAGE__", $wslX64Stage).
-    Replace("__WSL_OUTPUT_DIR__", $wslOutputDir)
+    Replace("__WSL_OUTPUT_DIR__", $wslOutputDir).
+    Replace("__VERSION__", $Version).
+    Replace("__BUILD_NUMBER__", "110")
 
 $tempMacSh = Join-Path $OutputDir "build-macos.sh"
 Set-Content -Path $tempMacSh -Value ($macBuildScript -replace "`r`n", "`n") -NoNewline -Encoding UTF8
@@ -221,8 +224,8 @@ Remove-Item -Force $tempMacSh -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $arm64Stage -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $x64Stage -ErrorAction SilentlyContinue
 
-$cmdItem = Get-Item (Join-Path $OutputDir "Glide-Installer-v1.0.0-macos-universal.command")
-$appTarItem = Get-Item (Join-Path $OutputDir "Glide-v1.0.0-macos-universal.app.tar.gz")
+$cmdItem = Get-Item (Join-Path $OutputDir "Glide-Installer-v$Version-macos-universal.command")
+$appTarItem = Get-Item (Join-Path $OutputDir "Glide-v$Version-macos-universal.app.tar.gz")
 $armTarItem = Get-Item $arm64Tar
 $x64TarItem = Get-Item $x64Tar
 

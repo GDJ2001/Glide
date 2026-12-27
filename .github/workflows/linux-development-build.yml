@@ -48,7 +48,7 @@ jobs:
           test "$(find "$package_dir" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
           test "$(find "$package_dir" -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 1
           (cd "$package_dir" && sha256sum -c 'SHA256SUMS-${{ matrix.runtime }}.txt')
-          dpkg-deb --info "$package_dir/glide_1.0.0_${{ matrix.deb_arch }}.deb"
+          dpkg-deb --info "$package_dir/glide_1.1.0_${{ matrix.deb_arch }}.deb"
           rpm -qip "$package_dir"/*.rpm
 
       - name: Upload development packages

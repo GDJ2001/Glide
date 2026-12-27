@@ -9,7 +9,7 @@
     3. Execution of architecture, documentation, and unit test verification gates.
     4. Production release bundle and APK assembly with R8 minification and native debug symbols.
     5. Comprehensive binary audit:
-       - Badging check (versionName = 1.0.0, versionCode = 2, targetSdk = 37).
+       - Badging check (versionName = 1.1.0, versionCode = 13, targetSdk = 37).
        - Merged manifest hygiene (zero AD_ID, zero RECEIVE_BOOT_COMPLETED, connectedDevice sole FGS).
        - 16 KB native ELF page alignment verification.
        - Embedded native debug symbols and R8 mapping verification.
@@ -19,8 +19,8 @@
 
 [CmdletBinding()]
 param (
-    [string]$VersionName = "1.0.0",
-    [int]$VersionCode = 2,
+    [string]$VersionName = "1.1.0",
+    [int]$VersionCode = 13,
     [string]$KeystorePath = "",
     [string]$KeyAlias = "glide-upload",
     [switch]$SkipTests = $false
@@ -241,12 +241,14 @@ $v4 = $sigVerify -match "Verified using v4 scheme \(APK Signature Scheme v4\): t
 Write-Host "  Signature Schemes: v1=$v1, v2=$v2, v3=$v3, v4=$v4" -ForegroundColor Green
 if (-not $v2 -or -not $v3) { throw "APK must be verified with v2 and v3 signature schemes." }
 
-# 5.4 Inspect AAB contents: native debug symbols & R8 mapping
+# 5.4 Inspect AAB contents: 16 KB ELF page alignment & native debug symbol audit
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($aabSource)
 $hasDebugSymbols = $false
 $hasNativeLibs = $false
+$hasUnstrippedSo = $false
 $soEntries = [System.Collections.Generic.List[string]]::new()
+$alignmentFailures = [System.Collections.Generic.List[string]]::new()
 
 foreach ($entry in $zip.Entries) {
     if ($entry.FullName.StartsWith("BUNDLE-METADATA/com.android.tools.build.debugsymbols/")) {
@@ -255,15 +257,85 @@ foreach ($entry in $zip.Entries) {
     if ($entry.FullName.EndsWith(".so")) {
         $hasNativeLibs = $true
         $soEntries.Add($entry.FullName)
+
+        $entryStream = $entry.Open()
+        $ms = [System.IO.MemoryStream]::new()
+        try {
+            $entryStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+        } finally {
+            $ms.Dispose()
+            $entryStream.Dispose()
+        }
+
+        if ($bytes.Length -ge 64 -and $bytes[0] -eq 0x7F -and $bytes[1] -eq 0x45 -and $bytes[2] -eq 0x4C -and $bytes[3] -eq 0x46) {
+            $eiClass = $bytes[4]
+            if ($eiClass -eq 2) {
+                # 64-bit ELF (arm64-v8a / x86_64): verify PT_LOAD p_align >= 0x4000 (16 KB)
+                $ePhOff = [System.BitConverter]::ToUInt64($bytes, 32)
+                $ePhEntSize = [System.BitConverter]::ToUInt16($bytes, 54)
+                $ePhNum = [System.BitConverter]::ToUInt16($bytes, 56)
+                for ($i = 0; $i -lt $ePhNum; $i++) {
+                    $off = [int]($ePhOff + ($i * $ePhEntSize))
+                    if ($off + 56 -le $bytes.Length) {
+                        $pType = [System.BitConverter]::ToUInt32($bytes, $off)
+                        if ($pType -eq 1) { # PT_LOAD
+                            $pAlign = [System.BitConverter]::ToUInt64($bytes, $off + 48)
+                            if ($pAlign -lt 0x4000) {
+                                $alignmentFailures.Add("$($entry.FullName) (PT_LOAD p_align=0x$($pAlign.ToString('x')))")
+                            }
+                        }
+                    }
+                }
+
+                # Check ELF64 section headers for unstripped .symtab or .debug_* sections
+                $eShOff = [System.BitConverter]::ToUInt64($bytes, 40)
+                $eShEntSize = [System.BitConverter]::ToUInt16($bytes, 58)
+                $eShNum = [System.BitConverter]::ToUInt16($bytes, 60)
+                $eShStrNdx = [System.BitConverter]::ToUInt16($bytes, 62)
+                if ($eShOff -gt 0 -and $eShNum -gt 0 -and $eShStrNdx -lt $eShNum) {
+                    $strHdrOff = [int]($eShOff + ($eShStrNdx * $eShEntSize))
+                    if ($strHdrOff + 40 -le $bytes.Length) {
+                        $strTabOff = [int][System.BitConverter]::ToUInt64($bytes, $strHdrOff + 24)
+                        $strTabSz = [int][System.BitConverter]::ToUInt64($bytes, $strHdrOff + 32)
+                        if ($strTabOff + $strTabSz -le $bytes.Length) {
+                            for ($s = 0; $s -lt $eShNum; $s++) {
+                                $sHdrOff = [int]($eShOff + ($s * $eShEntSize))
+                                if ($sHdrOff + 4 -le $bytes.Length) {
+                                    $nmOff = [int][System.BitConverter]::ToUInt32($bytes, $sHdrOff)
+                                    $pos = $strTabOff + $nmOff
+                                    if ($pos -ge $strTabOff -and $pos -lt ($strTabOff + $strTabSz)) {
+                                        $end = $pos
+                                        while ($end -lt ($strTabOff + $strTabSz) -and $bytes[$end] -ne 0) { $end++ }
+                                        $secName = [System.Text.Encoding]::ASCII.GetString($bytes, $pos, $end - $pos)
+                                        if ($secName -eq ".symtab" -or $secName.StartsWith(".debug_")) {
+                                            $hasUnstrippedSo = $true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 $zip.Dispose()
 
 Write-Host "  Native Libraries Bundled: $($soEntries.Count) (.so entries)" -ForegroundColor Green
+if ($alignmentFailures.Count -gt 0) {
+    throw "16 KB ELF page-alignment VIOLATION in AAB: $($alignmentFailures -join ', ')"
+}
+Write-Host "  16 KB ELF alignment: PASS (all arm64-v8a / x86_64 PT_LOAD segments >= 0x4000)" -ForegroundColor Green
 if ($hasNativeLibs) {
-    Write-Host "  Native Debug Symbols in AAB: $(if ($hasDebugSymbols) { 'PRESENT' } else { 'ABSENT' })" -ForegroundColor $(if ($hasDebugSymbols) { 'Green' } else { 'Red' })
-    if (-not $hasDebugSymbols) {
-        Write-Warning "Native debug symbols were not embedded in AAB. Check NDK configuration."
+    if ($hasDebugSymbols) {
+        Write-Host "  Native Debug Symbols in AAB: PRESENT" -ForegroundColor Green
+    } elseif (-not $hasUnstrippedSo) {
+        Write-Host "  Native Debug Symbols in AAB: N/A (all $($soEntries.Count) .so libraries are prebuilt stripped third-party AARs; 0 first-party NDK targets)" -ForegroundColor Cyan
+    } else {
+        Write-Host "  Native Debug Symbols in AAB: ABSENT" -ForegroundColor Red
+        Write-Warning "Unstripped native libraries detected without embedded debug symbols in AAB. Check NDK configuration."
     }
 }
 

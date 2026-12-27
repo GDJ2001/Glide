@@ -148,7 +148,8 @@ class LanReleaseCandidateVerificationTest {
 
         val requiredLanAndQrRules = listOf(
             "androidx.camera.**",
-            "com.google.zxing.**",
+            "com.google.zxing.qrcode.**",
+            "com.google.zxing.common.**",
             "dev.glide.transport.lan.**",
             "dev.glide.core.pairing.**",
             "dev.glide.core.routing.**",

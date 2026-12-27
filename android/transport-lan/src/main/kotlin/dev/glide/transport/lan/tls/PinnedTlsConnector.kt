@@ -76,16 +76,33 @@ class PinnedTlsConnector(
         connectTimeoutOverrideMs: Int? = null
     ): SSLSocket {
         // 1. Destination on-link validation (Section 11, Section 13)
-        val activeSubnets = explicitSubnets ?: when (val state = networkScope?.networkState?.value) {
+        // Refresh extra local SoftAP/Hotspot interfaces (e.g. ap0/swlan0/wlan1 10.x.x.x) if initial
+        // check rejects as off-link while Android activeNetwork is cellular.
+        var activeSubnets = explicitSubnets ?: when (val state = networkScope?.networkState?.value) {
             is LanNetworkState.Available -> state.subnets
             else -> emptyList()
         }
 
-        val validation = LanAddressValidator.validateAddress(
+        var validation = LanAddressValidator.validateAddress(
             address = address,
             activeSubnets = activeSubnets,
             allowLoopbackForTesting = allowLoopbackForTesting
         )
+        if (validation is LanAddressValidationResult.Rejected &&
+            validation.code == LanAddressRejectionCode.OFF_LINK_REJECTED &&
+            explicitSubnets == null &&
+            networkScope != null
+        ) {
+            val refreshed = networkScope.refreshExtraLocalInterfaces()
+            if (refreshed is LanNetworkState.Available) {
+                activeSubnets = refreshed.subnets
+                validation = LanAddressValidator.validateAddress(
+                    address = address,
+                    activeSubnets = activeSubnets,
+                    allowLoopbackForTesting = allowLoopbackForTesting
+                )
+            }
+        }
         if (validation !is LanAddressValidationResult.Valid) {
             if (validation is LanAddressValidationResult.Rejected &&
                 validation.code == LanAddressRejectionCode.OFF_LINK_REJECTED

@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "dev.glide.designsystem"
     compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         minSdk = 26

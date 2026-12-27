@@ -30,6 +30,7 @@ tasks.withType<Test>().configureEach {
 android {
     namespace = "dev.glide.data"
     compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         minSdk = 26

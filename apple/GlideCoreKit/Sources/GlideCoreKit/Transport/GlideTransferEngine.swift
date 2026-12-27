@@ -151,7 +151,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
         private let channel: LanRecordChannel
         private let bulkRef: UUID
         private let maxChunkBytes: Int
-        private var buffer = [UInt8]()
+        private var buffer = Data()
 
         init(channel: LanRecordChannel, bulkRef: UUID, maxChunkBytes: Int = GlideTransferEngine.streamChunkBytes) {
             self.channel = channel
@@ -161,12 +161,14 @@ public final class GlideTransferEngine: @unchecked Sendable {
         }
 
         func write(_ data: Data) async throws {
-            let input = [UInt8](data)
             var offset = 0
-            while offset < input.count {
+            let total = data.count
+            while offset < total {
                 let space = maxChunkBytes - buffer.count
-                let take = min(space, input.count - offset)
-                buffer.append(contentsOf: input[offset..<(offset + take)])
+                let take = min(space, total - offset)
+                let startIdx = data.index(data.startIndex, offsetBy: offset)
+                let endIdx = data.index(startIdx, offsetBy: take)
+                buffer.append(data[startIdx..<endIdx])
                 offset += take
                 if buffer.count == maxChunkBytes {
                     try await flushBuffer()
@@ -176,13 +178,14 @@ public final class GlideTransferEngine: @unchecked Sendable {
 
         func flush() async throws {
             try await flushBuffer()
+            try await channel.flushPendingWrites()
         }
 
         private func flushBuffer() async throws {
             guard !buffer.isEmpty else { return }
-            let record = try LanRecord.data(bulkRef: bulkRef, chunk: Data(buffer))
+            let encoded = try LanRecordCodec.encode(.data(bulkRef: bulkRef, chunk: buffer))
             buffer.removeAll(keepingCapacity: true)
-            try await channel.writeRecord(record)
+            try await channel.enqueueDataFrame(encoded)
         }
     }
 
@@ -191,7 +194,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
         private let bulkRef: UUID
         private let expectedStreamBytes: Int64
         private var totalRead: Int64 = 0
-        private var buffered = [UInt8]()
+        private var buffered = Data()
         private var bufferedOffset = 0
         private var streamEnded = false
 
@@ -204,7 +207,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
         func read(maxLength: Int) async throws -> Data {
             guard maxLength > 0 else { return Data() }
             while bufferedOffset >= buffered.count {
-                buffered.removeAll(keepingCapacity: true)
+                buffered = Data()
                 bufferedOffset = 0
                 if streamEnded {
                     return Data()
@@ -221,7 +224,7 @@ public final class GlideTransferEngine: @unchecked Sendable {
                     }
                     totalRead = nextTotal
                     if !chunk.isEmpty {
-                        buffered = [UInt8](chunk)
+                        buffered = chunk
                         bufferedOffset = 0
                     }
 
@@ -243,10 +246,12 @@ public final class GlideTransferEngine: @unchecked Sendable {
             }
 
             let take = min(maxLength, buffered.count - bufferedOffset)
-            let result = Data(buffered[bufferedOffset..<(bufferedOffset + take)])
+            let startIdx = buffered.index(buffered.startIndex, offsetBy: bufferedOffset)
+            let endIdx = buffered.index(startIdx, offsetBy: take)
+            let result = Data(buffered[startIdx..<endIdx])
             bufferedOffset += take
             if bufferedOffset >= buffered.count {
-                buffered.removeAll(keepingCapacity: true)
+                buffered = Data()
                 bufferedOffset = 0
             }
             return result

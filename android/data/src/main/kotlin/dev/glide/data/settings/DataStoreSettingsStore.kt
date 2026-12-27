@@ -31,11 +31,13 @@ import java.io.IOException
  */
 class DataStoreSettingsStore(
     private val dataStore: DataStore<Preferences>,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDeviceNameProvider: () -> String = { GlideSettings.DEFAULT_DEVICE_NAME }
 ) : SettingsStore {
 
     companion object {
         val KEY_DEVICE_NAME = stringPreferencesKey("device_name")
+        val KEY_DEVICE_NAME_CUSTOMIZED = booleanPreferencesKey("device_name_customized")
         val KEY_THEME = stringPreferencesKey("theme")
         val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val KEY_REDUCED_MOTION = stringPreferencesKey("reduced_motion")
@@ -73,6 +75,7 @@ class DataStoreSettingsStore(
         runCatching {
             dataStore.edit { preferences ->
                 preferences[KEY_DEVICE_NAME] = validatedName
+                preferences[KEY_DEVICE_NAME_CUSTOMIZED] = true
             }
             Unit
         }
@@ -146,7 +149,16 @@ class DataStoreSettingsStore(
     }
 
     private fun mapPreferencesToSettings(preferences: Preferences): GlideSettings {
-        val deviceName = preferences[KEY_DEVICE_NAME] ?: GlideSettings.DEFAULT_DEVICE_NAME
+        val storedDeviceName = preferences[KEY_DEVICE_NAME]
+        val isCustomized = preferences[KEY_DEVICE_NAME_CUSTOMIZED] ?: false
+        val deviceName = if (storedDeviceName == null ||
+            (!isCustomized && storedDeviceName == GlideSettings.DEFAULT_DEVICE_NAME)
+        ) {
+            DeviceNameValidator.validate(defaultDeviceNameProvider())
+                .getOrDefault(GlideSettings.DEFAULT_DEVICE_NAME)
+        } else {
+            storedDeviceName
+        }
 
         val themeStr = preferences[KEY_THEME]
         val theme = themeStr?.let {

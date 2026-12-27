@@ -34,6 +34,6 @@ data class SettingsUiState(
     val isTrustedDevicesDialogOpen: Boolean = false,
     val trustedPeers: List<TrustedPeerRecord> = emptyList(),
     val nearbyDiagnostics: NearbyDiagnosticsState = NearbyDiagnosticsState(),
-    val appVersionName: String = "1.0.0",
+    val appVersionName: String = "1.1.0",
     val appBuildNumber: String = "1"
 )

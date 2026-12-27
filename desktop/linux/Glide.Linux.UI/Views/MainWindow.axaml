@@ -97,6 +97,16 @@
               </StackPanel>
             </Button>
 
+            <Button Content="Hotspot Share"
+                    Command="{Binding SwitchTabCommand}" CommandParameter="SuperGlide"
+                    Classes="nav" Classes.selected="{Binding IsSuperGlideActive}"
+                    AutomationProperties.Name="Hotspot Share navigation destination">
+              <StackPanel Orientation="Horizontal" Spacing="12">
+                <PathIcon Data="{StaticResource IconSend}" Width="16" Height="16" />
+                <TextBlock Text="Hotspot Share" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
             <Button Content="Activity"
                     Command="{Binding SwitchTabCommand}" CommandParameter="Activity"
                     Classes="nav" Classes.selected="{Binding IsActivityActive}"
@@ -156,6 +166,9 @@
 
         <!-- Receive Page -->
         <pages:ReceivePage IsVisible="{Binding IsReceiveActive}" />
+
+        <!-- Hotspot Share Page -->
+        <pages:SuperGlidePage IsVisible="{Binding IsSuperGlideActive}" />
 
         <!-- Pair Page -->
         <pages:PairPage IsVisible="{Binding IsPairActive}" />

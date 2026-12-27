@@ -53,7 +53,8 @@ public sealed class WindowsSingleInstance : IAsyncDisposable
     internal static async Task<bool> ForwardActivationAsync(
         IReadOnlyList<string> arguments,
         int connectTimeoutMs,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? pipeNameOverride = null)
     {
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(arguments);
         if (payload.Length > MaxActivationBytes)
@@ -61,10 +62,11 @@ public sealed class WindowsSingleInstance : IAsyncDisposable
             return false;
         }
 
+        string pipeName = string.IsNullOrWhiteSpace(pipeNameOverride) ? PipeName : pipeNameOverride;
         try
         {
             using var client = new NamedPipeClientStream(
-                ".", PipeName, PipeDirection.Out, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                ".", pipeName, PipeDirection.Out, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             await client.ConnectAsync(connectTimeoutMs, cancellationToken).ConfigureAwait(false);
             await WriteMessageAsync(client, payload, cancellationToken).ConfigureAwait(false);
             await client.FlushAsync(cancellationToken).ConfigureAwait(false);

@@ -53,6 +53,20 @@ class DataStoreSettingsStoreTest {
     }
 
     @Test
+    fun `defaultDeviceNameProvider supplies friendly name until user customizes it`() = runTest(testDispatcher) {
+        val testFile = java.io.File(tempFolder.root, "test_friendly_${System.nanoTime()}.preferences_pb")
+        val dataStore = PreferenceDataStoreFactory.create(scope = this, produceFile = { testFile })
+        val store = DataStoreSettingsStore(dataStore, testDispatcher) { "OPPO Reno7 5G" }
+        try {
+            assertEquals("OPPO Reno7 5G", store.getSettings().deviceName)
+            assertTrue(store.updateDeviceName("My Phone").isSuccess)
+            assertEquals("My Phone", store.getSettings().deviceName)
+        } finally {
+            if (testFile.exists()) testFile.delete()
+        }
+    }
+
+    @Test
     fun `updating device name persists and emits new value`() = runTest(testDispatcher) {
         val (store, cleanup) = createStore(this)
         try {

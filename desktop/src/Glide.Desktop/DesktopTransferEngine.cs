@@ -1372,11 +1372,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             resumeStore = null;
         await using var resumeCancellation = new DesktopResumeCancellation(resumeStore, sessionId, cancellationToken);
 
-        string peerName =
-            helloAck.Body["displayName"]?.ToString()
-            ?? trustedPeerFallbackName
-            ?? request.Invitation?.Name
-            ?? "Remote Peer";
+        string peerName = Glide.Core.Discovery.FriendlyPeerNameFormatter.ResolveOutboundPeerDisplayName(
+            helloAck.Body["displayName"]?.ToString(),
+            trustedPeerFallbackName,
+            request.Invitation?.Name);
         interaction.OnPeerIdentified(
             DesktopTransferDirection.Send,
             peerName);
@@ -1424,6 +1423,15 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                         cancellationToken: authToken,
                         machineAuthTimeout: _timeoutPolicy.MachineAuthTimeout);
             authenticatedPeerFingerprint = authenticated.FingerprintHex;
+            if (Glide.Core.Discovery.FriendlyPeerNameFormatter.IsGenericPeerDisplayName(peerName))
+            {
+                string? enrolledName = trustManager.GetTrustedPeer(authenticated.FingerprintHex)?.DisplayName;
+                if (!Glide.Core.Discovery.FriendlyPeerNameFormatter.IsGenericPeerDisplayName(enrolledName))
+                {
+                    peerName = Glide.Core.Discovery.FriendlyPeerNameFormatter.FormatDisplayName(enrolledName);
+                    interaction.OnPeerIdentified(DesktopTransferDirection.Send, peerName);
+                }
+            }
 
             interaction.OnStatus(
                 DesktopTransferDirection.Send,

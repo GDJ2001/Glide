@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-version="${GLIDE_PACKAGE_VERSION:-1.0.0}"
+version="${GLIDE_PACKAGE_VERSION:-1.1.0}"
 case "$version" in
   *[!0-9.]*|.*|*.) echo "Invalid numeric package version" >&2; exit 2 ;;
 esac
@@ -56,10 +56,10 @@ for rid in "$@"; do
 
   dotnet publish "$repo/desktop/linux/Glide.Linux.UI/Glide.Linux.UI.csproj" \
     -c Release -r "$rid" --self-contained true \
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$gui"
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishReadyToRun=true -p:Version="$version" -o "$gui"
   dotnet publish "$repo/desktop/src/Glide.App/Glide.App.csproj" \
     -c Release -r "$rid" --self-contained true \
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$daemon"
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishReadyToRun=true -p:Version="$version" -o "$daemon"
   test -s "$gui/Glide.Linux.UI" && test -s "$daemon/Glide.App" || {
     echo "A required Linux executable is missing" >&2; exit 1;
   }

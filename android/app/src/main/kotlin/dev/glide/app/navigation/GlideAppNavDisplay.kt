@@ -595,10 +595,35 @@ fun GlideAppNavDisplay(
                 } else {
                     emptyList()
                 }
+                val discoveryPcHotspots = if (transferRuntime != null) {
+                    val list by transferRuntime.discoveredPcHotspots.collectAsStateWithLifecycle()
+                    list
+                } else {
+                    emptyList()
+                }
+                val discoveryJoiningPcHotspot = if (transferRuntime != null) {
+                    val flag by transferRuntime.isJoiningPcHotspot.collectAsStateWithLifecycle()
+                    flag
+                } else false
+                val discoveryPcBridgeStatus = if (transferRuntime != null) {
+                    val msg by transferRuntime.pcBridgeStatus.collectAsStateWithLifecycle()
+                    msg
+                } else null
+                androidx.compose.runtime.LaunchedEffect(transferRuntime, currentRoute == route) {
+                    if (transferRuntime != null && currentRoute == route && initialDiscoveryState == null) {
+                        transferRuntime.scanNearbyPcHotspots()
+                    }
+                }
                 dev.glide.app.ui.discovery.DiscoveryScreen(
                     uiState = uiState,
                     lanPeers = lanPeers,
                     isHotspotActive = isDiscoveryHotspotActive,
+                    pcHotspots = discoveryPcHotspots,
+                    isJoiningPcHotspot = discoveryJoiningPcHotspot,
+                    pcBridgeStatus = discoveryPcBridgeStatus,
+                    onJoinPcHotspot = if (transferRuntime != null) { ssid ->
+                        transferRuntime.joinPcHotspot(ssid)
+                    } else null,
                     onStartHotspotSend = if (transferRuntime != null) startSenderHotspot else null,
                     onUseHotspot = {
                         if (transferRuntime != null) {
@@ -989,8 +1014,40 @@ fun GlideAppNavDisplay(
                     }
                 }
 
+                val receivePcHotspots = if (transferRuntime != null) {
+                    val list by transferRuntime.discoveredPcHotspots.collectAsStateWithLifecycle()
+                    list
+                } else {
+                    emptyList()
+                }
+                val receiveJoiningPcHotspot = if (transferRuntime != null) {
+                    val flag by transferRuntime.isJoiningPcHotspot.collectAsStateWithLifecycle()
+                    flag
+                } else false
+                val receivePcBridgeStatus = if (transferRuntime != null) {
+                    val msg by transferRuntime.pcBridgeStatus.collectAsStateWithLifecycle()
+                    msg
+                } else null
+                androidx.compose.runtime.LaunchedEffect(transferRuntime, receiveIsVisible) {
+                    if (transferRuntime != null && receiveIsVisible && initialReceiveState == null) {
+                        transferRuntime.scanNearbyPcHotspots()
+                    }
+                }
+
                 dev.glide.app.ui.discovery.ReceiveReadinessScreen(
                     uiState = uiState,
+                    pcHotspots = receivePcHotspots,
+                    isJoiningPcHotspot = receiveJoiningPcHotspot,
+                    pcBridgeStatus = receivePcBridgeStatus,
+                    onJoinPcHotspot = if (transferRuntime != null) { ssid ->
+                        transferRuntime.joinPcHotspot(ssid) {
+                            dev.glide.app.service.TransferService.startLanReceiver(
+                                context = context,
+                                localDeviceName = receiveSettings.deviceName,
+                                idleAutoStart = true
+                            )
+                        }
+                    } else null,
                     onStopReceiving = {
                         viewModel.stopAdvertising()
                         if (transferRuntime != null) {
@@ -1368,11 +1425,11 @@ fun GlideAppNavDisplay(
                             @Suppress("DEPRECATION")
                             context.packageManager.getPackageInfo(context.packageName, 0)
                         }
-                        val vName = pInfo.versionName ?: "1.0.0"
+                        val vName = pInfo.versionName ?: "1.1.0"
                         val vCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pInfo).toString()
                         vName to vCode
                     } catch (e: Exception) {
-                        "1.0.0" to "1"
+                        "1.1.0" to "13"
                     }
                 }
                 val factory = androidx.compose.runtime.remember(
@@ -1449,11 +1506,64 @@ fun GlideAppNavDisplay(
                 } else {
                     emptyList()
                 }
+                val pairPcHotspots = if (transferRuntime != null) {
+                    val list by transferRuntime.discoveredPcHotspots.collectAsStateWithLifecycle()
+                    list
+                } else {
+                    emptyList()
+                }
+                val pairActivePcBridgeSsid = if (transferRuntime != null) {
+                    val s by transferRuntime.activePcBridgeSsid.collectAsStateWithLifecycle()
+                    s
+                } else null
+                val pairPcBridgeStatus = if (transferRuntime != null) {
+                    val s by transferRuntime.pcBridgeStatus.collectAsStateWithLifecycle()
+                    s
+                } else null
+                val pairJoiningPcHotspot = if (transferRuntime != null) {
+                    val flag by transferRuntime.isJoiningPcHotspot.collectAsStateWithLifecycle()
+                    flag
+                } else false
+                var isPersonalHotspotActive by androidx.compose.runtime.remember {
+                    androidx.compose.runtime.mutableStateOf(false)
+                }
+                androidx.compose.runtime.LaunchedEffect(context) {
+                    isPersonalHotspotActive = dev.glide.app.connectivity.isPhoneHotspotActive(context)
+                }
+                val pairWifiSnapshot = if (transferRuntime != null) {
+                    val snap by transferRuntime.localWifiSnapshot.collectAsStateWithLifecycle()
+                    snap
+                } else null
+                androidx.compose.runtime.LaunchedEffect(transferRuntime) {
+                    transferRuntime?.refreshLocalWifiSnapshot()
+                }
                 ConnectionSetupRecovery(setup)
                 dev.glide.app.ui.pairing.PairDeviceScreen(
                     pairOnlyState = pairOnlyState,
                     pairReadyPeers = pairReadyPeers,
                     needsLocalNetworkPermission = !hasLocalNetworkPermission,
+                    pcHotspots = pairPcHotspots,
+                    activePcBridgeSsid = pairActivePcBridgeSsid,
+                    pcBridgeStatus = pairPcBridgeStatus,
+                    isJoiningPcHotspot = pairJoiningPcHotspot,
+                    isPersonalHotspotActive = isPersonalHotspotActive,
+                    wifiSnapshot = pairWifiSnapshot,
+                    onScanPcHotspots = {
+                        setup.start(dev.glide.app.connectivity.ConnectionKind.Hotspot) {
+                            hasLocalNetworkPermission = true
+                            transferRuntime?.scanNearbyPcHotspots()
+                        }
+                    },
+                    onJoinPcHotspot = { ssid -> transferRuntime?.joinPcHotspot(ssid) },
+                    onDisconnectPcHotspot = { transferRuntime?.disconnectPcHotspot() },
+                    onOpenWifiSettings = {
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
+                    },
                     onRequestLocalNetworkPermission = {
                         setup.start(dev.glide.app.connectivity.ConnectionKind.Lan) {
                             hasLocalNetworkPermission = true
@@ -1498,7 +1608,7 @@ fun GlideAppNavDisplay(
                     onDeclinePairing = { transferRuntime?.declinePairOnly() },
                     onResetState = { transferRuntime?.resetPairOnlyState() },
                     onOpenQrScanner = {
-                        backStack.add(GlideRoute.QrScanner(purpose = QrScanPurpose.PAIR_ONLY))
+                        backStack.add(GlideRoute.QrScanner(purpose = QrScanPurpose.UNIVERSAL))
                     },
                     onPairingComplete = {
                         while (backStack.size > 1) {
@@ -1636,8 +1746,7 @@ fun GlideAppNavDisplay(
                 }
                 val handleInvitationText: (String) -> Unit = { rawText ->
                     val value = rawText.trim()
-                    if (route.purpose != QrScanPurpose.PAIR_ONLY &&
-                        value.startsWith(dev.glide.core.pairing.HotspotInvitationCodec.PREFIX)) {
+                    if (value.startsWith(dev.glide.core.pairing.HotspotInvitationCodec.PREFIX)) {
                         if (hotspotInvitation == null) {
                             val decoded = runCatching {
                                 dev.glide.core.pairing.HotspotInvitationCodec.decode(
@@ -1646,7 +1755,7 @@ fun GlideAppNavDisplay(
                                 )
                             }.getOrNull()
                             if (decoded == null) {
-                                viewModel.onConnectionBlocked("This hotspot code is invalid or has expired.")
+                                viewModel.onConnectionBlocked("This Hotspot Share code is invalid or has expired.")
                             } else {
                                 hotspotInvitationUri = value
                             }
