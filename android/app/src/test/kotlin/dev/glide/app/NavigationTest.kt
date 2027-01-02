@@ -4,7 +4,11 @@ import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import dev.glide.app.navigation.GlideRoute
 import dev.glide.app.navigation.QrScanPurpose
+import dev.glide.app.navigation.ensureHomeRoot
+import dev.glide.app.navigation.navigateBackOrHome
 import dev.glide.app.navigation.nextRouteForPreparedSend
+import dev.glide.app.navigation.popToHome
+import dev.glide.app.navigation.pushIncomingShareRoute
 import dev.glide.app.navigation.restartQrScanAfterPairingFailure
 import dev.glide.app.navigation.returnToFileSelectionAfterSend
 import dev.glide.core.domain.BatchId
@@ -223,5 +227,47 @@ class NavigationTest {
 
         assertTrue(returnToFileSelectionAfterSend(backStack, transfer, listOf("content://selected-file")))
         assertEquals(GlideRoute.Selection(listOf("content://selected-file")), backStack.last())
+    }
+
+    @Test
+    fun shareSheetColdStart_backAlwaysReturnsToHome() {
+        val selection = GlideRoute.Selection(listOf("content://media/external/file/1"))
+        val backStack = NavBackStack<NavKey>(GlideRoute.Home, selection)
+
+        assertTrue(navigateBackOrHome(backStack))
+        assertEquals(listOf(GlideRoute.Home), backStack.toList())
+    }
+
+    @Test
+    fun degenerateSelectionOnlyBackStack_failSafeAnchorsHomeAndReturnsToHome() {
+        val selection = GlideRoute.Selection(listOf("content://media/external/file/1"))
+        val backStack = NavBackStack<NavKey>(selection)
+
+        assertTrue(navigateBackOrHome(backStack))
+        assertEquals(listOf(GlideRoute.Home), backStack.toList())
+    }
+
+    @Test
+    fun popToHome_clearsWorkflowAndGuaranteesHomeRoot() {
+        val selection = GlideRoute.Selection(listOf("content://media/external/file/1"))
+        val transfer = GlideRoute.Transfer("send-1", "batch-1")
+        val backStack = NavBackStack<NavKey>(selection, transfer)
+
+        popToHome(backStack)
+        assertEquals(listOf(GlideRoute.Home), backStack.toList())
+    }
+
+    @Test
+    fun pushIncomingShareRoute_replacesPriorSelectionAndKeepsHomeRoot() {
+        val firstShare = GlideRoute.Selection(listOf("content://media/1"))
+        val secondShare = GlideRoute.Selection(listOf("content://media/2"))
+        val backStack = NavBackStack<NavKey>(GlideRoute.Home, firstShare, GlideRoute.Discovery(batchId = "b1"))
+
+        pushIncomingShareRoute(backStack, secondShare)
+        assertEquals(listOf(GlideRoute.Home, secondShare), backStack.toList())
+
+        val empty = NavBackStack<NavKey>()
+        ensureHomeRoot(empty)
+        assertEquals(listOf(GlideRoute.Home), empty.toList())
     }
 }

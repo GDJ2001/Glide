@@ -1064,6 +1064,79 @@ class TransferCoordinatorTest {
         }
     }
 
+    @Test
+    fun senderAwaitingReceipt_timesOutToDeliveryUnconfirmedWithoutDisconnect() = runBlocking {
+        withTimeout(15_000) {
+            val (sTransport, rTransport) = createPair()
+            rTransport.dropControlMessageType = dev.glide.core.protocol.MessageTypes.BATCH_RESULT
+
+            val sSourceAccess = FakeSourceAccess()
+            val rReceiveStore = FakeReceiveStore()
+            val bytes = "Receipt watchdog timeout test".toByteArray(Charsets.UTF_8)
+            val handle = SourceHandle("content://media/watchdog.txt")
+            val itemId = ItemId(UUID.randomUUID().toString())
+            sSourceAccess.registerSource(handle, SourceMetadata("watchdog.txt", "text/plain", bytes.size.toLong()), bytes)
+
+            val batch = TransferBatch(
+                id = BatchId(UUID.randomUUID().toString()),
+                items = listOf(TransferItem(itemId, "watchdog.txt", "text/plain", bytes.size.toLong()))
+            )
+            val sessionId = SessionId(UUID.randomUUID().toString())
+            val sHistory = FakeHistoryStore()
+
+            val senderCoordinator = TransferCoordinator(
+                sessionId = sessionId,
+                role = DeviceRole.Sender,
+                peerId = rTransport.localPeerId,
+                localDisplayName = "Sender Device",
+                transport = sTransport,
+                sourceAccess = sSourceAccess,
+                receiveStore = rReceiveStore,
+                historyStore = sHistory,
+                scope = this,
+                senderBatch = batch,
+                sourceMap = mapOf(itemId to handle),
+                receiptTimeoutMs = 150L
+            )
+            val receiverCoordinator = TransferCoordinator(
+                sessionId = sessionId,
+                role = DeviceRole.Receiver,
+                peerId = sTransport.localPeerId,
+                localDisplayName = "Receiver Device",
+                transport = rTransport,
+                sourceAccess = sSourceAccess,
+                receiveStore = rReceiveStore,
+                scope = this
+            )
+
+            receiverCoordinator.start()
+            senderCoordinator.start()
+
+            while (receiverCoordinator.state.value.phase != SessionPhase.AwaitingConsent) {
+                kotlinx.coroutines.delay(10)
+            }
+            receiverCoordinator.acceptOffer()
+
+            while (receiverCoordinator.state.value.phase != SessionPhase.Completed) {
+                kotlinx.coroutines.delay(10)
+            }
+            receiverCoordinator.awaitTerminalCleanup()
+
+            // Do NOT disconnect rTransport — sender must settle via its receipt watchdog alone.
+            val terminalState = senderCoordinator.state.first {
+                it.phase == SessionPhase.DeliveryUnconfirmed
+            }
+            assertEquals(SessionPhase.DeliveryUnconfirmed, terminalState.phase)
+            assertTrue(terminalState.failure is TransferFailure.DeliveryUnconfirmed)
+            senderCoordinator.awaitTerminalCleanup()
+            assertEquals(1, terminalState.verifiedCount)
+            assertEquals("DeliveryUnconfirmed", sHistory.getSession(sessionId)?.outcome)
+
+            senderCoordinator.stop()
+            receiverCoordinator.stop()
+        }
+    }
+
     private class TestTrackingInputStream(bytes: ByteArray) : ByteArrayInputStream(bytes) {
         var isClosed: Boolean = false
             private set

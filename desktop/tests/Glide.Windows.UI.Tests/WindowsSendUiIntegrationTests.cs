@@ -15,6 +15,7 @@ using Glide.Core.Security;
 
 namespace Glide.Windows.UI.Tests;
 
+[Collection("WpfUi")]
 public sealed class WindowsSendUiIntegrationTests
 {
     [Fact]
@@ -117,7 +118,7 @@ public sealed class WindowsSendUiIntegrationTests
                 Assert.Contains(directBridgeCard, Descendants(superGlidePage));
                 Assert.DoesNotContain(directBridgeCard, Descendants(pairDevicesPage));
                 Assert.DoesNotContain(directBridgeCard, Descendants(receivePage));
-                Assert.NotNull(window.FindName("SendDirectBridgeShortcutButton"));
+                Assert.Null(window.FindName("SendDirectBridgeShortcutButton"));
                 Assert.Null(window.FindName("ReceiveDirectBridgeShortcutButton"));
                 viewModel.OpenDirectBridgeCommand.Execute(null);
                 Assert.Equal("Hotspot Share", viewModel.CurrentTab);
@@ -520,6 +521,7 @@ public sealed class WindowsSendUiIntegrationTests
                     }
                     window?.Close();
                     application?.Shutdown();
+                    try { Dispatcher.CurrentDispatcher.InvokeShutdown(); } catch { }
                     if (File.Exists(testFile))
                     {
                         File.Delete(testFile);

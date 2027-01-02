@@ -12,7 +12,6 @@ import dev.glide.core.transport.lan.OwnedBufferStream
 import dev.glide.core.transport.lan.OwnedTransferBuffer
 import dev.glide.core.transport.lan.TransferBufferPool
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -53,6 +52,7 @@ class LanStreamBridge(
     private val activePipes = Collections.synchronizedMap(mutableMapOf<BulkRef, InboundStreamState>())
 
     private class InboundStreamState(
+        val peerId: PeerId,
         val inputStream: ChannelBackedInputStream,
         val expectation: StreamExpectation,
         var receivedBytes: Long = 0L,
@@ -319,7 +319,7 @@ class LanStreamBridge(
         try {
             coroutineScope {
                 // Stage 1 (Dispatchers.IO): Buffered sequential disk/URI read + EOF verification
-                val readerJob = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                val readerJob = launch(Dispatchers.IO) {
                     var totalRead = 0L
                     try {
                         while (true) {
@@ -449,7 +449,7 @@ class LanStreamBridge(
 
         try {
             coroutineScope {
-                val readerJob = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                val readerJob = launch(Dispatchers.IO) {
                     var totalRead = 0L
                     try {
                         while (true) {
@@ -547,7 +547,7 @@ class LanStreamBridge(
         var streamState = activePipes[bulkRef]
         if (streamState == null) {
             val stream = ChannelBackedInputStream(RECEIVE_CHANNEL_CAPACITY)
-            streamState = InboundStreamState(stream, expectation)
+            streamState = InboundStreamState(peerId, stream, expectation)
             activePipes[bulkRef] = streamState
             onIncomingStream(IncomingStream(peerId = peerId, bulkRef = bulkRef, stream = stream))
         }
@@ -599,7 +599,7 @@ class LanStreamBridge(
         var streamState = activePipes[record.bulkRef]
         if (streamState == null) {
             val stream = ChannelBackedInputStream(RECEIVE_CHANNEL_CAPACITY)
-            streamState = InboundStreamState(stream, expectation)
+            streamState = InboundStreamState(peerId, stream, expectation)
             activePipes[record.bulkRef] = streamState
             onIncomingStream(IncomingStream(peerId = peerId, bulkRef = record.bulkRef, stream = stream))
         }
@@ -683,6 +683,28 @@ class LanStreamBridge(
         expectedStreams.remove(bulkRef)
         val pipe = activePipes.remove(bulkRef)
         pipe?.inputStream?.close()
+    }
+
+    fun hasActiveInboundStreams(peerId: PeerId): Boolean =
+        synchronized(activePipes) {
+            activePipes.values.any { it.peerId == peerId }
+        }
+
+    fun failActiveInboundStreams(peerId: PeerId, cause: Throwable) {
+        val toFail = mutableListOf<InboundStreamState>()
+        synchronized(activePipes) {
+            val iterator = activePipes.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.value.peerId == peerId) {
+                    toFail += entry.value
+                    iterator.remove()
+                }
+            }
+        }
+        for (pipe in toFail) {
+            pipe.inputStream.fail(cause)
+        }
     }
 
     override fun close() {

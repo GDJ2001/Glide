@@ -107,11 +107,41 @@ class LocalMediaRepository(context: Context) {
             }.getOrNull()
         }
 
+    private suspend fun getValidatedRecentSelected(): List<LocalMediaEntry> {
+        val cached = quickPrefs.getRecentSelected()
+        if (cached.isEmpty()) return emptyList()
+        val live = ArrayList<LocalMediaEntry>(cached.size)
+        val dead = HashSet<Uri>()
+        for (entry in cached) {
+            if (isUriReadable(entry.uri)) {
+                live += entry
+            } else {
+                dead += entry.uri
+            }
+        }
+        if (dead.isNotEmpty()) {
+            quickPrefs.removeRecentUris(dead)
+        }
+        return live
+    }
+
+    private fun isUriReadable(uri: Uri): Boolean {
+        val hasRow = runCatching {
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)?.use { cursor ->
+                cursor.moveToFirst()
+            } == true
+        }.getOrDefault(false)
+        if (hasRow) return true
+        return runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { true } == true
+        }.getOrDefault(false)
+    }
+
     private suspend fun listAllRecent(limit: Int): List<LocalMediaEntry> {
         val perBucket = (limit / 4).coerceIn(20, 60)
         val combined = buildList {
-            addAll(quickPrefs.getRecentSelected())
-            addAll(queryDownloadsAndFiles(workOnly = false, limit = perBucket))
+            addAll(getValidatedRecentSelected())
+            addAll(queryDownloadsAndFiles(workOnly = false, limit = perBucket, includeAllDownloads = true))
             addAll(queryMediaCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*", false, perBucket))
             addAll(queryMediaCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*", true, perBucket))
             addAll(queryMediaCollection(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio/*", true, perBucket / 2))
@@ -123,11 +153,11 @@ class LocalMediaRepository(context: Context) {
     }
 
     private suspend fun listDocumentsAndPinned(workOnly: Boolean, limit: Int): List<LocalMediaEntry> {
-        val downloads = queryDownloadsAndFiles(workOnly = workOnly, limit = limit)
+        val downloads = queryDownloadsAndFiles(workOnly = workOnly, limit = limit, includeAllDownloads = false)
         val pinned = crawlPinnedFolders(maxPerFolder = 80).filter { entry ->
             if (workOnly) isWorkFile(entry) else isDocumentOrArchiveFile(entry)
         }
-        val recents = quickPrefs.getRecentSelected().filter { entry ->
+        val recents = getValidatedRecentSelected().filter { entry ->
             if (workOnly) isWorkFile(entry) else isDocumentOrArchiveFile(entry)
         }
         return dedupeEntries(recents + downloads + pinned)
@@ -139,7 +169,7 @@ class LocalMediaRepository(context: Context) {
         primary: List<LocalMediaEntry>,
         recentFilter: (LocalMediaEntry) -> Boolean
     ): List<LocalMediaEntry> {
-        val recents = quickPrefs.getRecentSelected().filter(recentFilter)
+        val recents = getValidatedRecentSelected().filter(recentFilter)
         val pinned = crawlPinnedFolders(maxPerFolder = 40).filter(recentFilter)
         return dedupeEntries(recents + primary + pinned)
             .sortedByDescending { it.dateModifiedSec }
@@ -178,21 +208,31 @@ class LocalMediaRepository(context: Context) {
         }
     }
 
-    private fun queryDownloadsAndFiles(workOnly: Boolean, limit: Int): List<LocalMediaEntry> {
+    private fun queryDownloadsAndFiles(
+        workOnly: Boolean,
+        limit: Int,
+        includeAllDownloads: Boolean = false
+    ): List<LocalMediaEntry> {
+        val downloadsUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        } else null
         val collections = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                add(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            if (downloadsUri != null) {
+                add(downloadsUri)
             }
             add(MediaStore.Files.getContentUri("external"))
         }
-        val projection = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.MIME_TYPE,
-            MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME
-        )
+        val projection = buildList {
+            add(MediaStore.MediaColumns._ID)
+            add(MediaStore.MediaColumns.DISPLAY_NAME)
+            add(MediaStore.MediaColumns.SIZE)
+            add(MediaStore.MediaColumns.MIME_TYPE)
+            add(MediaStore.MediaColumns.DATE_MODIFIED)
+            add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.MediaColumns.IS_PENDING)
+            }
+        }.toTypedArray()
         val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
         val results = mutableListOf<LocalMediaEntry>()
         for (collection in collections) {
@@ -204,10 +244,14 @@ class LocalMediaRepository(context: Context) {
                     val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
                     val dateIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                     val bucketIdx = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                    val pendingIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    } else -1
                     var scanned = 0
                     while (cursor.moveToNext() && results.size < limit && scanned < limit * 4) {
                         scanned++
                         if (idIdx < 0) continue
+                        if (pendingIdx >= 0 && cursor.getInt(pendingIdx) != 0) continue
                         val id = cursor.getLong(idIdx)
                         val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: "file_$id"
                         val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
@@ -224,7 +268,12 @@ class LocalMediaRepository(context: Context) {
                             bucketName = bucket ?: "Downloads",
                             sourceLabel = if (collection != MediaStore.Files.getContentUri("external")) "Downloads" else "Files"
                         )
-                        val matches = if (workOnly) isWorkFile(entry) else isDocumentOrArchiveFile(entry)
+                        val isDownloadsCollection = downloadsUri != null && collection == downloadsUri
+                        val matches = when {
+                            includeAllDownloads && isDownloadsCollection -> true
+                            workOnly -> isWorkFile(entry)
+                            else -> isDocumentOrArchiveFile(entry)
+                        }
                         if (matches) {
                             results += entry
                         }

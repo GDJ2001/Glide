@@ -55,7 +55,8 @@ data class DiscoveredHotspotHost(
     val sessionTagHex: String,
     val hasHotspotCredentials: Boolean,
     val rssi: Int,
-    val lastSeenEpochMs: Long
+    val lastSeenEpochMs: Long,
+    val hostRole: String = HotspotInvitationCodec.ROLE_SENDER
 )
 
 /**
@@ -87,6 +88,7 @@ class HotspotBleSignaler(
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advertiseCallback: AdvertiseCallback? = null
+    private var bridgeSsidAdvertiseCallback: AdvertiseCallback? = null
     @Volatile private var hostedChunks: List<ByteArray> = emptyList()
     @Volatile private var hostedSessionTagHex: String? = null
 
@@ -126,7 +128,12 @@ class HotspotBleSignaler(
     }
 
     @SuppressLint("MissingPermission")
-    fun startHosting(senderName: String, invitationUri: String): Boolean {
+    fun startHosting(
+        senderName: String,
+        invitationUri: String,
+        hostRoleOverride: String? = null,
+        bridgeSsid: String? = null
+    ): Boolean {
         if (isClosed) return false
         val bm = bluetoothManager() ?: return false
         val adapter = bm.adapter ?: return false
@@ -142,14 +149,23 @@ class HotspotBleSignaler(
         val tagBytes = ByteArray(4).apply { random.nextBytes(this) }
         val tagHex = tagBytes.joinToString("") { "%02x".format(it) }
         val hasHotspotCreds = invitationUri.startsWith(HotspotInvitationCodec.PREFIX)
+        val resolvedHostRole = resolveHostRole(invitationUri, hostRoleOverride)
+        val effectiveBridgeSsid = bridgeSsid?.takeIf { it.isNotBlank() } ?: resolveBridgeSsid(invitationUri)
 
         synchronized(lock) {
             stopHostingLocked()
             hostedChunks = chunks
             hostedSessionTagHex = tagHex
 
+            val serviceAddedLatch = java.util.concurrent.CountDownLatch(1)
             val server = runCatching {
                 bm.openGattServer(appContext, object : BluetoothGattServerCallback() {
+                    override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+                        if (service?.uuid == GLIDE_HOTSPOT_SERVICE_UUID) {
+                            serviceAddedLatch.countDown()
+                        }
+                    }
+
                     override fun onCharacteristicReadRequest(
                         device: BluetoothDevice,
                         requestId: Int,
@@ -197,6 +213,11 @@ class HotspotBleSignaler(
                 return false
             }
             gattServer = server
+            runCatching {
+                if (!serviceAddedLatch.await(SERVICE_ADD_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    Log.d(TAG, "Proceeding with BLE Hotspot advertising before onServiceAdded callback")
+                }
+            }
 
             val bleAdvertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull()
             if (bleAdvertiser == null) {
@@ -220,7 +241,8 @@ class HotspotBleSignaler(
             val meta = encodeScanMeta(
                 hasHotspotCredentials = hasHotspotCreds,
                 sessionTag = tagBytes,
-                senderName = senderName
+                senderName = senderName,
+                hostRole = resolvedHostRole
             )
             val scanResponse = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
@@ -252,6 +274,45 @@ class HotspotBleSignaler(
                 stopHostingLocked()
                 return false
             }
+
+            // Best-effort secondary non-connectable manufacturer beacon ("G1"/"G2") so Windows
+            // can merge the friendly BLE host with its DIRECT-GL-*/GLIDE-BR1-* Wi-Fi SSID immediately.
+            val ssidBeaconBytes = encodeSuperGlideSsidBeacon(effectiveBridgeSsid)
+            if (ssidBeaconBytes != null) {
+                val secondarySettings = AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setTxPowerLevel(AdvertiseTxPowerLevelHighCompat)
+                    .setConnectable(false)
+                    .setTimeout(0)
+                    .build()
+                val secondaryData = AdvertiseData.Builder()
+                    .setIncludeDeviceName(false)
+                    .setIncludeTxPowerLevel(false)
+                    .addManufacturerData(SUPER_GLIDE_COMPANY_ID, ssidBeaconBytes)
+                    .build()
+                val secondaryCb = object : AdvertiseCallback() {
+                    override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                        Log.d(TAG, "Secondary BLE bridge SSID beacon started")
+                    }
+
+                    override fun onStartFailure(errorCode: Int) {
+                        Log.d(TAG, "Secondary BLE bridge SSID beacon unavailable: $errorCode")
+                        synchronized(lock) {
+                            if (bridgeSsidAdvertiseCallback === this) {
+                                bridgeSsidAdvertiseCallback = null
+                            }
+                        }
+                    }
+                }
+                bridgeSsidAdvertiseCallback = secondaryCb
+                val secondaryStarted = runCatching {
+                    bleAdvertiser.startAdvertising(secondarySettings, secondaryData, secondaryCb)
+                    true
+                }.getOrDefault(false)
+                if (!secondaryStarted) {
+                    bridgeSsidAdvertiseCallback = null
+                }
+            }
             return true
         }
     }
@@ -268,10 +329,15 @@ class HotspotBleSignaler(
         hostedSessionTagHex = null
         val adv = advertiser
         val cb = advertiseCallback
+        val secondaryCb = bridgeSsidAdvertiseCallback
         advertiser = null
         advertiseCallback = null
+        bridgeSsidAdvertiseCallback = null
         if (adv != null && cb != null) {
             runCatching { adv.stopAdvertising(cb) }
+        }
+        if (adv != null && secondaryCb != null) {
+            runCatching { adv.stopAdvertising(secondaryCb) }
         }
         val srv = gattServer
         gattServer = null
@@ -297,6 +363,9 @@ class HotspotBleSignaler(
                     .build(),
                 ScanFilter.Builder()
                     .setManufacturerData(SUPER_GLIDE_COMPANY_ID, SUPER_GLIDE_BLE_MAGIC, SUPER_GLIDE_BLE_MAGIC_MASK)
+                    .build(),
+                ScanFilter.Builder()
+                    .setManufacturerData(SUPER_GLIDE_COMPANY_ID, SUPER_GLIDE_PHONE_BLE_MAGIC, SUPER_GLIDE_BLE_MAGIC_MASK)
                     .build()
             )
             val settings = ScanSettings.Builder()
@@ -375,142 +444,173 @@ class HotspotBleSignaler(
         if (!canScan()) return null
         val device = runCatching { adapter.getRemoteDevice(deviceAddress) }.getOrNull() ?: return null
 
-        // Pausing BLE scan during GATT connection avoids timeouts on Android 8-10 radios.
+        // Pausing BLE scan during GATT connection avoids timeouts on Android 8-14 radios.
         synchronized(lock) {
             pauseHardwareScanLocked()
         }
         try {
-            return withTimeoutOrNull(timeoutMs) {
-                suspendCancellableCoroutine { continuation ->
-                    val completed = AtomicBoolean(false)
-                    val discoverStarted = AtomicBoolean(false)
-                    var gattRef: BluetoothGatt? = null
-                    var expectedTotalChunks = -1
-                    var nextChunkIndex = 0
-                    val chunksByIndex = sortedMapOf<Int, ByteArray>()
+            val deadlineMs = System.currentTimeMillis() + timeoutMs
+            val firstAttemptBudget = (timeoutMs * 6L / 10L).coerceAtLeast(3_000L).coerceAtMost(timeoutMs)
+            val first = fetchInvitationUriOnce(device, firstAttemptBudget)
+            if (first != null) return first
 
-                    fun finish(uri: String?) {
-                        if (!completed.compareAndSet(false, true)) return
-                        runCatching { gattRef?.disconnect() }
-                        runCatching { gattRef?.close() }
-                        if (continuation.isActive) continuation.resume(uri)
-                    }
-
-                    fun triggerDiscover(gatt: BluetoothGatt) {
-                        if (discoverStarted.compareAndSet(false, true)) {
-                            if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
-                                finish(null)
-                            }
-                        }
-                    }
-
-                    fun requestChunk(gatt: BluetoothGatt, index: Int) {
-                        val service = gatt.getService(GLIDE_HOTSPOT_SERVICE_UUID)
-                        val char = service?.getCharacteristic(chunkUuid(index))
-                        if (char == null || !runCatching { gatt.readCharacteristic(char) }.getOrDefault(false)) {
-                            finish(null)
-                        }
-                    }
-
-                    fun handleChunkRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, rawValue: ByteArray?, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS || rawValue == null || rawValue.size < 2) {
-                            finish(null)
-                            return
-                        }
-                        val idx = rawValue[0].toInt() and 0xFF
-                        val total = rawValue[1].toInt() and 0xFF
-                        if (idx != nextChunkIndex || total <= 0 || total > MAX_CHUNKS) {
-                            finish(null)
-                            return
-                        }
-                        if (expectedTotalChunks == -1) expectedTotalChunks = total
-                        else if (expectedTotalChunks != total) {
-                            finish(null)
-                            return
-                        }
-                        chunksByIndex[idx] = rawValue.copyOfRange(2, rawValue.size)
-                        nextChunkIndex++
-                        if (nextChunkIndex < expectedTotalChunks) {
-                            requestChunk(gatt, nextChunkIndex)
-                        } else {
-                            val combined = ByteArrayOutputStream()
-                            for (i in 0 until expectedTotalChunks) {
-                                combined.write(chunksByIndex[i] ?: ByteArray(0))
-                            }
-                            val text = combined.toByteArray().toString(StandardCharsets.UTF_8).trim()
-                                .takeIf { it.isNotEmpty() }
-                            Log.d(TAG, "BLE GATT received ${text?.length ?: 0} chars across $expectedTotalChunks chunks")
-                            finish(text)
-                        }
-                    }
-
-                    val cb = object : BluetoothGattCallback() {
-                        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                            if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
-                                finish(null)
-                                return
-                            }
-                            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                                val mtuRequested = runCatching { gatt.requestMtu(512) }.getOrDefault(false)
-                                if (!mtuRequested) {
-                                    triggerDiscover(gatt)
-                                }
-                            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                                finish(null)
-                            }
-                        }
-
-                        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-                            triggerDiscover(gatt)
-                        }
-
-                        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                            if (status != BluetoothGatt.GATT_SUCCESS) {
-                                finish(null)
-                                return
-                            }
-                            requestChunk(gatt, 0)
-                        }
-
-                        @Deprecated("Deprecated in Android 13, needed for API 26-32")
-                        @Suppress("DEPRECATION")
-                        override fun onCharacteristicRead(
-                            gatt: BluetoothGatt,
-                            characteristic: BluetoothGattCharacteristic,
-                            status: Int
-                        ) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
-                            handleChunkRead(gatt, characteristic, characteristic.value, status)
-                        }
-
-                        override fun onCharacteristicRead(
-                            gatt: BluetoothGatt,
-                            characteristic: BluetoothGattCharacteristic,
-                            value: ByteArray,
-                            status: Int
-                        ) {
-                            handleChunkRead(gatt, characteristic, value, status)
-                        }
-                    }
-
-                    gattRef = runCatching {
-                        device.connectGatt(appContext, false, cb, BluetoothDevice.TRANSPORT_LE)
-                    }.getOrNull()
-                    if (gattRef == null) {
-                        finish(null)
-                        return@suspendCancellableCoroutine
-                    }
-                    continuation.invokeOnCancellation {
-                        if (completed.compareAndSet(false, true)) {
-                            runCatching { gattRef?.disconnect() }
-                            runCatching { gattRef?.close() }
-                        }
-                    }
-                }
-            }
+            val remaining = deadlineMs - System.currentTimeMillis()
+            if (isClosed || remaining <= GATT_RETRY_DELAY_MS + 1_000L) return null
+            delay(GATT_RETRY_DELAY_MS)
+            val retryBudget = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+            return fetchInvitationUriOnce(device, retryBudget)
         } finally {
             if (wantScanning && !isClosed) {
                 startScanning()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun fetchInvitationUriOnce(
+        device: BluetoothDevice,
+        attemptTimeoutMs: Long
+    ): String? = withTimeoutOrNull(attemptTimeoutMs) {
+        suspendCancellableCoroutine { continuation ->
+            val completed = AtomicBoolean(false)
+            val discoverStarted = AtomicBoolean(false)
+            var gattRef: BluetoothGatt? = null
+            var mtuWatchdogJob: Job? = null
+            var expectedTotalChunks = -1
+            var nextChunkIndex = 0
+            val chunksByIndex = sortedMapOf<Int, ByteArray>()
+
+            fun finish(uri: String?) {
+                if (!completed.compareAndSet(false, true)) return
+                mtuWatchdogJob?.cancel()
+                mtuWatchdogJob = null
+                runCatching { gattRef?.disconnect() }
+                runCatching { gattRef?.close() }
+                if (continuation.isActive) continuation.resume(uri)
+            }
+
+            fun triggerDiscover(gatt: BluetoothGatt) {
+                mtuWatchdogJob?.cancel()
+                mtuWatchdogJob = null
+                if (discoverStarted.compareAndSet(false, true)) {
+                    if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
+                        finish(null)
+                    }
+                }
+            }
+
+            fun requestChunk(gatt: BluetoothGatt, index: Int) {
+                val service = gatt.getService(GLIDE_HOTSPOT_SERVICE_UUID)
+                val char = service?.getCharacteristic(chunkUuid(index))
+                if (char == null || !runCatching { gatt.readCharacteristic(char) }.getOrDefault(false)) {
+                    finish(null)
+                }
+            }
+
+            fun handleChunkRead(gatt: BluetoothGatt, rawValue: ByteArray?, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS || rawValue == null || rawValue.size < 2) {
+                    finish(null)
+                    return
+                }
+                val idx = rawValue[0].toInt() and 0xFF
+                val total = rawValue[1].toInt() and 0xFF
+                if (idx != nextChunkIndex || total <= 0 || total > MAX_CHUNKS) {
+                    finish(null)
+                    return
+                }
+                if (expectedTotalChunks == -1) expectedTotalChunks = total
+                else if (expectedTotalChunks != total) {
+                    finish(null)
+                    return
+                }
+                chunksByIndex[idx] = rawValue.copyOfRange(2, rawValue.size)
+                nextChunkIndex++
+                if (nextChunkIndex < expectedTotalChunks) {
+                    requestChunk(gatt, nextChunkIndex)
+                } else {
+                    val combined = ByteArrayOutputStream()
+                    for (i in 0 until expectedTotalChunks) {
+                        combined.write(chunksByIndex[i] ?: ByteArray(0))
+                    }
+                    val text = combined.toByteArray().toString(StandardCharsets.UTF_8).trim()
+                        .takeIf { it.isNotEmpty() }
+                    Log.d(TAG, "BLE GATT received ${text?.length ?: 0} chars across $expectedTotalChunks chunks")
+                    finish(text)
+                }
+            }
+
+            val cb = object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
+                        finish(null)
+                        return
+                    }
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        val mtuRequested = runCatching { gatt.requestMtu(512) }.getOrDefault(false)
+                        if (!mtuRequested) {
+                            triggerDiscover(gatt)
+                        } else {
+                            mtuWatchdogJob?.cancel()
+                            mtuWatchdogJob = coroutineScope.launch {
+                                delay(MTU_FALLBACK_DELAY_MS)
+                                if (!completed.get() && !discoverStarted.get()) {
+                                    Log.d(TAG, "BLE MTU callback delayed; starting service discovery fallback")
+                                    triggerDiscover(gatt)
+                                }
+                            }
+                        }
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        finish(null)
+                    }
+                }
+
+                override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                    triggerDiscover(gatt)
+                }
+
+                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        finish(null)
+                        return
+                    }
+                    requestChunk(gatt, 0)
+                }
+
+                @Deprecated("Deprecated in Android 13, needed for API 26-32")
+                @Suppress("DEPRECATION")
+                override fun onCharacteristicRead(
+                    gatt: BluetoothGatt,
+                    characteristic: BluetoothGattCharacteristic,
+                    status: Int
+                ) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+                    handleChunkRead(gatt, characteristic.value, status)
+                }
+
+                override fun onCharacteristicRead(
+                    gatt: BluetoothGatt,
+                    characteristic: BluetoothGattCharacteristic,
+                    value: ByteArray,
+                    status: Int
+                ) {
+                    handleChunkRead(gatt, value, status)
+                }
+            }
+
+            gattRef = runCatching {
+                device.connectGatt(appContext, false, cb, BluetoothDevice.TRANSPORT_LE)
+            }.getOrNull()
+            if (gattRef == null) {
+                finish(null)
+                return@suspendCancellableCoroutine
+            }
+            continuation.invokeOnCancellation {
+                if (completed.compareAndSet(false, true)) {
+                    mtuWatchdogJob?.cancel()
+                    mtuWatchdogJob = null
+                    runCatching { gattRef?.disconnect() }
+                    runCatching { gattRef?.close() }
+                }
             }
         }
     }
@@ -534,26 +634,40 @@ class HotspotBleSignaler(
         val address = result.device?.address?.takeIf { it.isNotBlank() } ?: return
         val serviceData = result.scanRecord?.getServiceData(ParcelUuid(GLIDE_HOTSPOT_META_UUID))
         val parsedMeta = serviceData?.let(::decodeScanMeta)
-        val tagHex = parsedMeta?.sessionTagHex ?: address
-        if (tagHex == hostedSessionTagHex) return
+        val tagHex = parsedMeta?.sessionTagHex
+        if (tagHex != null && tagHex == hostedSessionTagHex) return
 
         val now = System.currentTimeMillis()
         synchronized(lock) {
-            val existing = hostsByKey[tagHex]
-            val resolvedName = parsedMeta?.senderName?.takeIf { it.isNotBlank() }
-                ?: existing?.senderName?.takeIf { it.isNotBlank() }
-                ?: DEFAULT_SENDER_LABEL
-            hostsByKey[tagHex] = DiscoveredHotspotHost(
-                id = tagHex,
-                deviceAddress = address,
-                senderName = resolvedName,
-                sessionTagHex = tagHex,
-                hasHotspotCredentials = parsedMeta?.hasHotspotCredentials ?: existing?.hasHotspotCredentials ?: true,
+            upsertDiscoveredHostLocked(
+                address = address,
+                parsedMeta = parsedMeta,
                 rssi = result.rssi,
-                lastSeenEpochMs = now
+                nowMs = now
             )
             publishSortedHostsLocked()
         }
+    }
+
+    internal fun upsertDiscoveredHostForTesting(
+        address: String,
+        parsedMeta: ParsedMeta?,
+        rssi: Int,
+        nowMs: Long
+    ) {
+        synchronized(lock) {
+            upsertDiscoveredHostIntoMap(hostsByKey, hostedSessionTagHex, address, parsedMeta, rssi, nowMs)
+            publishSortedHostsLocked()
+        }
+    }
+
+    private fun upsertDiscoveredHostLocked(
+        address: String,
+        parsedMeta: ParsedMeta?,
+        rssi: Int,
+        nowMs: Long
+    ) {
+        upsertDiscoveredHostIntoMap(hostsByKey, hostedSessionTagHex, address, parsedMeta, rssi, nowMs)
     }
 
     private fun pruneStaleHosts() {
@@ -611,7 +725,8 @@ class HotspotBleSignaler(
     internal data class ParsedMeta(
         val hasHotspotCredentials: Boolean,
         val sessionTagHex: String,
-        val senderName: String
+        val senderName: String,
+        val hostRole: String = HotspotInvitationCodec.ROLE_SENDER
     )
 
     data class DiscoveredSuperGlideBleBeacon(
@@ -623,19 +738,63 @@ class HotspotBleSignaler(
     companion object {
         private const val TAG = "HotspotBleSignaler"
         private const val AdvertiseTxPowerLevelHighCompat = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+        private const val SERVICE_ADD_WAIT_MS = 400L
+        private const val MTU_FALLBACK_DELAY_MS = 1_200L
+        private const val GATT_RETRY_DELAY_MS = 350L
 
         const val SUPER_GLIDE_COMPANY_ID: Int = 0xFFFF
         internal val SUPER_GLIDE_BLE_MAGIC: ByteArray = byteArrayOf('G'.code.toByte(), '1'.code.toByte())
+        internal val SUPER_GLIDE_PHONE_BLE_MAGIC: ByteArray = byteArrayOf('G'.code.toByte(), '2'.code.toByte())
         internal val SUPER_GLIDE_BLE_MAGIC_MASK: ByteArray = byteArrayOf(0xFF.toByte(), 0xFF.toByte())
 
         fun decodeSuperGlideSsidBeacon(bytes: ByteArray): String? {
             if (bytes.size !in 7..23) return null
-            if (bytes[0] != 'G'.code.toByte() || bytes[1] != '1'.code.toByte()) return null
+            if (bytes[0] != 'G'.code.toByte()) return null
+            val prefix = when (bytes[1]) {
+                '1'.code.toByte() -> dev.glide.core.pairing.GlideHotspotBridgeCodec.SSID_PREFIX
+                '2'.code.toByte() -> dev.glide.core.pairing.GlideHotspotBridgeCodec.PHONE_DIRECT_SSID_PREFIX
+                else -> return null
+            }
             val nonce = String(bytes, 2, 4, StandardCharsets.US_ASCII)
             val slug = String(bytes, 6, bytes.size - 6, StandardCharsets.US_ASCII).trim()
             if (slug.isEmpty()) return null
-            val ssid = "${dev.glide.core.pairing.GlideHotspotBridgeCodec.SSID_PREFIX}$nonce-$slug"
+            val ssid = "$prefix$nonce-$slug"
             return ssid.takeIf { dev.glide.core.pairing.GlideHotspotBridgeCodec.tryParseBridgeSsid(it) != null }
+        }
+
+        internal fun encodeSuperGlideSsidBeacon(bridgeSsid: String?): ByteArray? {
+            val parsed = dev.glide.core.pairing.GlideHotspotBridgeCodec.tryParseBridgeSsid(bridgeSsid?.trim())
+                ?: return null
+            val magic = when (parsed.hostPlatform) {
+                dev.glide.core.pairing.GlideBridgeHostPlatform.Phone -> "G2"
+                dev.glide.core.pairing.GlideBridgeHostPlatform.Desktop -> "G1"
+            }
+            val ascii = (magic + parsed.sessionNonce + parsed.hostDisplayName).toByteArray(StandardCharsets.US_ASCII)
+            if (ascii.size !in 7..23) return null
+            return ascii
+        }
+
+        private fun resolveBridgeSsid(invitationUri: String): String? {
+            if (!invitationUri.startsWith(HotspotInvitationCodec.PREFIX)) return null
+            return runCatching {
+                HotspotInvitationCodec.decode(invitationUri, clockSkewGraceSeconds = 300L).ssid
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+
+        private fun resolveHostRole(invitationUri: String, hostRoleOverride: String?): String {
+            if (!hostRoleOverride.isNullOrBlank()) return hostRoleOverride
+            if (invitationUri.startsWith("glide://pair/v2#")) {
+                return HotspotInvitationCodec.ROLE_PAIR_ONLY
+            }
+            if (invitationUri.startsWith(HotspotInvitationCodec.PREFIX)) {
+                val decoded = runCatching {
+                    HotspotInvitationCodec.decode(invitationUri, clockSkewGraceSeconds = 300L)
+                }.getOrNull()
+                if (decoded != null) {
+                    return if (decoded.isPairOnly) HotspotInvitationCodec.ROLE_PAIR_ONLY else decoded.hostRole
+                }
+            }
+            return HotspotInvitationCodec.ROLE_SENDER
         }
 
         val GLIDE_HOTSPOT_SERVICE_UUID: UUID = UUID.fromString("7e576c69-6465-486f-7473-706f74563100")
@@ -675,19 +834,85 @@ class HotspotBleSignaler(
 
         private const val META_VERSION: Byte = 0x01
         private const val FLAG_HOTSPOT_CREDENTIALS: Int = 0x01
+        private const val FLAG_ROLE_PAIR_ONLY: Int = 0x02
+        private const val FLAG_ROLE_RECEIVER: Int = 0x04
         private const val MAX_SENDER_NAME_BYTES = 18
         private const val STALE_HOST_MS = 12_000L
-        private const val DEFAULT_GATT_TIMEOUT_MS = 10_000L
-        private const val DEFAULT_SENDER_LABEL = "Glide Sender"
+        private const val DEFAULT_GATT_TIMEOUT_MS = 12_000L
+        private const val DEFAULT_SENDER_LABEL = "Glide Device"
+
+        internal fun upsertDiscoveredHostIntoMap(
+            hostsByKey: LinkedHashMap<String, DiscoveredHotspotHost>,
+            hostedSessionTagHex: String?,
+            address: String,
+            parsedMeta: ParsedMeta?,
+            rssi: Int,
+            nowMs: Long
+        ) {
+            if (parsedMeta != null) {
+                val tagHex = parsedMeta.sessionTagHex
+                if (tagHex == hostedSessionTagHex) return
+                val existingByTag = hostsByKey[tagHex]
+                val existingByAddrKeys = hostsByKey.entries
+                    .filter { (key, host) ->
+                        key != tagHex && host.deviceAddress.equals(address, ignoreCase = true)
+                    }
+                    .map { it.key }
+                for (staleKey in existingByAddrKeys) {
+                    hostsByKey.remove(staleKey)
+                }
+                val resolvedName = parsedMeta.senderName.takeIf { it.isNotBlank() }
+                    ?: existingByTag?.senderName?.takeIf { it.isNotBlank() }
+                    ?: DEFAULT_SENDER_LABEL
+                hostsByKey[tagHex] = DiscoveredHotspotHost(
+                    id = tagHex,
+                    deviceAddress = address,
+                    senderName = resolvedName,
+                    sessionTagHex = tagHex,
+                    hasHotspotCredentials = parsedMeta.hasHotspotCredentials,
+                    rssi = rssi,
+                    lastSeenEpochMs = nowMs,
+                    hostRole = parsedMeta.hostRole
+                )
+                return
+            }
+
+            val existingEntry = hostsByKey.entries.firstOrNull { (_, host) ->
+                host.deviceAddress.equals(address, ignoreCase = true)
+            }
+            if (existingEntry != null) {
+                hostsByKey[existingEntry.key] = existingEntry.value.copy(
+                    rssi = rssi,
+                    lastSeenEpochMs = nowMs
+                )
+                return
+            }
+
+            hostsByKey[address] = DiscoveredHotspotHost(
+                id = address,
+                deviceAddress = address,
+                senderName = DEFAULT_SENDER_LABEL,
+                sessionTagHex = address,
+                hasHotspotCredentials = true,
+                rssi = rssi,
+                lastSeenEpochMs = nowMs,
+                hostRole = HotspotInvitationCodec.ROLE_SENDER
+            )
+        }
 
         internal fun encodeScanMeta(
             hasHotspotCredentials: Boolean,
             sessionTag: ByteArray,
-            senderName: String
+            senderName: String,
+            hostRole: String = HotspotInvitationCodec.ROLE_SENDER
         ): ByteArray {
             require(sessionTag.size == 4) { "sessionTag must be 4 bytes" }
             val truncatedName = truncateUtf8(senderName.trim().ifEmpty { DEFAULT_SENDER_LABEL }, MAX_SENDER_NAME_BYTES)
-            val flags = if (hasHotspotCredentials) FLAG_HOTSPOT_CREDENTIALS else 0
+            var flags = if (hasHotspotCredentials) FLAG_HOTSPOT_CREDENTIALS else 0
+            when (hostRole) {
+                HotspotInvitationCodec.ROLE_PAIR_ONLY -> flags = flags or FLAG_ROLE_PAIR_ONLY
+                HotspotInvitationCodec.ROLE_RECEIVER -> flags = flags or FLAG_ROLE_RECEIVER
+            }
             return ByteArray(6 + truncatedName.size).also { out ->
                 out[0] = META_VERSION
                 out[1] = flags.toByte()
@@ -698,7 +923,13 @@ class HotspotBleSignaler(
 
         internal fun decodeScanMeta(bytes: ByteArray): ParsedMeta? {
             if (bytes.size < 6 || bytes[0] != META_VERSION) return null
-            val hasCreds = (bytes[1].toInt() and FLAG_HOTSPOT_CREDENTIALS) != 0
+            val rawFlags = bytes[1].toInt() and 0xFF
+            val hasCreds = (rawFlags and FLAG_HOTSPOT_CREDENTIALS) != 0
+            val hostRole = when {
+                (rawFlags and FLAG_ROLE_PAIR_ONLY) != 0 -> HotspotInvitationCodec.ROLE_PAIR_ONLY
+                (rawFlags and FLAG_ROLE_RECEIVER) != 0 -> HotspotInvitationCodec.ROLE_RECEIVER
+                else -> HotspotInvitationCodec.ROLE_SENDER
+            }
             val tagHex = bytes.copyOfRange(2, 6).joinToString("") { "%02x".format(it) }
             val name = if (bytes.size > 6) {
                 String(bytes, 6, bytes.size - 6, StandardCharsets.UTF_8).trim()
@@ -706,7 +937,8 @@ class HotspotBleSignaler(
             return ParsedMeta(
                 hasHotspotCredentials = hasCreds,
                 sessionTagHex = tagHex,
-                senderName = name
+                senderName = name,
+                hostRole = hostRole
             )
         }
 

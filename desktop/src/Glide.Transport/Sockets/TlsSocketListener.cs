@@ -42,7 +42,10 @@ public sealed class TlsSocketConnection : IAsyncDisposable
 
     public void AbortTransport()
     {
-        try { TcpClient.Client?.Close(0); } catch { }
+        // Queue a reliable TCP FIN before closing so the remote peer always receives
+        // EOF even over lossy Wi-Fi (Socket.Close(0) emits a single unretransmitted RST
+        // that can leave the receiver stuck in ESTABLISHED).
+        try { TcpClient.Client?.Shutdown(SocketShutdown.Both); } catch { }
         try { TcpClient.Close(); } catch { }
         try { SslStream.Close(); } catch { }
     }

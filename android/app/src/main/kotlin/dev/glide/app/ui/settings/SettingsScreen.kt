@@ -82,7 +82,9 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onPairDevice: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    missingRequiredPermissionsCount: Int = 0,
+    onManagePermissions: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val scrollState = rememberScrollState()
@@ -215,6 +217,11 @@ fun SettingsScreen(
 
             // 5. Nearby & Local Privacy Section
             NearbyPrivacySection(
+                missingRequiredPermissionsCount = missingRequiredPermissionsCount,
+                onManagePermissionsClick = {
+                    haptics.performSelection()
+                    onManagePermissions()
+                },
                 onViewDiagnosticsClick = {
                     haptics.performSelection()
                     viewModel.showNearbyDiagnostics()
@@ -346,7 +353,11 @@ fun SettingsScreen(
     if (uiState.isNearbyDiagnosticsOpen) {
         NearbyDiagnosticsDialog(
             diagnostics = uiState.nearbyDiagnostics,
-            onDismiss = { viewModel.dismissNearbyDiagnostics() }
+            onDismiss = { viewModel.dismissNearbyDiagnostics() },
+            onAllowPermissions = {
+                viewModel.dismissNearbyDiagnostics()
+                onManagePermissions()
+            }
         )
     }
 
@@ -749,11 +760,13 @@ private fun PrivateStorageSection(
 
 @Composable
 private fun NearbyPrivacySection(
+    missingRequiredPermissionsCount: Int,
+    onManagePermissionsClick: () -> Unit,
     onViewDiagnosticsClick: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            text = "Diagnostics",
+            text = "Permissions & Diagnostics",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.primary
@@ -769,6 +782,45 @@ private fun NearbyPrivacySection(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (missingRequiredPermissionsCount == 0) {
+                            "All required permissions allowed"
+                        } else if (missingRequiredPermissionsCount == 1) {
+                            "1 required permission not allowed"
+                        } else {
+                            "$missingRequiredPermissionsCount required permissions not allowed"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (missingRequiredPermissionsCount == 0) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                OutlinedButton(
+                    onClick = onManagePermissionsClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = "Manage app permissions"
+                        }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Security,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Manage permissions")
+                }
                 OutlinedButton(
                     onClick = onViewDiagnosticsClick,
                     modifier = Modifier
@@ -884,7 +936,8 @@ private fun AboutSection(
 @Composable
 private fun NearbyDiagnosticsDialog(
     diagnostics: NearbyDiagnosticsState,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onAllowPermissions: () -> Unit = {}
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -948,6 +1001,18 @@ private fun NearbyDiagnosticsDialog(
             ) {
                 Text("Close")
             }
+        },
+        dismissButton = if (!diagnostics.permissionsGranted) {
+            {
+                TextButton(
+                    onClick = onAllowPermissions,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Allow permissions")
+                }
+            }
+        } else {
+            null
         }
     )
 }

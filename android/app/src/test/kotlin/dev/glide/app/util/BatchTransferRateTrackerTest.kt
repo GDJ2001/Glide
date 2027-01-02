@@ -193,4 +193,31 @@ class BatchTransferRateTrackerTest {
         assertEquals(null, stalledSnap.estimatedRemainingMs)
         assertEquals(4100L, stalledSnap.elapsedMs)
     }
+
+    @Test
+    fun etaBootstrapRamp_dropsPromptlyWhenSpeedJumpsFromBluetoothToFastLink() {
+        val tracker = createTracker(minSampleIntervalMs = 200L, emaAlpha = 0.25)
+        val total = 5_000_000L
+
+        virtualTimeMs = 0L
+        tracker.updateProgress(cumulativeBatchBytes = 0L, totalBytes = total)
+
+        // Two slow bootstrap samples (~1 KB/s -> ETA ~5000s / ~1h 23m).
+        virtualTimeMs = 1000L
+        tracker.updateProgress(cumulativeBatchBytes = 1_000L, totalBytes = total)
+        virtualTimeMs = 2000L
+        val slowSnap = tracker.updateProgress(cumulativeBatchBytes = 2_000L, totalBytes = total)
+        assertTrue("Expected initial slow ETA > 1h", (slowSnap.estimatedRemainingMs ?: 0L) > 3_600_000L)
+
+        // Speed ramps up to 45,400 B/s over subsequent intervals -> ETA must drop promptly to < 150s.
+        var bytes = 2_000L
+        var lastSnap = slowSnap
+        for (step in 1..15) {
+            virtualTimeMs += 500L
+            bytes += 22_700L
+            lastSnap = tracker.updateProgress(cumulativeBatchBytes = bytes, totalBytes = total)
+        }
+        val etaMs = lastSnap.estimatedRemainingMs ?: error("Expected non-null ETA after ramp")
+        assertTrue("Expected ETA < 150000ms after speed ramp, got ${etaMs}ms", etaMs < 150_000L)
+    }
 }

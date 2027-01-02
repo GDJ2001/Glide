@@ -5,22 +5,30 @@ import java.text.Normalizer
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+enum class GlideBridgeHostPlatform {
+    Desktop,
+    Phone
+}
+
 data class GlideBridgeCredentials(
     val ssid: String,
     val passphrase: String,
     val hostDisplayName: String,
     val sessionNonce: String,
-    val security: String
+    val security: String,
+    val hostPlatform: GlideBridgeHostPlatform = GlideBridgeHostPlatform.Desktop
 )
 
 data class GlideBridgeBeaconInfo(
     val ssid: String,
     val hostDisplayName: String,
-    val sessionNonce: String
+    val sessionNonce: String,
+    val hostPlatform: GlideBridgeHostPlatform = GlideBridgeHostPlatform.Desktop
 )
 
 /**
- * Pure Kotlin JVM protocol codec for Glide Direct Bridge (`GLIDE-BR1-<Nonce4>-<HostSlug>`).
+ * Pure Kotlin JVM protocol codec for Glide Hotspot Share (`GLIDE-BR1-<Nonce4>-<HostSlug>` for PCs
+ * and `DIRECT-GL-<Nonce4>-<HostSlug>` for Android Wi-Fi Direct Autonomous GO phones).
  * Matches `Glide.Core.Pairing.GlideHotspotBridgeCodec` byte-for-byte so Android phones and
  * Windows/Linux laptops can associate over offline hotspots with zero password typing.
  *
@@ -31,6 +39,7 @@ data class GlideBridgeBeaconInfo(
  */
 object GlideHotspotBridgeCodec {
     const val SSID_PREFIX = "GLIDE-BR1-"
+    const val PHONE_DIRECT_SSID_PREFIX = "DIRECT-GL-"
     const val MAX_SSID_BYTES = 32
     const val NONCE_LENGTH = 4
     const val DERIVED_PASSPHRASE_LENGTH = 16
@@ -44,8 +53,9 @@ object GlideHotspotBridgeCodec {
         "Glide.DirectBridge.V1.WPA2KeyDerivation".toByteArray(Charsets.UTF_8)
     private val secureRandom = SecureRandom()
 
-    fun sanitizeHostSlug(rawName: String?): String {
-        if (rawName.isNullOrBlank()) return "PC"
+    fun sanitizeHostSlug(rawName: String?, fallback: String = "PC"): String {
+        val safeFallback = fallback.trim().ifEmpty { "PC" }
+        if (rawName.isNullOrBlank()) return safeFallback
 
         val decomposed = Normalizer.normalize(rawName.trim(), Normalizer.Form.NFD)
         val sb = StringBuilder(minOf(MAX_SLUG_LENGTH, decomposed.length))
@@ -69,7 +79,7 @@ object GlideHotspotBridgeCodec {
         }
 
         val slug = sb.toString().trim('-')
-        return if (slug.isEmpty()) "PC" else slug
+        return if (slug.isEmpty()) safeFallback else slug
     }
 
     fun createSessionCredentials(
@@ -77,7 +87,7 @@ object GlideHotspotBridgeCodec {
         nonceOverride: String? = null
     ): GlideBridgeCredentials {
         val nonce = normalizeOrGenerateNonce(nonceOverride)
-        val slug = sanitizeHostSlug(hostDeviceName)
+        val slug = sanitizeHostSlug(hostDeviceName, fallback = "PC")
         val ssid = "$SSID_PREFIX$nonce-$slug"
         val passphrase = deriveBridgePassphrase(ssid)
         return GlideBridgeCredentials(
@@ -85,7 +95,26 @@ object GlideHotspotBridgeCodec {
             passphrase = passphrase,
             hostDisplayName = slug,
             sessionNonce = nonce,
-            security = HotspotInvitationCodec.SECURITY_WPA2
+            security = HotspotInvitationCodec.SECURITY_WPA2,
+            hostPlatform = GlideBridgeHostPlatform.Desktop
+        )
+    }
+
+    fun createPhoneDirectSessionCredentials(
+        hostDeviceName: String?,
+        nonceOverride: String? = null
+    ): GlideBridgeCredentials {
+        val nonce = normalizeOrGenerateNonce(nonceOverride)
+        val slug = sanitizeHostSlug(hostDeviceName, fallback = "Phone")
+        val ssid = "$PHONE_DIRECT_SSID_PREFIX$nonce-$slug"
+        val passphrase = deriveBridgePassphrase(ssid)
+        return GlideBridgeCredentials(
+            ssid = ssid,
+            passphrase = passphrase,
+            hostDisplayName = slug,
+            sessionNonce = nonce,
+            security = HotspotInvitationCodec.SECURITY_WPA2,
+            hostPlatform = GlideBridgeHostPlatform.Phone
         )
     }
 
@@ -93,12 +122,25 @@ object GlideHotspotBridgeCodec {
         if (ssid.isNullOrEmpty()) return null
         if (ssid.toByteArray(Charsets.UTF_8).size > MAX_SSID_BYTES) return null
         if (ssid.any { it.isISOControl() }) return null
-        if (!ssid.startsWith(SSID_PREFIX)) return null
 
-        val minLength = SSID_PREFIX.length + NONCE_LENGTH + 2
+        val prefixLength: Int
+        val platform: GlideBridgeHostPlatform
+        when {
+            ssid.startsWith(SSID_PREFIX) -> {
+                prefixLength = SSID_PREFIX.length
+                platform = GlideBridgeHostPlatform.Desktop
+            }
+            ssid.startsWith(PHONE_DIRECT_SSID_PREFIX) -> {
+                prefixLength = PHONE_DIRECT_SSID_PREFIX.length
+                platform = GlideBridgeHostPlatform.Phone
+            }
+            else -> return null
+        }
+
+        val minLength = prefixLength + NONCE_LENGTH + 2
         if (ssid.length < minLength) return null
 
-        val nonceStart = SSID_PREFIX.length
+        val nonceStart = prefixLength
         val nonce = ssid.substring(nonceStart, nonceStart + NONCE_LENGTH)
         if (nonce.any { !isAsciiLetterOrDigit(it) }) return null
 
@@ -111,12 +153,24 @@ object GlideHotspotBridgeCodec {
         return GlideBridgeBeaconInfo(
             ssid = ssid,
             hostDisplayName = slug,
-            sessionNonce = nonce
+            sessionNonce = nonce,
+            hostPlatform = platform
         )
     }
 
     fun tryGetSessionTag(ssid: String?): String? =
         tryParseBridgeSsid(ssid)?.sessionNonce
+
+    fun isEphemeralHotspotSsid(ssid: String?): Boolean {
+        if (ssid.isNullOrBlank()) return false
+        val trimmed = ssid.trim()
+        return tryParseBridgeSsid(trimmed) != null ||
+            trimmed.startsWith("GLIDE-", ignoreCase = true) ||
+            trimmed.startsWith(PHONE_DIRECT_SSID_PREFIX, ignoreCase = true) ||
+            (trimmed.startsWith("DIRECT-", ignoreCase = true) &&
+                trimmed.contains("GLIDE", ignoreCase = true)) ||
+            trimmed.startsWith("AndroidShare_", ignoreCase = true)
+    }
 
     fun deriveBridgePassphrase(bridgeSsid: String): String {
         require(tryParseBridgeSsid(bridgeSsid) != null) {

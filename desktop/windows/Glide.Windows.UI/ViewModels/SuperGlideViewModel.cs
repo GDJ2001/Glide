@@ -48,7 +48,12 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     public DesktopPairingCoordinator PairingCoordinator => _pairing;
 
     public ObservableCollection<HotspotPeerRowViewModel> SuperGlidePeers { get; } = [];
+    public ObservableCollection<GlideQuickConnectTargetViewModel> GlideHotspots { get; } = [];
     public ObservableCollection<DiscoveredHotspotViewModel> VisibleNetworks { get; } = [];
+
+    public bool HasGlideHotspots => GlideHotspots.Count > 0;
+    public bool HasNoGlideHotspots => GlideHotspots.Count == 0;
+    public bool HasManualNetworks => VisibleNetworks.Count > 0;
 
     public RelayCommand ShowOwnSuperGlideCodeCommand { get; }
     public RelayCommand RefreshOwnSuperGlideCodeCommand { get; }
@@ -154,6 +159,10 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
     public bool IsShowingOwnPairCode => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetReady;
     public bool HasPendingApproval => _pairing.Snapshot.Phase == DesktopPairingPhase.TargetApproval;
     public bool IsOwnPairVerifying => _pairing.Snapshot.Phase == DesktopPairingPhase.Verifying && _activeInlinePairingRow == null;
+    public string OwnPairVerifyingMessage =>
+        string.IsNullOrWhiteSpace(_pairing.Snapshot.PeerName)
+            ? "Connecting and verifying on Hotspot Share…"
+            : $"Waiting for approval on {_pairing.Snapshot.PeerName}…";
     public bool IsOwnPairResultVisible => _pairing.Snapshot.Phase is DesktopPairingPhase.Success or DesktopPairingPhase.Failed && _activeInlinePairingRow == null;
     public string OwnPairCode => _pairing.Snapshot.Code;
     public string OwnPairCodeExpiryText => _pairing.Snapshot.ExpiryText;
@@ -309,19 +318,83 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
         }
     }
 
-    public void RebuildVisibleNetworks(IReadOnlyList<DiscoveredHotspotNetwork> networks, bool showAllWifi)
+    public void RebuildVisibleNetworks(IReadOnlyList<DiscoveredHotspotNetwork> networks, bool showAllWifi) =>
+        RebuildHotspotCatalog(networks, Array.Empty<DiscoveredBleGlideHotspot>(), showAllWifi);
+
+    public void RebuildHotspotCatalog(
+        IReadOnlyList<DiscoveredHotspotNetwork> wifiNetworks,
+        IReadOnlyList<DiscoveredBleGlideHotspot> bleHosts,
+        bool showAllWifi)
     {
-        bool hasStrong5Ghz = networks.Any(static n =>
+        bool hasStrong5Ghz = wifiNetworks.Any(static n =>
             WifiTechnologyAdvisor.IsHighFrequencyBand(n.Band) && n.SignalPercent >= 56);
 
+        var matchedBleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var normalizedBleHosts = DeduplicateBleHosts(bleHosts);
+
+        // Column 1: Application-originated hotspots (GLIDE-BR1-*, DIRECT-GL-*, GLIDE-*, AndroidShare_*, BLE hosts).
+        GlideHotspots.Clear();
+        List<DiscoveredHotspotNetwork> appHotspotNetworks = wifiNetworks.Where(static n => n.IsGlideHotspot).ToList();
+        List<DiscoveredHotspotNetwork> nonAndroidShareAppNetworks = appHotspotNetworks
+            .Where(static n => n.Kind != DiscoveredHotspotKind.AndroidLocalHotspot)
+            .ToList();
+        List<DiscoveredHotspotNetwork> androidShareNetworks = appHotspotNetworks
+            .Where(static n => n.Kind == DiscoveredHotspotKind.AndroidLocalHotspot)
+            .ToList();
+
+        foreach (DiscoveredHotspotNetwork net in nonAndroidShareAppNetworks)
+        {
+            DiscoveredBleGlideHotspot? matchingBle = normalizedBleHosts.FirstOrDefault(b =>
+                !matchedBleIds.Contains(b.Id) &&
+                BleHostMatchesWifiNetwork(b, net));
+            if (matchingBle != null)
+            {
+                matchedBleIds.Add(matchingBle.Id);
+            }
+            GlideHotspots.Add(new GlideQuickConnectTargetViewModel(net, matchingBle, _localCapability));
+        }
+
+        List<DiscoveredBleGlideHotspot> unmatchedBlePhoneGatt = normalizedBleHosts
+            .Where(b => !matchedBleIds.Contains(b.Id) &&
+                        b.HostPlatform == GlideBridgeHostPlatform.Phone &&
+                        b.HasGattInvitation)
+            .ToList();
+
+        if (androidShareNetworks.Count == 1 && unmatchedBlePhoneGatt.Count == 1)
+        {
+            DiscoveredBleGlideHotspot mergedBle = unmatchedBlePhoneGatt[0];
+            matchedBleIds.Add(mergedBle.Id);
+            GlideHotspots.Add(new GlideQuickConnectTargetViewModel(androidShareNetworks[0], mergedBle, _localCapability));
+        }
+        else
+        {
+            foreach (DiscoveredHotspotNetwork androidNet in androidShareNetworks)
+            {
+                GlideHotspots.Add(new GlideQuickConnectTargetViewModel(androidNet, bleHost: null, _localCapability));
+            }
+        }
+
+        foreach (DiscoveredBleGlideHotspot ble in normalizedBleHosts)
+        {
+            if (matchedBleIds.Contains(ble.Id)) continue;
+            if (!ble.HasGattInvitation && string.IsNullOrWhiteSpace(ble.BridgeSsid)) continue;
+            GlideHotspots.Add(new GlideQuickConnectTargetViewModel(wifiNetwork: null, ble, _localCapability));
+        }
+
+        // Column 2: User-initiated hotspots & other Wi-Fi networks (strictly disjoint from Column 1).
         VisibleNetworks.Clear();
+        IEnumerable<DiscoveredHotspotNetwork> manualCandidates = wifiNetworks.Where(static n => !n.IsGlideHotspot);
         IEnumerable<DiscoveredHotspotNetwork> filtered = showAllWifi
-            ? networks
-            : networks.Where(static n => n.IsGlideHotspot || n.IsConnected);
+            ? manualCandidates
+            : manualCandidates.Where(static n => n.IsConnected || n.IsPhoneHotspot);
         foreach (DiscoveredHotspotNetwork item in filtered)
         {
             VisibleNetworks.Add(new DiscoveredHotspotViewModel(item, hasStrong5Ghz, _localCapability));
         }
+
+        OnPropertyChanged(nameof(HasGlideHotspots));
+        OnPropertyChanged(nameof(HasNoGlideHotspots));
+        OnPropertyChanged(nameof(HasManualNetworks));
     }
 
     public async Task PairPeerInlineAsync(HotspotPeerRowViewModel row)
@@ -437,12 +510,79 @@ public sealed class SuperGlideViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(IsShowingOwnPairCode));
         OnPropertyChanged(nameof(HasPendingApproval));
         OnPropertyChanged(nameof(IsOwnPairVerifying));
+        OnPropertyChanged(nameof(OwnPairVerifyingMessage));
         OnPropertyChanged(nameof(IsOwnPairResultVisible));
         OnPropertyChanged(nameof(OwnPairCode));
         OnPropertyChanged(nameof(OwnPairCodeExpiryText));
         OnPropertyChanged(nameof(OwnPairResultMessage));
         OnPropertyChanged(nameof(PendingApprovalPeerName));
         OnPropertyChanged(nameof(IsOwnPairQrVisible));
+    }
+
+    private static List<DiscoveredBleGlideHotspot> DeduplicateBleHosts(IReadOnlyList<DiscoveredBleGlideHotspot> raw)
+    {
+        if (raw.Count <= 1) return raw.ToList();
+        return raw
+            .OrderByDescending(static b => b.HasGattInvitation)
+            .ThenByDescending(static b => b.LastSeenUtc)
+            .ThenByDescending(static b => b.Rssi)
+            .Aggregate(new List<DiscoveredBleGlideHotspot>(), static (acc, item) =>
+            {
+                string itemSlug = GlideHotspotBridgeCodec.SanitizeHostSlug(item.DisplayName, "Phone");
+                int dupIndex = acc.FindIndex(e =>
+                    (item.BluetoothAddress is { } addr && addr != 0 && e.BluetoothAddress == addr) ||
+                    (!string.IsNullOrWhiteSpace(itemSlug) &&
+                     !string.Equals(itemSlug, "Phone", StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(itemSlug, "Glide-Phone", StringComparison.OrdinalIgnoreCase) &&
+                     ((!string.IsNullOrWhiteSpace(item.BridgeSsid) &&
+                       string.Equals(e.BridgeSsid, item.BridgeSsid, StringComparison.OrdinalIgnoreCase)) ||
+                      (string.Equals(
+                           GlideHotspotBridgeCodec.SanitizeHostSlug(e.DisplayName, "Phone"),
+                           itemSlug,
+                           StringComparison.OrdinalIgnoreCase) &&
+                       e.HostPlatform == item.HostPlatform))));
+                if (dupIndex < 0)
+                {
+                    acc.Add(item);
+                }
+                else
+                {
+                    DiscoveredBleGlideHotspot existing = acc[dupIndex];
+                    acc[dupIndex] = existing with
+                    {
+                        HasGattInvitation = existing.HasGattInvitation || item.HasGattInvitation,
+                        BridgeSsid = !string.IsNullOrWhiteSpace(existing.BridgeSsid) ? existing.BridgeSsid : item.BridgeSsid,
+                        HasHotspotCredentials = existing.HasHotspotCredentials || item.HasHotspotCredentials
+                    };
+                }
+                return acc;
+            });
+    }
+
+    private static bool BleHostMatchesWifiNetwork(DiscoveredBleGlideHotspot ble, DiscoveredHotspotNetwork net)
+    {
+        if (!string.IsNullOrWhiteSpace(ble.BridgeSsid) &&
+            string.Equals(ble.BridgeSsid, net.Ssid, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.Equals(ble.DisplayName, net.DisplayLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string bleSlug = GlideHotspotBridgeCodec.SanitizeHostSlug(ble.DisplayName, "Phone");
+        string wifiSlug = net.DisplayLabel.Trim();
+        if (string.IsNullOrWhiteSpace(bleSlug) || string.IsNullOrWhiteSpace(wifiSlug))
+        {
+            return false;
+        }
+        if (string.Equals(bleSlug, wifiSlug, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return (bleSlug.Length >= 4 && wifiSlug.StartsWith(bleSlug, StringComparison.OrdinalIgnoreCase)) ||
+               (wifiSlug.Length >= 4 && bleSlug.StartsWith(wifiSlug, StringComparison.OrdinalIgnoreCase));
     }
 
     private void RecomputeAssessment()

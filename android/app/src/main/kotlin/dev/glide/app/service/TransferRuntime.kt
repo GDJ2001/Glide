@@ -112,6 +112,8 @@ class TransferRuntime private constructor(
     private var activeCoordinatorJob: Job? = null
     private var activePeerDisplayName: String = "Nearby device"
     private val pausedSessionIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val expiredConsentSessionIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    internal var offerConsentTimeoutSeconds: Int = 60
 
     private var pairingTransport: TransferTransport? = null
     private var pairingJob: Job? = null
@@ -147,6 +149,10 @@ class TransferRuntime private constructor(
     )
     val receiveReadinessState: StateFlow<ReceiveReadinessUiState> =
         discoveryController?.receiveReadinessState ?: _fallbackReceiveReadinessState.asStateFlow()
+
+    private val _fallbackNearbyAdvertisingActive = MutableStateFlow(false)
+    val isNearbyAdvertisingActive: StateFlow<Boolean> =
+        discoveryController?.isAdvertisingActive ?: _fallbackNearbyAdvertisingActive.asStateFlow()
 
     private val _fallbackLanReceiverState =
         MutableStateFlow<LanReceiverRuntimeState>(LanReceiverRuntimeState.Idle)
@@ -188,6 +194,19 @@ class TransferRuntime private constructor(
         val controller = lanController ?: return
         lanPeerDiscoveryScope.launch {
             _localWifiSnapshot.value = runCatching { controller.inspectLocalWifiLink() }.getOrNull()
+        }
+    }
+
+    fun clearStaleRadioPromptIfReady(wifiEnabled: Boolean, bluetoothEnabled: Boolean) {
+        if (wifiEnabled && bluetoothEnabled) {
+            val current = _pcBridgeStatus.value
+            if (current != null &&
+                (current.contains("Turn on Wi-Fi", ignoreCase = true) ||
+                    current.contains("Bluetooth", ignoreCase = true))
+            ) {
+                _pcBridgeStatus.value = null
+            }
+            lanController?.startHotspotBleScan()
         }
     }
 
@@ -275,11 +294,21 @@ class TransferRuntime private constructor(
                     refreshLocalWifiSnapshot()
                     onJoined?.invoke()
                 } else {
-                    _pcBridgeStatus.value = "Could not connect via Hotspot Share. Make sure Start Hotspot Share is active on your laptop."
+                    _pcBridgeStatus.value = "Auto-connect didn't finish. Open Wi-Fi settings to join manually with the password, or scan the QR code."
                 }
             } finally {
                 _isJoiningPcHotspot.value = false
             }
+        }
+    }
+
+    val activeHostedHotspotSsid: StateFlow<String?> =
+        dev.glide.transport.lan.network.AndroidHotspotConnections.activeHostedSsid
+
+    fun stopHostedHotspotShare() {
+        lanController?.stopHostedHotspotShare()
+        applicationContext?.let { ctx ->
+            TransferService.stopHotspotShareKeepAlive(ctx)
         }
     }
 
@@ -944,21 +973,19 @@ class TransferRuntime private constructor(
         controller.configureTrustedReceive(persistentTrustManager)
         val scope = synchronized(lock) { serviceScope } ?: return false
 
-        val currentReceive = discoveryController?.receiveReadinessState?.value
-        val nearbyReceiveActive = currentReceive is ReceiveReadinessUiState.Advertising ||
-            currentReceive is ReceiveReadinessUiState.IncomingConnection
         val currentPairing = _pairingState.value
         val pairingActive = currentPairing is PairingUiState.Connecting ||
             currentPairing is PairingUiState.Verifying ||
             currentPairing is PairingUiState.Connected
 
         if (command.idleAutoStart) {
-            if (_isSessionActive.value || pairingActive || nearbyReceiveActive) {
+            if (_isSessionActive.value || pairingActive || isNearbyAdvertisingActive.value) {
                 return true
             }
         } else {
             discoveryController?.stopAdvertising()
         }
+        val nearbyReceiveActive = isNearbyAdvertisingActive.value
         if (!pairingActive && !_isSessionActive.value) {
             clearPairingBinding()
             if (!nearbyReceiveActive && (!command.idleAutoStart || _pairingState.value !is PairingUiState.Failed)) {
@@ -1302,6 +1329,7 @@ class TransferRuntime private constructor(
             lastTerminalState = null
             lastSenderBatch = null
             lastSourceMap = emptyMap()
+            pausedSessionIds.clear()
             _autoSaveStatus.value = ExportUiStatus.Idle
             _autoSavedItemIds.value = emptySet()
             _transferState.value = TransferUiState.Idle
@@ -1333,6 +1361,7 @@ class TransferRuntime private constructor(
             var observedOrigSessionId = coordinator.originalResumableSessionId
             activeCoordinatorJob = scope.launch {
                 var timingTickerJob: Job? = null
+                var consentTimeoutJob: Job? = null
                 try {
                     coordinator.state.collect { sessionState ->
                         if (activeCoordinator !== coordinator) return@collect
@@ -1362,6 +1391,48 @@ class TransferRuntime private constructor(
                         }
                         if (resolvedUiState != null && sessionState.phase != SessionPhase.Interrupted) {
                             _transferState.value = resolvedUiState
+                        }
+
+                        if (sessionState.phase == SessionPhase.AwaitingConsent &&
+                            resolvedUiState is TransferUiState.AwaitingConsent &&
+                            resolvedUiState.role == dev.glide.core.domain.DeviceRole.Receiver
+                        ) {
+                            if (consentTimeoutJob == null || consentTimeoutJob?.isActive != true) {
+                                val initialSeconds = offerConsentTimeoutSeconds.coerceAtLeast(1)
+                                if (resolvedUiState.secondsRemaining != initialSeconds) {
+                                    _transferState.value = resolvedUiState.copy(secondsRemaining = initialSeconds)
+                                }
+                                consentTimeoutJob = launch {
+                                    var remaining = initialSeconds
+                                    while (isActive && remaining > 0) {
+                                        delay(1_000L)
+                                        if (activeCoordinator !== coordinator) break
+                                        if (coordinator.state.value.phase != SessionPhase.AwaitingConsent) break
+                                        remaining = (remaining - 1).coerceAtLeast(0)
+                                        if (remaining == 0) {
+                                            expiredConsentSessionIds.add(coordinator.sessionId.value)
+                                        }
+                                        val current = _transferState.value
+                                        if (current is TransferUiState.AwaitingConsent &&
+                                            current.sessionId == coordinator.sessionId.value &&
+                                            current.role == dev.glide.core.domain.DeviceRole.Receiver
+                                        ) {
+                                            _transferState.value = current.copy(secondsRemaining = remaining)
+                                        }
+                                    }
+                                    if (isActive &&
+                                        remaining <= 0 &&
+                                        activeCoordinator === coordinator &&
+                                        coordinator.state.value.phase == SessionPhase.AwaitingConsent
+                                    ) {
+                                        expiredConsentSessionIds.add(coordinator.sessionId.value)
+                                        coordinator.rejectOffer("USER_REJECTED")
+                                    }
+                                }
+                            }
+                        } else {
+                            consentTimeoutJob?.cancel()
+                            consentTimeoutJob = null
                         }
 
                         if (sessionState.phase == SessionPhase.TransferringItem) {
@@ -1394,17 +1465,26 @@ class TransferRuntime private constructor(
                         if (sessionState.phase.isTerminal) {
                             timingTickerJob?.cancel()
                             timingTickerJob = null
+                            consentTimeoutJob?.cancel()
+                            consentTimeoutJob = null
                             coordinator.awaitTerminalCleanup()
                             val stillOwned = synchronized(lock) {
                                 activeCoordinator === coordinator
                             }
                             if (!stillOwned) return@collect
                             if (sessionState.phase == SessionPhase.Interrupted) {
-                                val pausedUi = buildPausedStateIfRetained(coordinator, sessionState, peerDisplayName)
-                                if (pausedUi != null) {
-                                    _transferState.value = pausedUi
-                                } else if (resolvedUiState != null) {
-                                    _transferState.value = resolvedUiState
+                                val currentUi = _transferState.value
+                                if (currentUi is TransferUiState.Paused &&
+                                    currentUi.sessionId == coordinator.sessionId.value
+                                ) {
+                                    // Preserve finalized Paused UI (and user-pause wording).
+                                } else {
+                                    val pausedUi = buildPausedStateIfRetained(coordinator, sessionState, peerDisplayName)
+                                    if (pausedUi != null) {
+                                        _transferState.value = pausedUi
+                                    } else if (resolvedUiState != null) {
+                                        _transferState.value = resolvedUiState
+                                    }
                                 }
                             }
                             val shouldSave = synchronized(lock) {
@@ -1430,6 +1510,7 @@ class TransferRuntime private constructor(
                     }
                 } finally {
                     timingTickerJob?.cancel()
+                    consentTimeoutJob?.cancel()
                 }
             }
         }
@@ -1468,6 +1549,7 @@ class TransferRuntime private constructor(
                                 message = "The connection was rejected by the peer."
                             )
                             if (activeCoordinator == null) {
+                                discoveryController?.stopAdvertising()
                                 terminalCallback?.invoke()
                             }
                         }
@@ -1477,6 +1559,7 @@ class TransferRuntime private constructor(
                                 message = event.reason
                             )
                             if (activeCoordinator == null) {
+                                discoveryController?.stopAdvertising()
                                 terminalCallback?.invoke()
                             }
                         }
@@ -1489,6 +1572,7 @@ class TransferRuntime private constructor(
                                     message = "Remote peer disconnected."
                                 )
                                 if (activeCoordinator == null) {
+                                    discoveryController?.stopAdvertising()
                                     terminalCallback?.invoke()
                                 }
                             }
@@ -1549,6 +1633,7 @@ class TransferRuntime private constructor(
                 message = "Pairing with ${current.peerName} was cancelled."
             )
         }
+        discoveryController?.stopAdvertising()
         scope.launch { transport.rejectConnection(peerId) }
         return true
     }
@@ -1558,6 +1643,7 @@ class TransferRuntime private constructor(
             if (_activeSessionId.value != sessionId) return false
             activeCoordinator
         } ?: return false
+        expiredConsentSessionIds.remove(sessionId)
         coordinator.acceptOffer()
         return true
     }
@@ -1567,6 +1653,7 @@ class TransferRuntime private constructor(
             if (_activeSessionId.value != sessionId) return false
             activeCoordinator
         } ?: return false
+        expiredConsentSessionIds.remove(sessionId)
         coordinator.rejectOffer(reason)
         return true
     }
@@ -2299,6 +2386,9 @@ class TransferRuntime private constructor(
 
     internal fun setReceiveReadinessStateForTesting(state: ReceiveReadinessUiState) {
         _fallbackReceiveReadinessState.value = state
+        _fallbackNearbyAdvertisingActive.value =
+            state is ReceiveReadinessUiState.Advertising ||
+                state is ReceiveReadinessUiState.IncomingConnection
     }
 
     internal fun resetForTesting() {
@@ -2322,6 +2412,8 @@ class TransferRuntime private constructor(
         lastSenderBatch = null
         lastSourceMap = emptyMap()
         pausedSessionIds.clear()
+        expiredConsentSessionIds.clear()
+        offerConsentTimeoutSeconds = 60
         _transferState.value = TransferUiState.Idle
         _autoSaveStatus.value = ExportUiStatus.Idle
         _autoSavedItemIds.value = emptySet()
@@ -2336,6 +2428,7 @@ class TransferRuntime private constructor(
         _fallbackReceiveReadinessState.value = ReceiveReadinessUiState.Blocked(
             BlockedReason.TransportError("Production advertising is not attached")
         )
+        _fallbackNearbyAdvertisingActive.value = false
         _isSessionActive.value = false
         _activeSessionId.value = null
         statePresenter.reset()
@@ -2368,11 +2461,19 @@ class TransferRuntime private constructor(
             val committedKeys = coordinator.committedItemFiles
                 .mapKeys { it.key.value }
                 .mapValues { it.value.value }
-            val userPaused = pausedSessionIds.remove(coordinator.sessionId.value)
+            val userPaused = pausedSessionIds.contains(coordinator.sessionId.value)
+            val consentExpired = expiredConsentSessionIds.remove(coordinator.sessionId.value)
             val origId = coordinator.originalResumableSessionId
             val currentUi = _transferState.value
             if (currentUi is TransferUiState.Paused && currentUi.sessionId == coordinator.sessionId.value) {
                 // Keep Paused UI produced by observeCoordinator.
+            } else if (consentExpired && sessionState.phase == SessionPhase.Cancelled) {
+                _transferState.value = TransferUiState.Cancelled(
+                    sessionId = coordinator.sessionId.value,
+                    role = sessionState.role,
+                    reason = OFFER_EXPIRED_REASON,
+                    peerDeviceType = dev.glide.app.ui.discovery.DeviceType.fromDeviceName(peerDisplayName)
+                )
             } else if (sessionState.phase == SessionPhase.Interrupted && userPaused && origId != null) {
                 _transferState.value = buildPausedUiState(sessionState, peerDisplayName, origId, userPaused = true)
             } else {
@@ -2430,6 +2531,7 @@ class TransferRuntime private constructor(
     }
 
     companion object {
+        internal const val OFFER_EXPIRED_REASON = "Transfer offer expired"
         internal const val LAN_TRUSTED_PEER_ID_PREFIX = "lan-t-"
 
         internal fun lanTrustedPeerId(fingerprintHex: String): PeerId =

@@ -60,13 +60,16 @@ class LanHotspotInterfaceTest {
     }
 
     @Test
-    fun p2pBandOrderPrioritizes2GhzForBroadDeviceCompatibility() {
+    fun p2pBandOrderPrioritizesAutoThen2GhzThen5GhzForCompatibility() {
         val bands = AndroidHotspotConnections.p2pBandOrder()
         assertEquals(
-            listOf(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ, WifiP2pConfig.GROUP_OWNER_BAND_AUTO),
+            listOf(
+                WifiP2pConfig.GROUP_OWNER_BAND_AUTO,
+                WifiP2pConfig.GROUP_OWNER_BAND_2GHZ,
+                WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+            ),
             bands
         )
-        assertFalse(bands.contains(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ))
     }
 
     @Test
@@ -178,7 +181,7 @@ class LanHotspotInterfaceTest {
     }
 
     @Test
-    fun hotspotHostStrategyPrefersLocalOnlyOnAndroid11PlusStaApDevices() {
+    fun hotspotHostStrategyPrefersLocalOnlySoftApWithConcurrencyAndP2pFallbackOtherwise() {
         assertEquals(
             AndroidHotspotConnections.HotspotHostStrategy.LOCAL_ONLY_THEN_P2P,
             AndroidHotspotConnections.selectHotspotHostStrategy(
@@ -269,6 +272,142 @@ class LanHotspotInterfaceTest {
             )
         } finally {
             AndroidHotspotConnections.cancelJoin()
+        }
+    }
+
+    @Test
+    fun hotspotBleSignaler_encodesRoleFlags_decodesG2PhoneBeacon_andDeduplicatesAddressPlaceholder() {
+        val tag = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte())
+        for (role in listOf(
+            dev.glide.core.pairing.HotspotInvitationCodec.ROLE_SENDER,
+            dev.glide.core.pairing.HotspotInvitationCodec.ROLE_RECEIVER,
+            dev.glide.core.pairing.HotspotInvitationCodec.ROLE_PAIR_ONLY
+        )) {
+            val encoded = dev.glide.transport.lan.discovery.HotspotBleSignaler.encodeScanMeta(
+                hasHotspotCredentials = true,
+                sessionTag = tag,
+                senderName = "REDMI Note 17 5G",
+                hostRole = role
+            )
+            val decoded = dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeScanMeta(encoded)
+            assertEquals(role, decoded?.hostRole)
+            assertEquals(true, decoded?.hasHotspotCredentials)
+            assertEquals("aabbccdd", decoded?.sessionTagHex)
+        }
+
+        val pcSsid = dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeSuperGlideSsidBeacon(
+            "G17K3MLAPTOP-HOST".encodeToByteArray()
+        )
+        assertEquals("GLIDE-BR1-7K3M-LAPTOP-HOST", pcSsid)
+        val encodedPc = dev.glide.transport.lan.discovery.HotspotBleSignaler.encodeSuperGlideSsidBeacon(pcSsid)
+        assertEquals("G17K3MLAPTOP-HOST", encodedPc?.decodeToString())
+        assertEquals(pcSsid, encodedPc?.let { dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeSuperGlideSsidBeacon(it) })
+
+        val phoneSsid = dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeSuperGlideSsidBeacon(
+            "G28K4POPPO-Reno7".encodeToByteArray()
+        )
+        assertEquals("DIRECT-GL-8K4P-OPPO-Reno7", phoneSsid)
+        val encodedPhone = dev.glide.transport.lan.discovery.HotspotBleSignaler.encodeSuperGlideSsidBeacon(phoneSsid)
+        assertEquals("G28K4POPPO-Reno7", encodedPhone?.decodeToString())
+        assertEquals(phoneSsid, encodedPhone?.let { dev.glide.transport.lan.discovery.HotspotBleSignaler.decodeSuperGlideSsidBeacon(it) })
+
+        // Verify ADV_IND placeholder + SCAN_RSP meta collapse into 1 entry for the same BLE address.
+        val hostsByKey = LinkedHashMap<String, dev.glide.transport.lan.discovery.DiscoveredHotspotHost>()
+        dev.glide.transport.lan.discovery.HotspotBleSignaler.upsertDiscoveredHostIntoMap(
+            hostsByKey = hostsByKey,
+            hostedSessionTagHex = null,
+            address = "11:22:33:44:55:66",
+            parsedMeta = null,
+            rssi = -65,
+            nowMs = 1_000L
+        )
+        assertEquals(1, hostsByKey.size)
+
+        val meta = dev.glide.transport.lan.discovery.HotspotBleSignaler.ParsedMeta(
+            hasHotspotCredentials = true,
+            sessionTagHex = "deadbeef",
+            senderName = "REDMI Note 17 5G",
+            hostRole = dev.glide.core.pairing.HotspotInvitationCodec.ROLE_PAIR_ONLY
+        )
+        dev.glide.transport.lan.discovery.HotspotBleSignaler.upsertDiscoveredHostIntoMap(
+            hostsByKey = hostsByKey,
+            hostedSessionTagHex = null,
+            address = "11:22:33:44:55:66",
+            parsedMeta = meta,
+            rssi = -54,
+            nowMs = 1_100L
+        )
+        assertEquals(1, hostsByKey.size)
+        assertEquals("REDMI Note 17 5G", hostsByKey.values.single().senderName)
+        assertEquals(
+            dev.glide.core.pairing.HotspotInvitationCodec.ROLE_PAIR_ONLY,
+            hostsByKey.values.single().hostRole
+        )
+
+        // Subsequent ADV_IND without meta refreshes RSSI in place instead of adding a duplicate.
+        dev.glide.transport.lan.discovery.HotspotBleSignaler.upsertDiscoveredHostIntoMap(
+            hostsByKey = hostsByKey,
+            hostedSessionTagHex = null,
+            address = "11:22:33:44:55:66",
+            parsedMeta = null,
+            rssi = -50,
+            nowMs = 1_200L
+        )
+        assertEquals(1, hostsByKey.size)
+        assertEquals(-50, hostsByKey.values.single().rssi)
+    }
+
+    @Test
+    fun subnetPresenceBeacon_recordsValidRecentQueriersAndPrunesExpiredEntries() {
+        val scope = LanNetworkScope(null)
+        val beacon = dev.glide.transport.lan.discovery.LanSubnetPresenceBeacon(
+            networkScope = scope,
+            allowLoopbackForTesting = true,
+            beaconPort = 0
+        )
+        try {
+            beacon.recordRecentQuerier("10.124.192.136", nowMs = 10_000L)
+            beacon.recordRecentQuerier("not-an-ip", nowMs = 10_000L)
+            beacon.recordRecentQuerier("192.168.49.42", nowMs = 20_000L)
+            assertEquals(
+                listOf("10.124.192.136", "192.168.49.42"),
+                beacon.getRecentQueriersSnapshot(nowMs = 30_000L)
+            )
+            assertEquals(
+                listOf("192.168.49.42"),
+                beacon.getRecentQueriersSnapshot(nowMs = 75_000L)
+            )
+        } finally {
+            beacon.close()
+            scope.close()
+        }
+    }
+
+    @Test
+    fun isEphemeralHotspotSsid_matchesOnlyGlideAndAndroidShare() {
+        val ephemeral = listOf(
+            "GLIDE-BR1-S7GG-LAPTOP-H99OPQFQ",
+            "DIRECT-GL-KDDV-REDMI-Note-17-5G",
+            "GLIDE-ABCD",
+            "AndroidShare_9683",
+            "DIRECT-12-GLIDE"
+        )
+        ephemeral.forEach { ssid ->
+            assertTrue("Expected ephemeral: $ssid", dev.glide.core.pairing.GlideHotspotBridgeCodec.isEphemeralHotspotSsid(ssid))
+        }
+
+        val userOwned = listOf(
+            "Windows",
+            "GDJ Hotspot",
+            "17",
+            "OPPO Reno7 5G",
+            "GDJ Network 5GHz",
+            "LAPTOP-0DL5ABDM 7510",
+            "",
+            null
+        )
+        userOwned.forEach { ssid ->
+            assertFalse("Expected non-ephemeral: $ssid", dev.glide.core.pairing.GlideHotspotBridgeCodec.isEphemeralHotspotSsid(ssid))
         }
     }
 }

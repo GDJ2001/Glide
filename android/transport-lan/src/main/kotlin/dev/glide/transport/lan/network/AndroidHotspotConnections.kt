@@ -65,6 +65,8 @@ object AndroidHotspotConnections {
     val activeClientGatewayIp: String? get() = client?.gatewayAddress
     private val _activePersistentBridgeSsid = MutableStateFlow<String?>(null)
     val activePersistentBridgeSsid: StateFlow<String?> = _activePersistentBridgeSsid.asStateFlow()
+    private val _activeHostedSsid = MutableStateFlow<String?>(null)
+    val activeHostedSsid: StateFlow<String?> = _activeHostedSsid.asStateFlow()
     private var claimedHost: Host? = null
     private var claimedClient: Client? = null
     private var generation = 0L
@@ -103,6 +105,31 @@ object AndroidHotspotConnections {
         return host != null || claimedHost != null
     }
 
+    private fun syncActiveHostedSsidLocked() {
+        _activeHostedSsid.value = (host ?: claimedHost)?.ssid?.takeIf { it.isNotBlank() }
+    }
+
+    @Synchronized
+    fun setActiveHostForTesting(
+        ssid: String,
+        passphrase: String,
+        addresses: Set<String>,
+        security: String = "WPA2",
+        isExternalSystemHotspot: Boolean = false,
+        release: () -> Unit = {}
+    ) {
+        host = Host(
+            ssid = ssid,
+            passphrase = passphrase,
+            addresses = addresses,
+            security = security,
+            isExternalSystemHotspot = isExternalSystemHotspot,
+            release = release
+        )
+        claimedHost = null
+        syncActiveHostedSsidLocked()
+    }
+
     @Synchronized
     fun closeActiveHost() {
         generation++
@@ -112,6 +139,7 @@ object AndroidHotspotConnections {
         }
         host = null
         claimedHost = null
+        _activeHostedSsid.value = null
     }
 
     fun hasExternalSystemSoftAp(context: Context): Boolean {
@@ -164,6 +192,7 @@ object AndroidHotspotConnections {
                     runCatching { ownedHost.close() }
                     if (host === ownedHost) host = null
                     if (claimedHost === ownedHost) claimedHost = null
+                    syncActiveHostedSsidLocked()
                 }
                 if (ownedClient != null && !ownedClient.isPersistentBridge && (client === ownedClient || claimedClient === ownedClient)) {
                     runCatching { ownedClient.release() }
@@ -225,6 +254,7 @@ object AndroidHotspotConnections {
                     runCatching { ownedHost.close() }
                     if (host === ownedHost) host = null
                     if (claimedHost === ownedHost) claimedHost = null
+                    syncActiveHostedSsidLocked()
                 }
             }
         }
@@ -280,6 +310,7 @@ object AndroidHotspotConnections {
         if (host !== claimedHost) {
             runCatching { host?.close() }
             host = null
+            syncActiveHostedSsidLocked()
         }
         if (client !== claimedClient && client?.isPersistentBridge != true) {
             runCatching { client?.release?.invoke() }
@@ -295,6 +326,7 @@ object AndroidHotspotConnections {
             runCatching { activeHost.close() }
             if (host === activeHost) host = null
             if (claimedHost === activeHost) claimedHost = null
+            syncActiveHostedSsidLocked()
         }
     }
 
@@ -308,13 +340,14 @@ object AndroidHotspotConnections {
             runCatching { claimedHost?.close() }
             if (host === claimedHost) host = null
             claimedHost = null
+            syncActiveHostedSsidLocked()
         }
         closeUnclaimed()
         return generation
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun createHost(context: Context): Host? {
+    suspend fun createHost(context: Context, hostDeviceName: String? = null): Host? {
         val attempt = beginSetup(forHost = true) ?: return null
         val appContext = context.applicationContext
         var reservation: Host? = null
@@ -333,12 +366,10 @@ object AndroidHotspotConnections {
                     ) {
                         HotspotHostStrategy.LOCAL_ONLY_THEN_P2P ->
                             createLocalOnlyHost(appContext)
-                                ?: createP2pHost(appContext, order[0])
-                                ?: createP2pHost(appContext, order[1])
+                                ?: order.firstNotNullOfOrNull { createP2pHost(appContext, it, hostDeviceName) }
                                 ?: attachExternalSystemSoftAp(appContext)
                         HotspotHostStrategy.P2P_THEN_LOCAL_ONLY ->
-                            createP2pHost(appContext, order[0])
-                                ?: createP2pHost(appContext, order[1])
+                            order.firstNotNullOfOrNull { createP2pHost(appContext, it, hostDeviceName) }
                                 ?: createLocalOnlyHost(appContext)
                                 ?: attachExternalSystemSoftAp(appContext)
                         HotspotHostStrategy.LOCAL_ONLY_ONLY ->
@@ -353,6 +384,7 @@ object AndroidHotspotConnections {
                 if (generation != attempt) return@synchronized null
                 host = reservation
                 published = true
+                syncActiveHostedSsidLocked()
                 reservation
             }
         } finally {
@@ -448,11 +480,19 @@ object AndroidHotspotConnections {
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     internal fun p2pBandOrder(): List<Int> =
-        listOf(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ, WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+        listOf(
+            WifiP2pConfig.GROUP_OWNER_BAND_AUTO,
+            WifiP2pConfig.GROUP_OWNER_BAND_2GHZ,
+            WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+        )
 
     @SuppressLint("MissingPermission")
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
-    private suspend fun createP2pHost(context: Context, operatingBand: Int): Host? {
+    private suspend fun createP2pHost(
+        context: Context,
+        operatingBand: Int,
+        hostDeviceName: String? = null
+    ): Host? {
         val manager = context.getSystemService(WifiP2pManager::class.java) ?: return null
         val channel = runCatching { manager.initialize(context, Looper.getMainLooper(), null) }.getOrNull()
             ?: return null
@@ -460,11 +500,32 @@ object AndroidHotspotConnections {
         var retained = false
         try {
             val existing = withTimeoutOrNull(1500) { GroupReply(requestGroup(manager, channel)) } ?: return null
-            if (existing.group != null) return null
-            val random = UUID.randomUUID().toString().replace("-", "")
+            if (existing.group != null) {
+                val removed = withTimeoutOrNull(2_000L) {
+                    suspendCancellableCoroutine { continuation ->
+                        try {
+                            manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() {
+                                    if (continuation.isActive) continuation.resume(true)
+                                }
+                                override fun onFailure(reason: Int) {
+                                    if (continuation.isActive) continuation.resume(false)
+                                }
+                            })
+                        } catch (_: Exception) {
+                            if (continuation.isActive) continuation.resume(false)
+                        }
+                    }
+                } == true
+                if (!removed) return null
+                delay(300L)
+            }
+            val creds = GlideHotspotBridgeCodec.createPhoneDirectSessionCredentials(
+                hostDeviceName?.takeIf { it.isNotBlank() } ?: Build.MODEL
+            )
             val config = WifiP2pConfig.Builder()
-                .setNetworkName("DIRECT-GL-${random.take(6)}")
-                .setPassphrase(random.take(20))
+                .setNetworkName(creds.ssid)
+                .setPassphrase(creds.passphrase)
                 .enablePersistentMode(false)
                 .setGroupOperatingBand(operatingBand)
                 .build()
@@ -497,8 +558,7 @@ object AndroidHotspotConnections {
                         if (addresses.isNotEmpty() && validCredentials(name, password)) {
                             retained = true
                             return@withTimeoutOrNull Host(name, password, addresses) {
-                                runCatching { manager.removeGroup(channel, null) }
-                                runCatching { channel.close() }
+                                removeP2pGroupAndCloseChannel(manager, channel)
                             }
                         }
                     }
@@ -509,8 +569,8 @@ object AndroidHotspotConnections {
             }
         } finally {
             if (!retained) {
-                if (created) runCatching { manager.removeGroup(channel, null) }
-                runCatching { channel.close() }
+                if (created) removeP2pGroupAndCloseChannel(manager, channel)
+                else runCatching { channel.close() }
             }
         }
     }
@@ -555,8 +615,7 @@ object AndroidHotspotConnections {
                         if (addresses.isNotEmpty() && validCredentials(name, password)) {
                             retained = true
                             return@withTimeoutOrNull Host(name, password, addresses) {
-                                runCatching { manager.removeGroup(channel, null) }
-                                runCatching { channel.close() }
+                                removeP2pGroupAndCloseChannel(manager, channel)
                             }
                         }
                     }
@@ -567,8 +626,69 @@ object AndroidHotspotConnections {
             }
         } finally {
             if (!retained) {
-                if (created) runCatching { manager.removeGroup(channel, null) }
+                if (created) removeP2pGroupAndCloseChannel(manager, channel)
+                else runCatching { channel.close() }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun removeP2pGroupAndCloseChannel(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel
+    ) {
+        val dispatched = runCatching {
+            manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    runCatching { channel.close() }
+                }
+
+                override fun onFailure(reason: Int) {
+                    runCatching { channel.close() }
+                }
+            })
+        }.isSuccess
+        if (!dispatched) {
+            runCatching { channel.close() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    suspend fun cleanupOrphanedGlideHotspotState(context: Context) = withContext(Dispatchers.IO) {
+        if (hasActiveHost() || hasPersistentBridgeClient()) return@withContext
+        val appContext = context.applicationContext
+        if (!isWifiEnabled(appContext)) return@withContext
+
+        runCatching {
+            val manager = appContext.getSystemService(WifiP2pManager::class.java) ?: return@runCatching
+            val channel = manager.initialize(appContext, Looper.getMainLooper(), null) ?: return@runCatching
+            val existing = withTimeoutOrNull(1_500L) { requestGroup(manager, channel) }
+            if (existing != null && GlideHotspotBridgeCodec.isEphemeralHotspotSsid(existing.networkName)) {
+                removeP2pGroupAndCloseChannel(manager, channel)
+            } else {
                 runCatching { channel.close() }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            runCatching {
+                val wifi = appContext.getSystemService(WifiManager::class.java) ?: return@runCatching
+                val currentSsid = wifi.connectionInfo?.ssid?.removeSurrounding("\"")
+                var removedAny = false
+                wifi.configuredNetworks?.forEach { cfg ->
+                    val ssid = cfg.SSID?.removeSurrounding("\"")
+                    if (GlideHotspotBridgeCodec.isEphemeralHotspotSsid(ssid) &&
+                        !ssid.equals(currentSsid, ignoreCase = true)
+                    ) {
+                        if (wifi.removeNetwork(cfg.networkId)) {
+                            removedAny = true
+                        }
+                    }
+                }
+                if (removedAny) {
+                    wifi.saveConfiguration()
+                }
             }
         }
     }
@@ -614,6 +734,7 @@ object AndroidHotspotConnections {
                                 if (target != null) {
                                     if (host === target) host = null
                                     if (claimedHost === target) claimedHost = null
+                                    syncActiveHostedSsidLocked()
                                 }
                             }
                         }
@@ -727,13 +848,6 @@ object AndroidHotspotConnections {
             if (!isWifiEnabled(appContext)) return false
         }
 
-        if (isDirectP2pSsid(ssid) && password.isNotEmpty()) {
-            if (joinP2pGroup(appContext, cm, ssid, password, targetEndpoints, expiresAtSeconds, attempt)) {
-                return true
-            }
-            if (synchronized(this) { generation != attempt }) return false
-        }
-
         val request = try {
             val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
             when (security) {
@@ -804,7 +918,16 @@ object AndroidHotspotConnections {
                 }
             }
         }
-        return publishJoinedClient(cm, attempt, joined, expiresAtSeconds)
+        if (publishJoinedClient(cm, attempt, joined, expiresAtSeconds)) {
+            return true
+        }
+        if (synchronized(this) { generation != attempt }) return false
+
+        // Fallback to direct Wi-Fi P2P group join only if WifiNetworkSpecifier failed on a DIRECT-* GO.
+        if (isDirectP2pSsid(ssid) && password.isNotEmpty()) {
+            return joinP2pGroup(appContext, cm, ssid, password, targetEndpoints, expiresAtSeconds, attempt, persistentBridge)
+        }
+        return false
     }
 
     @SuppressLint("MissingPermission")
@@ -816,7 +939,8 @@ object AndroidHotspotConnections {
         password: String,
         targetEndpoints: List<LanEndpoint>,
         expiresAtSeconds: Long,
-        attempt: Long
+        attempt: Long,
+        persistentBridge: Boolean = false
     ): Boolean {
         val manager = context.getSystemService(WifiP2pManager::class.java) ?: return false
         val channel = runCatching { manager.initialize(context, Looper.getMainLooper(), null) }.getOrNull()
@@ -845,6 +969,8 @@ object AndroidHotspotConnections {
             }
             if (synchronized(this@AndroidHotspotConnections) { generation != attempt }) return false
 
+            runCatching { manager.discoverPeers(channel, null) }
+
             val config = WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(password)
@@ -868,7 +994,7 @@ object AndroidHotspotConnections {
             } == true
             if (!connected) return false
 
-            val matched = withTimeoutOrNull(15_000L) {
+            val matched = withTimeoutOrNull(8_000L) {
                 while (true) {
                     if (synchronized(this@AndroidHotspotConnections) { generation != attempt }) {
                         return@withTimeoutOrNull null
@@ -887,13 +1013,16 @@ object AndroidHotspotConnections {
                             LanAddressValidator.validateAddress(ep.address, prefixes) == LanAddressValidationResult.Valid
                         }
                         if (matches) {
+                            val goGateway = info?.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
                             return@withTimeoutOrNull Client(
                                 network = null,
                                 release = {
-                                    runCatching { manager.removeGroup(channel, null) }
-                                    runCatching { channel.close() }
+                                    removeP2pGroupAndCloseChannel(manager, channel)
                                 },
-                                localAddresses = p2pAddrs
+                                localAddresses = p2pAddrs,
+                                isPersistentBridge = persistentBridge,
+                                ssid = ssid,
+                                gatewayAddress = goGateway
                             )
                         }
                     }
@@ -910,8 +1039,7 @@ object AndroidHotspotConnections {
         } finally {
             if (!retained) {
                 runCatching { manager.cancelConnect(channel, null) }
-                runCatching { manager.removeGroup(channel, null) }
-                runCatching { channel.close() }
+                removeP2pGroupAndCloseChannel(manager, channel)
             }
         }
     }
@@ -957,11 +1085,15 @@ object AndroidHotspotConnections {
         }
         if (netId == -1) return@withContext false
         val createdNew = existingNetId == -1
+        val shouldRemoveOnExit = createdNew || GlideHotspotBridgeCodec.isEphemeralHotspotSsid(ssid)
 
         runCatching { wifi.disconnect() }
         // disableOthers = true explicitly prevents Android 8/9 from hopping back to saved home Wi-Fi.
         if (!runCatching { wifi.enableNetwork(netId, true) }.getOrDefault(false)) {
-            if (createdNew) runCatching { wifi.removeNetwork(netId) }
+            if (shouldRemoveOnExit) {
+                runCatching { wifi.removeNetwork(netId) }
+                runCatching { wifi.saveConfiguration() }
+            }
             return@withContext false
         }
         runCatching { wifi.reconnect() }
@@ -974,8 +1106,9 @@ object AndroidHotspotConnections {
                 lateinit var callback: ConnectivityManager.NetworkCallback
                 val cleanup: () -> Unit = {
                     runCatching { cm.unregisterNetworkCallback(callback) }
-                    if (createdNew) {
+                    if (shouldRemoveOnExit) {
                         runCatching { wifi.removeNetwork(netId) }
+                        runCatching { wifi.saveConfiguration() }
                     } else {
                         runCatching { wifi.disableNetwork(netId) }
                     }

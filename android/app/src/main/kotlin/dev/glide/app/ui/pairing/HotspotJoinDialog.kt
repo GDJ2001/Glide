@@ -116,6 +116,7 @@ internal fun HotspotJoinDialog(
                         )) {
                         completeJoin()
                     } else {
+                        notice = "Fast connect didn't complete. You can join manually using the Wi-Fi password below."
                         manual = true
                     }
                 } finally {
@@ -244,8 +245,8 @@ internal fun HotspotJoinDialog(
         },
         title = {
             Text(
-                if (manual) "Join Hotspot Share"
-                else "Connecting to ${invitation.peerDisplayName.ifBlank { "Hotspot Share" }}"
+                if (manual) "Join with Wi-Fi password"
+                else "Fast-connecting to ${invitation.peerDisplayName.ifBlank { "Hotspot Share" }}"
             )
         },
         text = {
@@ -274,7 +275,7 @@ internal fun HotspotJoinDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 notice ?: if (joining) {
-                                    "Joining hotspot \"${invitation.ssid}\"…"
+                                    "Fast-connecting to \"${invitation.ssid}\"…"
                                 } else {
                                     "Preparing Wi-Fi connection…"
                                 }
@@ -282,7 +283,7 @@ internal fun HotspotJoinDialog(
                         }
                     }
                     TextButton(onClick = openManualWifiSettings) {
-                        Text("Join manually in Wi-Fi settings")
+                        Text("Connect with Wi-Fi password instead")
                     }
                 }
             }

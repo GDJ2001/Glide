@@ -26,7 +26,7 @@ public sealed class WindowsBleBridgeAdvertiser : IDisposable
         get { lock (_lock) return _publisher != null; }
     }
 
-    /// <summary>Encodes the compact public manufacturer payload: <c>G1</c> + 4-byte nonce + ASCII host slug (&lt;= 23 bytes).</summary>
+    /// <summary>Encodes the compact public manufacturer payload: <c>G1</c> (PC) or <c>G2</c> (Phone) + 4-byte nonce + ASCII host slug (&lt;= 23 bytes).</summary>
     public static byte[]? EncodePayload(string? bridgeSsid)
     {
         if (!GlideHotspotBridgeCodec.TryParseBridgeSsid(bridgeSsid?.Trim(), out GlideBridgeBeaconInfo parsed))
@@ -34,9 +34,12 @@ public sealed class WindowsBleBridgeAdvertiser : IDisposable
             return null;
         }
 
+        byte[] magicBytes = parsed.HostPlatform == GlideBridgeHostPlatform.Phone
+            ? "G2"u8.ToArray()
+            : MagicBytes;
         byte[] nonceBytes = Encoding.ASCII.GetBytes(parsed.SessionNonce);
         byte[] slugBytes = Encoding.ASCII.GetBytes(parsed.HostDisplayName);
-        int totalLength = MagicBytes.Length + nonceBytes.Length + slugBytes.Length;
+        int totalLength = magicBytes.Length + nonceBytes.Length + slugBytes.Length;
         if (nonceBytes.Length != GlideHotspotBridgeCodec.NonceLength ||
             slugBytes.Length == 0 ||
             totalLength > MaxPayloadBytes)
@@ -45,9 +48,9 @@ public sealed class WindowsBleBridgeAdvertiser : IDisposable
         }
 
         var payload = new byte[totalLength];
-        MagicBytes.CopyTo(payload, 0);
-        nonceBytes.CopyTo(payload, MagicBytes.Length);
-        slugBytes.CopyTo(payload, MagicBytes.Length + nonceBytes.Length);
+        magicBytes.CopyTo(payload, 0);
+        nonceBytes.CopyTo(payload, magicBytes.Length);
+        slugBytes.CopyTo(payload, magicBytes.Length + nonceBytes.Length);
         return payload;
     }
 

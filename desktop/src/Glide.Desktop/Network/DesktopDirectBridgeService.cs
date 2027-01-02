@@ -368,7 +368,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 : telemetry?.Band ?? "Auto";
 
             IReadOnlyList<DiscoveredPeer> initialPeers =
-                FilterAndRankPeers(_getCurrentPeers(), hostInfo.LocalIpAddress, effectiveNonce);
+                FilterAndRankPeers(_getCurrentPeers(), hostInfo.LocalIpAddress, effectiveNonce, hostInfo.LocalIpAddress);
 
             string ipSuffix = string.IsNullOrWhiteSpace(hostInfo.LocalIpAddress)
                 ? string.Empty
@@ -778,7 +778,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             probed = Array.Empty<DiscoveredPeer>();
         }
 
-        IReadOnlyList<DiscoveredPeer> matched = MergeAndFilterPeers(probed, _getCurrentPeers(), targetIp, expectedTag);
+        IReadOnlyList<DiscoveredPeer> matched = MergeAndFilterPeers(probed, _getCurrentPeers(), targetIp, expectedTag, current.GatewayIp);
 
         // If client still sees 0 peers via broadcast probe, also try a quick unicast probe to the gateway.
         if (matched.Count == 0 && !current.IsHosting && _probeUnicastPeerAsync != null && parsedIp != null)
@@ -790,7 +790,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 {
                     IReadOnlyList<DiscoveredPeer> unicast = await _probeUnicastPeerAsync(
                         parsedIp, gwIp, TimeSpan.FromMilliseconds(500), _handshakeInterval, cancellationToken).ConfigureAwait(false);
-                    matched = MergeAndFilterPeers(unicast, _getCurrentPeers(), targetIp, expectedTag);
+                    matched = MergeAndFilterPeers(unicast, _getCurrentPeers(), targetIp, expectedTag, gwIp.ToString());
                 }
                 catch { }
             }
@@ -872,7 +872,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                         : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
                             ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
                                 (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
-                                " — waiting for Glide on the other laptop…"
+                                " — waiting for Glide on the other device…"
                             : s.StatusMessage;
 
             DirectBridgeFailure? nextFailure =
@@ -929,7 +929,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
         string? expectedTag;
         lock (_gate) expectedTag = _currentSessionNonce;
 
-        IReadOnlyList<DiscoveredPeer> matched = FilterAndRankPeers(discoverySnapshot.Peers, activeIp, expectedTag);
+        IReadOnlyList<DiscoveredPeer> matched = FilterAndRankPeers(discoverySnapshot.Peers, activeIp, expectedTag, current.GatewayIp);
         UpdateSnapshot(s =>
         {
             if (PeerListsEqual(s.BridgedPeers, matched)) return s;
@@ -950,7 +950,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                     : nextPhase == DirectBridgePhase.BridgedWaitingForGlide
                         ? $"Wi-Fi bridged to '{s.ActiveHostDisplayName}'" +
                             (string.IsNullOrWhiteSpace(s.ActiveLocalIp) ? "" : $" ({s.ActiveLocalIp})") +
-                            " — waiting for Glide on the other laptop…"
+                            " — waiting for Glide on the other device…"
                         : s.StatusMessage;
 
             DirectBridgeFailure? nextFailure =
@@ -997,6 +997,17 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
         NotifySessionTagChanged(null);
 
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            HotspotBandPreference retainedPref = BandPreference;
+            UpdateSnapshot(_ => DirectBridgeSnapshot.Initial with
+            {
+                BandPreference = retainedPref,
+                StatusMessage = "Hotspot Share stopped.",
+                TimestampUtc = _timeProvider.GetUtcNow()
+            });
+        }
+
         if (_hotspotService.IsHosting)
         {
             try
@@ -1010,7 +1021,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
 
         if (!string.IsNullOrWhiteSpace(ephemeralSsid) &&
-            GlideHotspotBridgeCodec.TryParseBridgeSsid(ephemeralSsid, out _))
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ephemeralSsid))
         {
             try
             {
@@ -1045,16 +1056,16 @@ public sealed class DesktopDirectBridgeService : IDisposable
             }
         }
 
-        if (Volatile.Read(ref _disposed) == 0)
+        if (restoredMessage != null && Volatile.Read(ref _disposed) == 0)
         {
-            HotspotBandPreference retainedPref = BandPreference;
-            UpdateSnapshot(_ => DirectBridgeSnapshot.Initial with
-            {
-                BandPreference = retainedPref,
-                StatusMessage = restoredMessage ?? DirectBridgeSnapshot.Initial.StatusMessage,
-                RestoredNetworkMessage = restoredMessage,
-                TimestampUtc = _timeProvider.GetUtcNow()
-            });
+            UpdateSnapshot(s => s.Phase == DirectBridgePhase.Idle
+                ? s with
+                {
+                    StatusMessage = restoredMessage,
+                    RestoredNetworkMessage = restoredMessage,
+                    TimestampUtc = _timeProvider.GetUtcNow()
+                }
+                : s);
         }
     }
 
@@ -1086,7 +1097,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             try
             {
                 PreviousNetworkSnapshot? captured = await _hotspotService.CapturePreviousNetworkAsync(opToken).ConfigureAwait(false);
-                if (captured != null && !GlideHotspotBridgeCodec.TryParseBridgeSsid(captured.Ssid ?? captured.ProfileOrUuid, out _))
+                if (captured != null && !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(captured.Ssid ?? captured.ProfileOrUuid))
                 {
                     lock (_gate) _previousNetwork ??= captured;
                     _diagnostics.Record(_timeProvider.GetUtcNow(), "join", "captured_previous", captured.Ssid ?? captured.ProfileOrUuid);
@@ -1100,7 +1111,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
         if (!string.IsNullOrWhiteSpace(previousEphemeralSsid) &&
             !string.Equals(previousEphemeralSsid, candidate.Network.Ssid, StringComparison.Ordinal) &&
-            GlideHotspotBridgeCodec.TryParseBridgeSsid(previousEphemeralSsid, out _))
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(previousEphemeralSsid))
         {
             try
             {
@@ -1140,6 +1151,16 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
             if (!joinResult.Succeeded)
             {
+                if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(candidate.Network.Ssid))
+                {
+                    try
+                    {
+                        await _hotspotService.CleanupEphemeralProfileAsync(candidate.Network.Ssid, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
                 DirectBridgeFailure failure = joinResult.Failure ?? new DirectBridgeFailure(
                     DirectBridgeFailureCode.AssociationTimeout,
                     "Could not join Hotspot Share",
@@ -1295,7 +1316,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 Failure = null,
                 StatusMessage = $"Wi-Fi bridged to '{candidate.HostDisplayName}'" +
                     (string.IsNullOrWhiteSpace(localIpText) ? "" : $" ({localIpText})") +
-                    " — waiting for Glide on the other laptop…",
+                    " — waiting for Glide on the other device…",
                 Diagnostic = null,
                 Steps = BuildJoinSteps(DirectBridgePhase.BridgedWaitingForGlide, candidate.Network.Ssid, localIpText, null),
                 TimestampUtc = _timeProvider.GetUtcNow()
@@ -1305,10 +1326,28 @@ public sealed class DesktopDirectBridgeService : IDisposable
         }
         catch (OperationCanceledException) when (opToken.IsCancellationRequested)
         {
+            if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(candidate.Network.Ssid))
+            {
+                try
+                {
+                    await _hotspotService.CleanupEphemeralProfileAsync(candidate.Network.Ssid, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
             return false;
         }
         catch (Exception ex)
         {
+            if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(candidate.Network.Ssid))
+            {
+                try
+                {
+                    await _hotspotService.CleanupEphemeralProfileAsync(candidate.Network.Ssid, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
             var failure = new DirectBridgeFailure(
                 DirectBridgeFailureCode.Unknown,
                 $"Could not bridge to '{candidate.HostDisplayName}'",
@@ -1346,7 +1385,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                     _handshakeTimeout,
                     _handshakeInterval,
                     opToken).ConfigureAwait(false);
-                IReadOnlyList<DiscoveredPeer> unicastMatched = MergeAndFilterPeers(unicast, _getCurrentPeers(), localIpText, sessionNonce);
+                IReadOnlyList<DiscoveredPeer> unicastMatched = MergeAndFilterPeers(unicast, _getCurrentPeers(), localIpText, sessionNonce, gatewayIp.ToString());
                 if (unicastMatched.Count > 0)
                 {
                     return unicastMatched;
@@ -1365,7 +1404,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
 
             IReadOnlyList<DiscoveredPeer> probed = await _probePeersAsync(localIp, _probeTimeout, opToken)
                 .ConfigureAwait(false);
-            IReadOnlyList<DiscoveredPeer> matched = MergeAndFilterPeers(probed, _getCurrentPeers(), localIpText, sessionNonce);
+            IReadOnlyList<DiscoveredPeer> matched = MergeAndFilterPeers(probed, _getCurrentPeers(), localIpText, sessionNonce, gatewayIp?.ToString());
             if (matched.Count > 0)
             {
                 return matched;
@@ -1468,6 +1507,15 @@ public sealed class DesktopDirectBridgeService : IDisposable
             if (opToken.IsCancellationRequested) return;
 
             StopBridgeWatchTimer();
+            if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ssid))
+            {
+                try
+                {
+                    await _hotspotService.CleanupEphemeralProfileAsync(ssid, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
             var lostFailure = new DirectBridgeFailure(
                 DirectBridgeFailureCode.LinkLost,
                 "Hotspot Share connection lost",
@@ -1554,7 +1602,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
                 new("check", "Check", failure != null ? BridgeStepState.Warning : BridgeStepState.Completed, failure?.Title),
                 new("start", "Start Hotspot Share", BridgeStepState.Completed, ssid),
                 new("link", "Wi-Fi linked", BridgeStepState.Completed, localIp),
-                new("glide", "Glide found", BridgeStepState.Active, "Waiting for laptop"),
+                new("glide", "Glide found", BridgeStepState.Active, "Waiting for device"),
                 new("ready", "Ready", BridgeStepState.Pending)
             ],
             DirectBridgePhase.Bridged =>
@@ -1620,7 +1668,7 @@ public sealed class DesktopDirectBridgeService : IDisposable
             DirectBridgePhase.BridgesFound =>
             [
                 new("check", "Check", BridgeStepState.Completed),
-                new("find", "Find bridge", BridgeStepState.Completed, "Select laptop"),
+                new("find", "Find bridge", BridgeStepState.Completed, "Select device"),
                 new("link", "Wi-Fi linked", BridgeStepState.Pending),
                 new("glide", "Glide found", BridgeStepState.Pending),
                 new("ready", "Ready", BridgeStepState.Pending)
@@ -1791,7 +1839,8 @@ public sealed class DesktopDirectBridgeService : IDisposable
         IEnumerable<DiscoveredPeer> probed,
         IEnumerable<DiscoveredPeer> cached,
         string? localHotspotIp,
-        string? expectedSessionTag)
+        string? expectedSessionTag,
+        string? gatewayIp = null)
     {
         var merged = new Dictionary<string, DiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
         foreach (DiscoveredPeer peer in cached)
@@ -1802,16 +1851,17 @@ public sealed class DesktopDirectBridgeService : IDisposable
         {
             if (peer != null) merged[$"{peer.Host}:{peer.Port}"] = peer;
         }
-        return FilterAndRankPeers(merged.Values, localHotspotIp, expectedSessionTag);
+        return FilterAndRankPeers(merged.Values, localHotspotIp, expectedSessionTag, gatewayIp);
     }
 
     private static IReadOnlyList<DiscoveredPeer> FilterAndRankPeers(
         IEnumerable<DiscoveredPeer> peers,
         string? localHotspotIp,
-        string? expectedSessionTag)
+        string? expectedSessionTag,
+        string? gatewayIp = null)
     {
         return peers
-            .Where(p => HotspotSubnetMatcher.MatchesHotspotPeer(p, localHotspotIp, expectedSessionTag))
+            .Where(p => HotspotSubnetMatcher.MatchesHotspotPeer(p, localHotspotIp, expectedSessionTag, gatewayIp))
             .OrderByDescending(static p => string.Equals(p.DeviceType, LanDiscoveryConstants.DeviceTypeDesktop, StringComparison.OrdinalIgnoreCase))
             .ThenByDescending(static p => p.IsPairReady)
             .ThenByDescending(static p => p.SupportsTrustedReconnect)
@@ -1871,13 +1921,17 @@ public sealed class DesktopDirectBridgeService : IDisposable
         op?.Dispose();
 
         if (!string.IsNullOrWhiteSpace(ephemeralSsid) &&
-            GlideHotspotBridgeCodec.TryParseBridgeSsid(ephemeralSsid, out _))
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ephemeralSsid))
         {
-            _ = Task.Run(async () =>
+            try
             {
-                try { await _hotspotService.CleanupEphemeralProfileAsync(ephemeralSsid, CancellationToken.None).ConfigureAwait(false); }
-                catch { }
-            });
+                _ = Task.Run(async () =>
+                {
+                    try { await _hotspotService.CleanupEphemeralProfileAsync(ephemeralSsid, CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                }).Wait(TimeSpan.FromSeconds(2));
+            }
+            catch { }
         }
     }
 }

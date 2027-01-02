@@ -54,4 +54,31 @@ class GlideHotspotBridgeCodecTest {
             GlideHotspotBridgeCodec.deriveBridgePassphrase("LAPTOP-0DL5ABDM 7510")
         }
     }
+
+    @Test
+    fun phoneDirectPrefix_validatesFormatAndMatchesCrossPlatformDerivation() {
+        val phone = GlideHotspotBridgeCodec.createPhoneDirectSessionCredentials("OPPO Reno7 5G", "8K4P")
+        assertEquals("DIRECT-GL-8K4P-OPPO-Reno7-5G", phone.ssid)
+        assertEquals("OPPO-Reno7-5G", phone.hostDisplayName)
+        assertEquals("8K4P", phone.sessionNonce)
+        assertEquals(GlideBridgeHostPlatform.Phone, phone.hostPlatform)
+        assertEquals(HotspotInvitationCodec.SECURITY_WPA2, phone.security)
+        assertEquals(16, phone.passphrase.length)
+        assertEquals(phone.passphrase, GlideHotspotBridgeCodec.deriveBridgePassphrase(phone.ssid))
+
+        val parsed = GlideHotspotBridgeCodec.tryParseBridgeSsid(phone.ssid)
+        assertNotNull(parsed)
+        assertEquals(GlideBridgeHostPlatform.Phone, parsed?.hostPlatform)
+        assertEquals("8K4P", parsed?.sessionNonce)
+        assertEquals("OPPO-Reno7-5G", parsed?.hostDisplayName)
+
+        val blankPhone = GlideHotspotBridgeCodec.createPhoneDirectSessionCredentials("   ", "AB23")
+        assertEquals("DIRECT-GL-AB23-Phone", blankPhone.ssid)
+        assertEquals("Phone", blankPhone.hostDisplayName)
+
+        // Legacy unstructured DIRECT-GL-* SSIDs must NOT match deterministic bridge format.
+        assertNull(GlideHotspotBridgeCodec.tryParseBridgeSsid("DIRECT-GL-AB"))
+        assertNull(GlideHotspotBridgeCodec.tryParseBridgeSsid("DIRECT-GL-123456"))
+        assertNull(GlideHotspotBridgeCodec.tryParseBridgeSsid("DIRECT-GL-8K4P-"))
+    }
 }

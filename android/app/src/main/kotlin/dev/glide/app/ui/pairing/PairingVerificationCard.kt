@@ -3,8 +3,9 @@ package dev.glide.app.ui.pairing
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,10 +38,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -70,6 +77,9 @@ import dev.glide.designsystem.isolateBidi
  * - Accept/reject hierarchy preventing accidental confirmation.
  * - 60s discoverability/pairing countdown timer.
  */
+internal fun shouldStackVerificationActions(maxWidthDp: Float, fontScale: Float): Boolean =
+    maxWidthDp < (112f + 150f * fontScale)
+
 @Composable
 fun PairingVerificationCard(
     state: PairingUiState,
@@ -299,7 +309,16 @@ fun PairingVerificationCard(
                     }
 
                     // Expiration Countdown Badge
-                    val isExpiringSoon = state.secondsRemaining <= 10
+                    var liveSeconds by remember(state.peerId, state.secondsRemaining) {
+                        mutableIntStateOf(state.secondsRemaining)
+                    }
+                    LaunchedEffect(state.peerId, state.secondsRemaining) {
+                        while (liveSeconds > 0) {
+                            delay(1_000L)
+                            liveSeconds = (liveSeconds - 1).coerceAtLeast(0)
+                        }
+                    }
+                    val isExpiringSoon = liveSeconds <= 10
                     Surface(
                         shape = CircleShape,
                         color = if (isExpiringSoon) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
@@ -318,7 +337,7 @@ fun PairingVerificationCard(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Expires in ${state.secondsRemaining}s",
+                                text = "Expires in ${liveSeconds}s",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = if (isExpiringSoon) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
@@ -329,67 +348,155 @@ fun PairingVerificationCard(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     if (!state.localConfirmed) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            val haptics = dev.glide.designsystem.GlideTheme.haptics
-                            Button(
-                                onClick = {
-                                    haptics.performConfirmation()
-                                    onConfirmMatch(state.peerId)
-                                },
-                                shape = PrimaryButtonShape,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .semantics {
-                                        role = Role.Button
-                                        contentDescription = "Numbers match. Confirm connection with ${state.peerName.isolateBidi()}."
+                        val haptics = dev.glide.designsystem.GlideTheme.haptics
+                        val fontScale = LocalDensity.current.fontScale
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            val stackVertically = shouldStackVerificationActions(maxWidth.value, fontScale)
+                            if (stackVertically) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            haptics.performConfirmation()
+                                            onConfirmMatch(state.peerId)
+                                        },
+                                        shape = PrimaryButtonShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "Numbers match. Confirm connection with ${state.peerName.isolateBidi()}."
+                                            }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Codes match",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Codes match",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
 
-                            OutlinedButton(
-                                onClick = { onRejectMatch(state.peerId) },
-                                shape = PrimaryButtonShape,
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                ),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .semantics {
-                                        role = Role.Button
-                                        contentDescription = "Numbers do not match. Reject connection with ${state.peerName.isolateBidi()}."
+                                    OutlinedButton(
+                                        onClick = { onRejectMatch(state.peerId) },
+                                        shape = PrimaryButtonShape,
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "Numbers do not match. Reject connection with ${state.peerName.isolateBidi()}."
+                                            }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Reject",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.error,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Reject",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.error
-                                )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            haptics.performConfirmation()
+                                            onConfirmMatch(state.peerId)
+                                        },
+                                        shape = PrimaryButtonShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .weight(1.3f)
+                                            .heightIn(min = 48.dp)
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "Numbers match. Confirm connection with ${state.peerName.isolateBidi()}."
+                                            }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Codes match",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { onRejectMatch(state.peerId) },
+                                        shape = PrimaryButtonShape,
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "Numbers do not match. Reject connection with ${state.peerName.isolateBidi()}."
+                                            }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Reject",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.error,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else {

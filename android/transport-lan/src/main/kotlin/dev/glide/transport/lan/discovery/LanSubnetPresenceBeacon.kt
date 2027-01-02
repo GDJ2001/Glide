@@ -51,6 +51,7 @@ class LanSubnetPresenceBeacon(
     private val candidates = Collections.synchronizedMap(
         LinkedHashMap<String, NsdDiscoveryAdapter.TrustedReconnectCandidate>()
     )
+    private val recentOnLinkQueriers = LinkedHashMap<String, Long>()
 
     private var responderSocket: DatagramSocket? = null
     private var responderJob: Job? = null
@@ -170,18 +171,56 @@ class LanSubnetPresenceBeacon(
         val targets = collectProbeTargets(available)
         if (targets.isEmpty()) return@withContext emptyList()
 
+        // Split targets between the OS-managed primary network (e.g. wlan0) and extra local
+        // Hotspot / Wi-Fi Direct interfaces (e.g. 192.168.49.0/24 or 192.168.43.0/24) so
+        // dual-radio phones connected to home Wi-Fi still discover Hotspot peers.
+        val managedSubnets = if (!allowLoopbackForTesting && available.network != null) {
+            val ctx = networkScope.context
+            val cm = ctx?.let { runCatching { it.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull() }
+            cm?.let { runCatching { it.getLinkProperties(available.network) }.getOrNull() }
+                ?.linkAddresses
+                ?.mapNotNull { la ->
+                    val v4 = la.address as? Inet4Address ?: return@mapNotNull null
+                    val plen = if (la.prefixLength in 1..32) la.prefixLength else 24
+                    SubnetPrefix(v4, plen)
+                }
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+        val managedTargets: List<InetAddress>
+        val localExtraTargets: List<InetAddress>
+        if (managedSubnets.isEmpty()) {
+            managedTargets = targets
+            localExtraTargets = emptyList()
+        } else {
+            managedTargets = targets.filter { addr -> managedSubnets.any { it.matches(addr) } }
+            localExtraTargets = targets.filterNot { addr -> managedSubnets.any { it.matches(addr) } }
+        }
+
         val probeSocket = runCatching {
             DatagramSocket(0).apply {
                 broadcast = true
-                soTimeout = 150
+                soTimeout = if (localExtraTargets.isNotEmpty()) 80 else 150
             }
         }.getOrNull() ?: return@withContext emptyList()
 
-        // Bind to the managed network or primary local interface when sending so Cellular/VPN does
-        // not hijack UDP probes to private SoftAP gateways (e.g. 192.168.43.1 / 10.158.75.252).
-        probeSocket.use { sock ->
+        val extraSocket = if (localExtraTargets.isNotEmpty()) {
+            runCatching {
+                DatagramSocket(0).apply {
+                    broadcast = true
+                    soTimeout = 80
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        // Bind primary socket to the managed network when sending so Cellular/VPN does not hijack
+        // UDP probes; extra Hotspot/P2P targets travel via the unbound on-link socket.
+        try {
             if (!allowLoopbackForTesting && available.network != null) {
-                runCatching { available.network.bindSocket(sock) }
+                runCatching { available.network.bindSocket(probeSocket) }
             }
             val queryBytes = QUERY_PREFIX.toByteArray(StandardCharsets.US_ASCII)
             val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
@@ -190,9 +229,22 @@ class LanSubnetPresenceBeacon(
             while (isActive && System.nanoTime() < deadlineNs) {
                 val nowNs = System.nanoTime()
                 if (nowNs >= nextSendNs) {
-                    for (target in targets) {
+                    for (target in managedTargets) {
                         runCatching {
-                            sock.send(DatagramPacket(queryBytes, queryBytes.size, target, targetPortOverride))
+                            probeSocket.send(DatagramPacket(queryBytes, queryBytes.size, target, targetPortOverride))
+                        }
+                    }
+                    if (extraSocket != null) {
+                        for (target in localExtraTargets) {
+                            runCatching {
+                                extraSocket.send(DatagramPacket(queryBytes, queryBytes.size, target, targetPortOverride))
+                            }
+                        }
+                    } else {
+                        for (target in localExtraTargets) {
+                            runCatching {
+                                probeSocket.send(DatagramPacket(queryBytes, queryBytes.size, target, targetPortOverride))
+                            }
                         }
                     }
                     nextSendNs = nowNs + PROBE_RETRY_INTERVAL_MS * 1_000_000L
@@ -200,42 +252,77 @@ class LanSubnetPresenceBeacon(
 
                 val buf = ByteArray(MAX_PACKET_BYTES)
                 val reply = DatagramPacket(buf, buf.size)
-                val received = try {
-                    sock.receive(reply)
-                    true
-                } catch (_: java.net.SocketTimeoutException) {
-                    false
-                } catch (_: Exception) {
-                    false
+                var receivedAny = false
+                if (managedTargets.isNotEmpty() || extraSocket == null) {
+                    val received = try {
+                        probeSocket.receive(reply)
+                        true
+                    } catch (_: java.net.SocketTimeoutException) {
+                        false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (received) {
+                        receivedAny = true
+                        recordResponseIfValid(
+                            sender = reply.address,
+                            bytes = reply.data,
+                            length = reply.length,
+                            available = available
+                        )
+                    }
                 }
-                if (received) {
-                    recordResponseIfValid(
-                        sender = reply.address,
-                        bytes = reply.data,
-                        length = reply.length,
-                        available = available
+                if (extraSocket != null) {
+                    val extraReply = DatagramPacket(ByteArray(MAX_PACKET_BYTES), MAX_PACKET_BYTES)
+                    val gotExtra = try {
+                        extraSocket.receive(extraReply)
+                        true
+                    } catch (_: java.net.SocketTimeoutException) {
+                        false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (gotExtra) {
+                        receivedAny = true
+                        recordResponseIfValid(
+                            sender = extraReply.address,
+                            bytes = extraReply.data,
+                            length = extraReply.length,
+                            available = available
+                        )
+                    }
+                }
+
+                if (receivedAny &&
+                    System.nanoTime() - (deadlineNs - timeoutMs * 1_000_000L) >= EARLY_COLLECT_MIN_MS * 1_000_000L &&
+                    candidates.isNotEmpty()
+                ) {
+                    // Drain any immediate concurrent replies for 100ms, then return fast.
+                    val drainSockets = listOfNotNull(
+                        probeSocket.takeIf { managedTargets.isNotEmpty() || extraSocket == null },
+                        extraSocket
                     )
-                    if (System.nanoTime() - (deadlineNs - timeoutMs * 1_000_000L) >= EARLY_COLLECT_MIN_MS * 1_000_000L &&
-                        candidates.isNotEmpty()
-                    ) {
-                        // Drain any immediate concurrent replies for 100ms, then return fast.
-                        sock.soTimeout = 100
+                    drainSockets.forEach { it.soTimeout = 100 }
+                    for (ds in drainSockets) {
                         while (isActive && System.nanoTime() < deadlineNs) {
                             val extra = DatagramPacket(ByteArray(MAX_PACKET_BYTES), MAX_PACKET_BYTES)
-                            val gotExtra = try {
-                                sock.receive(extra)
+                            val gotMore = try {
+                                ds.receive(extra)
                                 true
                             } catch (_: Exception) {
                                 false
                             }
-                            if (!gotExtra) break
+                            if (!gotMore) break
                             recordResponseIfValid(extra.address, extra.data, extra.length, available)
                         }
-                        break
                     }
+                    break
                 }
                 delay(10)
             }
+        } finally {
+            runCatching { probeSocket.close() }
+            runCatching { extraSocket?.close() }
         }
         getCandidatesSnapshot(available.generation)
     }
@@ -278,8 +365,40 @@ class LanSubnetPresenceBeacon(
             )
         }
         if (validation !is LanAddressValidationResult.Valid) return
+        sender.hostAddress?.substringBefore('%')?.let { senderIp ->
+            recordRecentQuerier(senderIp)
+        }
         runCatching {
             socket.send(DatagramPacket(payload, payload.size, sender, senderPort))
+        }
+    }
+
+    internal fun recordRecentQuerier(ip: String, nowMs: Long = System.currentTimeMillis()) {
+        if (!LanAddressValidator.isNumericIpLiteral(ip)) return
+        synchronized(recentOnLinkQueriers) {
+            pruneRecentQueriersLocked(nowMs)
+            recentOnLinkQueriers.remove(ip)
+            recentOnLinkQueriers[ip] = nowMs
+            while (recentOnLinkQueriers.size > MAX_RECENT_QUERIERS) {
+                val oldest = recentOnLinkQueriers.keys.firstOrNull() ?: break
+                recentOnLinkQueriers.remove(oldest)
+            }
+        }
+    }
+
+    internal fun getRecentQueriersSnapshot(nowMs: Long = System.currentTimeMillis()): List<String> =
+        synchronized(recentOnLinkQueriers) {
+            pruneRecentQueriersLocked(nowMs)
+            recentOnLinkQueriers.keys.toList()
+        }
+
+    private fun pruneRecentQueriersLocked(nowMs: Long) {
+        val iterator = recentOnLinkQueriers.entries.iterator()
+        while (iterator.hasNext()) {
+            val age = nowMs - iterator.next().value
+            if (age < 0L || age > RECENT_QUERIER_TTL_MS) {
+                iterator.remove()
+            }
         }
     }
 
@@ -398,10 +517,24 @@ class LanSubnetPresenceBeacon(
         // when broadcast packets are filtered by Wi-Fi firmware).
         readArpNeighbors(available.subnets, ownAddresses).forEach { results.add(it) }
 
+        // 4. Recently observed on-link queriers (enables Android 10-17 SoftAP/P2P hosts to unicast-probe
+        // connected clients even when /proc/net/arp is blocked and directed broadcasts are dropped).
+        getRecentQueriersSnapshot().forEach { ip ->
+            if (ip !in ownAddresses) {
+                val addr = runCatching { InetAddress.getByName(ip) }.getOrNull()
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
+                    available.subnets.any { it.matches(addr) }
+                ) {
+                    results.add(addr)
+                }
+            }
+        }
+
         return results.toList()
     }
 
     private fun readArpNeighbors(subnets: List<SubnetPrefix>, ownAddresses: Set<String>): List<InetAddress> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return emptyList()
         val found = mutableListOf<InetAddress>()
         runCatching {
             val arp = File("/proc/net/arp")
@@ -554,5 +687,7 @@ class LanSubnetPresenceBeacon(
         }.getOrNull()
 
         private const val MAX_CANDIDATES = 64
+        private const val MAX_RECENT_QUERIERS = 16
+        private const val RECENT_QUERIER_TTL_MS = 60_000L
     }
 }

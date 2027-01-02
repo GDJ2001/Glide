@@ -3,8 +3,9 @@ package dev.glide.app.ui.transfer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,10 +38,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -73,6 +81,9 @@ import java.util.Locale
  * - Clear Accept/Decline button hierarchy preventing accidental confirmation.
  * - Sender side presentation when waiting for recipient consent.
  */
+internal fun shouldStackOfferConsentActions(maxWidthDp: Float, fontScale: Float): Boolean =
+    maxWidthDp < (112f + 124f * fontScale)
+
 @Composable
 fun OfferConsentCard(
     state: TransferUiState.AwaitingConsent,
@@ -115,7 +126,25 @@ private fun ReceiverOfferConsentCard(
     val isStorageSufficient = state.storageAvailableBytes == null ||
         state.storageAvailableBytes >= state.storageRequiredBytes
 
-    val isExpiringSoon = state.secondsRemaining <= 10
+    var liveSeconds by remember(state.sessionId) {
+        mutableIntStateOf(state.secondsRemaining)
+    }
+    var hasAutoExpired by remember(state.sessionId) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(state.sessionId, state.secondsRemaining) {
+        liveSeconds = state.secondsRemaining
+        if (liveSeconds <= 0) return@LaunchedEffect
+        while (liveSeconds > 0) {
+            delay(1_000L)
+            liveSeconds = (liveSeconds - 1).coerceAtLeast(0)
+        }
+        if (!hasAutoExpired) {
+            hasAutoExpired = true
+            onDecline()
+        }
+    }
+    val isExpiringSoon = liveSeconds <= 10
 
     Card(
         shape = MaterialTheme.shapes.large,
@@ -193,7 +222,7 @@ private fun ReceiverOfferConsentCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "${state.secondsRemaining}s",
+                        text = "${liveSeconds}s",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isExpiringSoon) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
@@ -316,71 +345,165 @@ private fun ReceiverOfferConsentCard(
             }
 
             val haptics = dev.glide.designsystem.GlideTheme.haptics
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Button(
-                    onClick = {
-                        haptics.performConfirmation()
-                        onAccept()
-                    },
-                    enabled = isStorageSufficient,
-                    shape = PrimaryButtonShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = if (isStorageSufficient) {
-                                "Accept transfer of ${state.itemCount} files from ${state.peerName.isolateBidi()}"
-                            } else {
-                                "Accept transfer disabled due to insufficient device storage"
-                            }
+            val fontScale = LocalDensity.current.fontScale
+            val acceptEnabled = isStorageSufficient && liveSeconds > 0
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackVertically = shouldStackOfferConsentActions(maxWidth.value, fontScale)
+                if (stackVertically) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                haptics.performConfirmation()
+                                onAccept()
+                            },
+                            enabled = acceptEnabled,
+                            shape = PrimaryButtonShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = if (isStorageSufficient) {
+                                        "Accept transfer of ${state.itemCount} files from ${state.peerName.isolateBidi()}"
+                                    } else {
+                                        "Accept transfer disabled due to insufficient device storage"
+                                    }
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Accept",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Accept",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
 
-                OutlinedButton(
-                    onClick = onDecline,
-                    shape = PrimaryButtonShape,
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = "Decline transfer from ${state.peerName.isolateBidi()}"
+                        OutlinedButton(
+                            onClick = onDecline,
+                            shape = PrimaryButtonShape,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Decline transfer from ${state.peerName.isolateBidi()}"
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Decline",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Decline",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                haptics.performConfirmation()
+                                onAccept()
+                            },
+                            enabled = acceptEnabled,
+                            shape = PrimaryButtonShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = if (isStorageSufficient) {
+                                        "Accept transfer of ${state.itemCount} files from ${state.peerName.isolateBidi()}"
+                                    } else {
+                                        "Accept transfer disabled due to insufficient device storage"
+                                    }
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Accept",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onDecline,
+                            shape = PrimaryButtonShape,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Decline transfer from ${state.peerName.isolateBidi()}"
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Decline",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
         }

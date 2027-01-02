@@ -145,6 +145,12 @@ class TransferService : Service() {
             }
 
             ACTION_START_NEARBY_RECEIVER -> {
+                val pairing = runtime().pairingState.value
+                val pairingInProgress = pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
+                    pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying
+                if (foreground && !hotspotKeepAliveOnly && !runtime().isSessionActive.value && !pairingInProgress) {
+                    foreground = false
+                }
                 if (isBusyWithForegroundTransferOrPairing()) {
                     return START_NOT_STICKY
                 }
@@ -313,6 +319,11 @@ class TransferService : Service() {
             ACTION_HOLD_HOTSPOT_SHARE -> {
                 val ssid = intent?.getStringExtra(EXTRA_HOTSPOT_SSID)
                     ?: dev.glide.transport.lan.network.AndroidHotspotConnections.activePersistentBridgeSsid.value
+                val activeHost = dev.glide.transport.lan.network.AndroidHotspotConnections.host
+                if (activeHost != null && !dev.glide.transport.lan.network.AndroidHotspotConnections.isHostClaimed(activeHost)) {
+                    releaseHotspotHostLease?.invoke()
+                    releaseHotspotHostLease = dev.glide.transport.lan.network.AndroidHotspotConnections.claimHostLease()
+                }
                 val startIdle = intent?.getBooleanExtra(EXTRA_START_IDLE_RECEIVER, true) ?: true
                 startForegroundWithNotification(hotspotShareSsid = ssid)
                 if (startIdle && !runtime().isSessionActive.value && !isBusyWithForegroundTransferOrPairing()) {
@@ -334,6 +345,9 @@ class TransferService : Service() {
             ACTION_RELEASE_HOTSPOT_SHARE -> {
                 if (!runtime().isSessionActive.value && !isBusyWithForegroundTransferOrPairing()) {
                     releaseTransferPerformanceLocks()
+                    releaseHotspotHostLease?.invoke()
+                    releaseHotspotHostLease = null
+                    dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
                     try {
                         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
@@ -384,6 +398,10 @@ class TransferService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         runtime().dispatch(TransferRuntimeCommand.StopDiscovery)
+        if (!runtime().isSessionActive.value && !isBusyWithForegroundTransferOrPairing()) {
+            dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
+            dev.glide.transport.lan.network.AndroidHotspotConnections.cancelJoin()
+        }
         if (!foreground && !runtime().isSessionActive.value) {
             dev.glide.transport.lan.network.AndroidHotspotConnections.closeUnclaimed()
             stopIdleSharing()
@@ -523,15 +541,26 @@ class TransferService : Service() {
             .setOngoing(true)
             .build()
 
-    private fun buildHotspotShareNotification(ssid: String): Notification =
-        NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+    private fun buildHotspotShareNotification(ssid: String): Notification {
+        val stopIntent = Intent(this, TransferService::class.java).apply {
+            action = ACTION_RELEASE_HOTSPOT_SHARE
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(dev.glide.app.R.drawable.ic_notification)
             .setContentTitle("Hotspot Share active")
             .setContentText("Connected to $ssid — ready to send or receive")
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(transferNotificationManager.buildPublicNotification(this))
             .setOngoing(true)
+            .addAction(0, "Stop", stopPendingIntent)
             .build()
+    }
 
     private fun postCompletion(state: TransferUiState.Completed) {
         val appCtx = applicationContext
@@ -601,13 +630,17 @@ class TransferService : Service() {
         releaseTransferPerformanceLocks()
         releaseHotspotHostLease?.invoke()
         releaseHotspotHostLease = null
-        releaseHotspotClientLease?.invoke()
+        val deferredClientLease = releaseHotspotClientLease
         releaseHotspotClientLease = null
         runtime().dispatch(TransferRuntimeCommand.StopLanSenderHost)
         val keepPersistentBridge = allowIdleKeepAlive &&
             dev.glide.transport.lan.network.AndroidHotspotConnections.hasPersistentBridgeClient()
-        if (!keepPersistentBridge) {
-            dev.glide.transport.lan.network.AndroidHotspotConnections.releaseClaimedClient()
+        // The receiver's final BATCH_RESULT is written just before this teardown. Dropping the
+        // hotspot Wi-Fi link in the same instant can discard that in-flight receipt and leave the
+        // sender waiting. Give the socket a short grace window to flush before releasing the link,
+        // unless a new transfer or pairing has started in the meantime.
+        if (deferredClientLease != null || !keepPersistentBridge) {
+            releaseHotspotClientAfterGrace(deferredClientLease, releaseClaimed = !keepPersistentBridge)
         }
         dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
         notificationObserverJob?.cancel()
@@ -655,6 +688,30 @@ class TransferService : Service() {
         }
     }
 
+    /**
+     * Releases the hotspot Wi-Fi client link a short moment after a terminal teardown so the
+     * receiver's final receipt can leave the socket first. Skipped when a new transfer or pairing
+     * has taken over the link meanwhile. Runs on a process-level scope so it still fires when this
+     * service stops itself right after teardown.
+     */
+    private fun releaseHotspotClientAfterGrace(lease: (() -> Unit)?, releaseClaimed: Boolean) {
+        val rt = runtime()
+        hotspotReleaseScope.launch {
+            kotlinx.coroutines.delay(HOTSPOT_CLIENT_RELEASE_GRACE_MS)
+            val pairing = rt.pairingState.value
+            val busy = rt.isSessionActive.value ||
+                pairing is dev.glide.app.ui.pairing.PairingUiState.Connecting ||
+                pairing is dev.glide.app.ui.pairing.PairingUiState.Verifying ||
+                pairing is dev.glide.app.ui.pairing.PairingUiState.Connected
+            if (busy) return@launch
+            if (lease != null) {
+                runCatching { lease.invoke() }
+            } else if (releaseClaimed) {
+                dev.glide.transport.lan.network.AndroidHotspotConnections.releaseClaimedClient()
+            }
+        }
+    }
+
     private fun isBusyWithForegroundTransferOrPairing(): Boolean {
         val pairing = runtime().pairingState.value
         return TransferServicePolicy.isBusyWithForegroundTransferOrPairing(
@@ -674,6 +731,8 @@ class TransferService : Service() {
         releaseHotspotHostLease = null
         releaseHotspotClientLease?.invoke()
         releaseHotspotClientLease = null
+        dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
+        dev.glide.transport.lan.network.AndroidHotspotConnections.cancelJoin()
         isRunning = false
         notificationObserverJob?.cancel()
         notificationObserverJob = null
@@ -789,6 +848,8 @@ class TransferService : Service() {
 
     companion object {
         private const val TRANSFER_WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L // 2h safety ceiling
+        private const val HOTSPOT_CLIENT_RELEASE_GRACE_MS = 2_000L
+        private val hotspotReleaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private const val ACTION_START_RETAINED_RESUME = "dev.glide.app.action.START_RETAINED_RESUME"
 
         fun startRetainedResume(context: Context, sessionId: String, deviceName: String) {

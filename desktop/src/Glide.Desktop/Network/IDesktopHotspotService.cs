@@ -87,6 +87,8 @@ public interface IDesktopHotspotService : IDisposable
         Task.FromResult(false);
     Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
+    Task RecoverOrphanedHotspotStateAsync(CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
     Task<BridgePreflightReport> CheckPreflightAsync(bool forHosting, CancellationToken cancellationToken = default) =>
         Task.FromResult(new BridgePreflightReport(
             IsReady: true,

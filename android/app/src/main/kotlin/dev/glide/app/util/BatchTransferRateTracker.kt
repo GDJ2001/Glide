@@ -251,10 +251,13 @@ class BatchTransferRateTracker(
         if (updateEma || smoothedEtaMs == null) {
             val rawEtaMs = ((remainingBytes.toDouble() / smoothedSpeed.toDouble()) * 1000.0)
                 .coerceIn(1000.0, MAX_ETA_MS)
-            smoothedEtaMs = if (smoothedEtaMs == null) {
-                rawEtaMs
-            } else {
-                (smoothedEtaMs!! * 0.75) + (rawEtaMs * 0.25)
+            smoothedEtaMs = when {
+                smoothedEtaMs == null -> rawEtaMs
+                rawEtaMs < smoothedEtaMs!! -> {
+                    val blended = (smoothedEtaMs!! * 0.5) + (rawEtaMs * 0.5)
+                    minOf(blended, rawEtaMs * 1.20)
+                }
+                else -> (smoothedEtaMs!! * 0.75) + (rawEtaMs * 0.25)
             }
         }
         return smoothedEtaMs?.toLong()?.coerceAtLeast(1000L)

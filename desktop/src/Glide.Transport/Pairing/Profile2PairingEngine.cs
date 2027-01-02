@@ -45,8 +45,41 @@ public static class Profile2PairingEngine
         };
     }
 
+    public const long ClientClockSkewGraceSeconds = 300;
     public static readonly TimeSpan DefaultMachineAuthTimeout = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan DefaultHumanApprovalTimeout = TimeSpan.FromSeconds(120);
+
+    public static IReadOnlyList<LanEndpoint> BuildPreferredEndpoints(
+        IReadOnlyList<LanEndpoint> baseOrdered,
+        string? preferredGatewayAddress)
+    {
+        if (string.IsNullOrWhiteSpace(preferredGatewayAddress) || baseOrdered.Count == 0)
+        {
+            return baseOrdered;
+        }
+        string gw = preferredGatewayAddress.Trim();
+        if (!IPAddress.TryParse(gw, out IPAddress? parsed) || parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            return baseOrdered;
+        }
+        int port = baseOrdered.FirstOrDefault(static e => e.Port > 0)?.Port ?? 0;
+        if (port is <= 0 or > 65535)
+        {
+            return baseOrdered;
+        }
+
+        var list = new List<LanEndpoint>(baseOrdered.Count + 1);
+        LanEndpoint? existing = baseOrdered.FirstOrDefault(e => string.Equals(e.Address, gw, StringComparison.OrdinalIgnoreCase));
+        list.Add(existing ?? new LanEndpoint(gw, port));
+        foreach (LanEndpoint ep in baseOrdered)
+        {
+            if (!string.Equals(ep.Address, gw, StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add(ep);
+            }
+        }
+        return list;
+    }
 
     private static async Task<Profile2Message> ReadMessageWithDeadlineAsync(
         Stream stream,
@@ -305,13 +338,14 @@ public static class Profile2PairingEngine
         TimeSpan? tcpConnectTimeout = null,
         TimeSpan? tlsHandshakeTimeout = null,
         TimeSpan? machineAuthTimeout = null,
-        TimeSpan? humanApprovalTimeout = null)
+        TimeSpan? humanApprovalTimeout = null,
+        string? preferredGatewayAddress = null)
     {
         ArgumentNullException.ThrowIfNull(invitation);
         ArgumentNullException.ThrowIfNull(trustManager);
         ArgumentNullException.ThrowIfNull(approvePeerAsync);
 
-        if (invitation.IsExpired())
+        if (invitation.IsExpired(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ClientClockSkewGraceSeconds))
         {
             return Profile2PairOutcome.Failure(
                 Profile2Constants.ErrorExpired,
@@ -320,34 +354,49 @@ public static class Profile2PairingEngine
 
         TimeSpan authDeadline = machineAuthTimeout ?? DefaultMachineAuthTimeout;
         TimeSpan approvalDeadline = humanApprovalTimeout ?? DefaultHumanApprovalTimeout;
-        IReadOnlyList<LanEndpoint> orderedEndpoints = LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints);
+        IReadOnlyList<LanEndpoint> orderedEndpoints = BuildPreferredEndpoints(
+            LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints),
+            preferredGatewayAddress);
         LanEndpoint endpoint = orderedEndpoints[0];
         TlsSocketConnection? connection = null;
         try
         {
             var client = new TlsSocketClient();
             Exception? lastConnectException = null;
-            foreach (LanEndpoint candidateEndpoint in orderedEndpoints)
+            int maxConnectAttempts = !string.IsNullOrWhiteSpace(preferredGatewayAddress) ? 3 : 1;
+            for (int connectAttempt = 0; connectAttempt < maxConnectAttempts && connection == null; connectAttempt++)
             {
-                try
+                if (connectAttempt > 0)
                 {
-                    connection = await client.ConnectAsync(
-                        candidateEndpoint.Address,
-                        candidateEndpoint.Port,
-                        expectedSpkiSha256: invitation.SpkiSha256,
-                        cancellationToken,
-                        tcpConnectTimeout,
-                        tlsHandshakeTimeout).ConfigureAwait(false);
-                    endpoint = candidateEndpoint;
-                    break;
+                    await Task.Delay(450, cancellationToken).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+                foreach (LanEndpoint candidateEndpoint in orderedEndpoints)
                 {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastConnectException = ex;
+                    try
+                    {
+                        connection = await client.ConnectAsync(
+                            candidateEndpoint.Address,
+                            candidateEndpoint.Port,
+                            expectedSpkiSha256: invitation.SpkiSha256,
+                            cancellationToken,
+                            tcpConnectTimeout,
+                            tlsHandshakeTimeout).ConfigureAwait(false);
+                        endpoint = candidateEndpoint;
+                        break;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (System.Security.Authentication.AuthenticationException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastConnectException = ex;
+                    }
                 }
             }
             if (connection == null)

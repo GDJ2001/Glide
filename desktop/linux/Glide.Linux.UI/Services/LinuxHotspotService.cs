@@ -641,7 +641,7 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
 
     public async Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
     {
-        if (_disposed || !GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out _))
+        if (_disposed || !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ssid))
         {
             return;
         }
@@ -727,6 +727,17 @@ public sealed class LinuxHotspotService : IDesktopHotspotService, IDesktopHotspo
 
         using var process = new Process { StartInfo = psi };
         process.Start();
+        using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch { }
+        });
         Task<string> outTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         Task<string> errTask = process.StandardError.ReadToEndAsync(cancellationToken);
         await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);

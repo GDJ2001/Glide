@@ -779,7 +779,7 @@ public sealed class LinuxRenderedUiTests
                 Assert.NotNull(superGlidePage.FindControl<Border>("DirectBridgeCard"));
                 Assert.Null(pairPage.FindControl<Border>("DirectBridgeCard"));
                 Assert.Null(receivePage.FindControl<Border>("DirectBridgeCard"));
-                Assert.NotNull(sendPage.FindControl<Button>("SendDirectBridgeShortcutButton"));
+                Assert.Null(sendPage.FindControl<Button>("SendDirectBridgeShortcutButton"));
                 Assert.Null(receivePage.FindControl<Button>("ReceiveDirectBridgeShortcutButton"));
 
                 vm.SwitchTabCommand.Execute("Receive");

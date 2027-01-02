@@ -299,6 +299,7 @@ fun ReceiveReadinessScreen(
                             OutlinedButton(
                                 onClick = onStopReceiving,
                                 shape = PrimaryButtonShape,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
@@ -307,11 +308,17 @@ fun ReceiveReadinessScreen(
                                         contentDescription = "Done, return to home"
                                     }
                             ) {
-                                Text("Done")
+                                Text(
+                                    text = "Done",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Button(
                                 onClick = onRestartReceiving,
                                 shape = PrimaryButtonShape,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.primary,
                                     contentColor = MaterialTheme.colorScheme.onPrimary
@@ -325,8 +332,13 @@ fun ReceiveReadinessScreen(
                                     }
                             ) {
                                 Icon(imageVector = Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Start again")
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Start again",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

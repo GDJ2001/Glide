@@ -11,22 +11,31 @@ public enum HotspotBandPreference
     SixGhzUltra
 }
 
+public enum GlideBridgeHostPlatform
+{
+    Desktop,
+    Phone
+}
+
 public sealed record GlideBridgeCredentials(
     string Ssid,
     string Passphrase,
     string HostDisplayName,
     string SessionNonce,
-    string Security);
+    string Security,
+    GlideBridgeHostPlatform HostPlatform = GlideBridgeHostPlatform.Desktop);
 
 public sealed record GlideBridgeBeaconInfo(
     string Ssid,
     string HostDisplayName,
-    string SessionNonce);
+    string SessionNonce,
+    GlideBridgeHostPlatform HostPlatform = GlideBridgeHostPlatform.Desktop);
 
 /// <summary>
-/// Protocol codec for Glide Direct Bridge (<c>GLIDE-BR1-&lt;Nonce4&gt;-&lt;HostSlug&gt;</c>):
-/// enables zero-password-typing Layer-2 Wi-Fi bridging between offline Glide laptops using
-/// structured session SSIDs and per-SSID HMAC-SHA256 derived WPA2-PSK passphrases.
+/// Protocol codec for Glide Hotspot Share (<c>GLIDE-BR1-&lt;Nonce4&gt;-&lt;HostSlug&gt;</c> for PCs and
+/// <c>DIRECT-GL-&lt;Nonce4&gt;-&lt;HostSlug&gt;</c> for Android Wi-Fi Direct Autonomous GO phones):
+/// enables zero-password-typing Layer-2 Wi-Fi bridging between Glide devices using structured
+/// session SSIDs and per-SSID HMAC-SHA256 derived WPA2-PSK passphrases.
 ///
 /// Security boundary: the derived passphrase only establishes the Layer-2 wireless link
 /// (equivalent to plugging in an Ethernet cable). All transport authentication, TLS 1.3 SPKI
@@ -36,10 +45,11 @@ public sealed record GlideBridgeBeaconInfo(
 public static class GlideHotspotBridgeCodec
 {
     public const string SsidPrefix = "GLIDE-BR1-";
+    public const string PhoneDirectSsidPrefix = "DIRECT-GL-";
     public const int MaxSsidBytes = 32;
     public const int NonceLength = 4;
     public const int DerivedPassphraseLength = 16;
-    public const int MaxSlugLength = 17; // MaxSsidBytes (32) - "GLIDE-BR1-" (10) - Nonce (4) - "-" (1)
+    public const int MaxSlugLength = 17; // MaxSsidBytes (32) - Prefix (10) - Nonce (4) - "-" (1)
 
     private const string NonceAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private const string PassphraseAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -48,11 +58,14 @@ public static class GlideHotspotBridgeCodec
     private static readonly byte[] DomainKeyBytes =
         Encoding.UTF8.GetBytes("Glide.DirectBridge.V1.WPA2KeyDerivation");
 
-    public static string SanitizeHostSlug(string? rawName)
+    public static string SanitizeHostSlug(string? rawName) => SanitizeHostSlug(rawName, "PC");
+
+    public static string SanitizeHostSlug(string? rawName, string fallback)
     {
+        string safeFallback = string.IsNullOrWhiteSpace(fallback) ? "PC" : fallback.Trim();
         if (string.IsNullOrWhiteSpace(rawName))
         {
-            return "PC";
+            return safeFallback;
         }
 
         string decomposed = rawName.Trim().Normalize(NormalizationForm.FormD);
@@ -79,7 +92,7 @@ public static class GlideHotspotBridgeCodec
         }
 
         string slug = sb.ToString().Trim('-');
-        return slug.Length == 0 ? "PC" : slug;
+        return slug.Length == 0 ? safeFallback : slug;
     }
 
     public static GlideBridgeCredentials CreateSessionCredentials(
@@ -87,7 +100,7 @@ public static class GlideHotspotBridgeCodec
         string? nonceOverride = null)
     {
         string nonce = NormalizeOrGenerateNonce(nonceOverride);
-        string slug = SanitizeHostSlug(hostDeviceName);
+        string slug = SanitizeHostSlug(hostDeviceName, "PC");
         string ssid = $"{SsidPrefix}{nonce}-{slug}";
         string passphrase = DeriveBridgePassphrase(ssid);
 
@@ -96,7 +109,26 @@ public static class GlideHotspotBridgeCodec
             Passphrase: passphrase,
             HostDisplayName: slug,
             SessionNonce: nonce,
-            Security: HotspotInvitationCodec.SecurityWpa2);
+            Security: HotspotInvitationCodec.SecurityWpa2,
+            HostPlatform: GlideBridgeHostPlatform.Desktop);
+    }
+
+    public static GlideBridgeCredentials CreatePhoneDirectSessionCredentials(
+        string? hostDeviceName,
+        string? nonceOverride = null)
+    {
+        string nonce = NormalizeOrGenerateNonce(nonceOverride);
+        string slug = SanitizeHostSlug(hostDeviceName, "Phone");
+        string ssid = $"{PhoneDirectSsidPrefix}{nonce}-{slug}";
+        string passphrase = DeriveBridgePassphrase(ssid);
+
+        return new GlideBridgeCredentials(
+            Ssid: ssid,
+            Passphrase: passphrase,
+            HostDisplayName: slug,
+            SessionNonce: nonce,
+            Security: HotspotInvitationCodec.SecurityWpa2,
+            HostPlatform: GlideBridgeHostPlatform.Phone);
     }
 
     public static bool TryParseBridgeSsid(string? ssid, out GlideBridgeBeaconInfo info)
@@ -106,12 +138,28 @@ public static class GlideHotspotBridgeCodec
         if (string.IsNullOrEmpty(ssid)) return false;
         if (Encoding.UTF8.GetByteCount(ssid) > MaxSsidBytes) return false;
         if (ssid.Any(char.IsControl)) return false;
-        if (!ssid.StartsWith(SsidPrefix, StringComparison.Ordinal)) return false;
 
-        int minLength = SsidPrefix.Length + NonceLength + 2; // + '-' + min 1-char slug
+        int prefixLength;
+        GlideBridgeHostPlatform platform;
+        if (ssid.StartsWith(SsidPrefix, StringComparison.Ordinal))
+        {
+            prefixLength = SsidPrefix.Length;
+            platform = GlideBridgeHostPlatform.Desktop;
+        }
+        else if (ssid.StartsWith(PhoneDirectSsidPrefix, StringComparison.Ordinal))
+        {
+            prefixLength = PhoneDirectSsidPrefix.Length;
+            platform = GlideBridgeHostPlatform.Phone;
+        }
+        else
+        {
+            return false;
+        }
+
+        int minLength = prefixLength + NonceLength + 2; // + '-' + min 1-char slug
         if (ssid.Length < minLength) return false;
 
-        int nonceStart = SsidPrefix.Length;
+        int nonceStart = prefixLength;
         string nonce = ssid.Substring(nonceStart, NonceLength);
         foreach (char ch in nonce)
         {
@@ -127,12 +175,24 @@ public static class GlideHotspotBridgeCodec
             if (!char.IsAsciiLetterOrDigit(ch) && ch != '-') return false;
         }
 
-        info = new GlideBridgeBeaconInfo(ssid, slug, nonce);
+        info = new GlideBridgeBeaconInfo(ssid, slug, nonce, platform);
         return true;
     }
 
     public static string? TryGetSessionTag(string? ssid) =>
         TryParseBridgeSsid(ssid, out GlideBridgeBeaconInfo info) ? info.SessionNonce : null;
+
+    public static bool IsEphemeralHotspotSsid(string? ssid)
+    {
+        if (string.IsNullOrWhiteSpace(ssid)) return false;
+        string trimmed = ssid.Trim();
+        return TryParseBridgeSsid(trimmed, out _) ||
+               trimmed.StartsWith("GLIDE-", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith(PhoneDirectSsidPrefix, StringComparison.OrdinalIgnoreCase) ||
+               (trimmed.StartsWith("DIRECT-", StringComparison.OrdinalIgnoreCase) &&
+                trimmed.Contains("GLIDE", StringComparison.OrdinalIgnoreCase)) ||
+               trimmed.StartsWith("AndroidShare_", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static string DeriveBridgePassphrase(string bridgeSsid)
     {

@@ -78,9 +78,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -93,6 +97,13 @@ import kotlinx.coroutines.sync.withLock
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
+
+/**
+ * Default sender wait for the receiver's final BATCH_RESULT before settling as DeliveryUnconfirmed.
+ * Generous enough for a receiver to finish committing a very large batch, short enough that a
+ * receipt lost to a vanished peer never leaves the sender hanging.
+ */
+const val DEFAULT_SENDER_RECEIPT_TIMEOUT_MS: Long = 20_000L
 
 /**
  * Coordinates deterministic transfer protocol execution between [TransferReducer], [TransferTransport],
@@ -192,7 +203,13 @@ class TransferCoordinator(
             ItemId,
             StagingHandle
         ) -> Boolean)? = null,
-    val enablePackStreaming: Boolean = true
+    val enablePackStreaming: Boolean = true,
+    /**
+     * Maximum time a sender waits in [SessionPhase.AwaitingReceipt] for the receiver's final
+     * BATCH_RESULT before settling as DeliveryUnconfirmed. Covers a receipt that was lost
+     * because the peer left the link (e.g. Wi-Fi / hotspot dropped) without closing the socket.
+     */
+    val receiptTimeoutMs: Long = DEFAULT_SENDER_RECEIPT_TIMEOUT_MS
 ) {
     private var resumeReconnectPlan = resumeReconnectPlan
     private var resumeBatchStarted = false
@@ -427,6 +444,7 @@ class TransferCoordinator(
         launchTracked { observeControlMessages() }
         launchTracked { observeBulkProgress() }
         launchTracked { observeConnectionEvents() }
+        launchTracked { observeSenderReceiptWatchdog() }
         if (resumeBatch != null) {
             launchTracked {
                 _resumeReconnectState.collect { resume ->
@@ -4769,6 +4787,31 @@ class TransferCoordinator(
             } catch (_: Exception) {
             }
         }
+    }
+
+    /**
+     * A sender that has delivered every verified item but never receives the final BATCH_RESULT
+     * would otherwise wait forever when the peer vanished without a clean socket close.
+     * After [receiptTimeoutMs] the session settles as DeliveryUnconfirmed instead of hanging.
+     */
+    private suspend fun observeSenderReceiptWatchdog() {
+        if (role != DeviceRole.Sender) return
+        _state
+            .map { it.phase == SessionPhase.AwaitingReceipt }
+            .distinctUntilChanged()
+            .collectLatest { awaitingReceipt ->
+                if (!awaitingReceipt) return@collectLatest
+                delay(receiptTimeoutMs)
+                if (_state.value.phase == SessionPhase.AwaitingReceipt && !_state.value.isTerminal) {
+                    // Dispatch outside collectLatest so transitioning out of AwaitingReceipt
+                    // cannot self-cancel CloseTransportChannel or NotifyTerminalOutcome.
+                    launchTracked {
+                        if (_state.value.phase == SessionPhase.AwaitingReceipt && !_state.value.isTerminal) {
+                            dispatch(ReducerEvent.Timeout(SessionPhase.AwaitingReceipt.name, clock()))
+                        }
+                    }
+                }
+            }
     }
 
     private suspend fun observeConnectionEvents() {

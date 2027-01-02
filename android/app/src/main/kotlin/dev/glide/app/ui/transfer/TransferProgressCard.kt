@@ -326,7 +326,7 @@ private fun ActiveTransferringCard(
                 ) {
                     if (state.isResumable) {
                         GlideIconAction(
-                            Icons.Default.Pause, "Stop transfer", onPauseTransfer,
+                            Icons.Default.Pause, "Pause transfer", onPauseTransfer,
                             Modifier.testTag("transfer_stop_resume_button")
                         )
                     }

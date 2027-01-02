@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Glide.Core\Glide.Core.csproj" />
+    <InternalsVisibleTo Include="Glide.Tests" />
   </ItemGroup>
 
 

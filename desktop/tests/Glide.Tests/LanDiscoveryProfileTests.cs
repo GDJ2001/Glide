@@ -236,4 +236,27 @@ public sealed class LanDiscoveryProfileTests
 
         Assert.Equal(LanSessionDispatchKind.Unknown, dispatch);
     }
+
+    [Fact]
+    public void MdnsDiscoveryService_IsSelfPeer_RejectsRotatedPresenceOnLocalLanIp()
+    {
+        var localLanIp = System.Net.IPAddress.Parse("192.168.0.224");
+        using var service = new MdnsDiscoveryService(
+            interfaceAddressProvider: () => [localLanIp]);
+
+        string presence1 = "11111111111111111111111111111111";
+        string presence2 = "22222222222222222222222222222222";
+        service.StartAdvertising("LAPTOP-H99OPQFQ", 42424, presence2, pairReady: true);
+
+        // Stale packet carrying the previous presence ID on our own non-loopback LAN IP + port is still self.
+        Assert.True(service.IsSelfPeer("192.168.0.224", 42424, presence1));
+        Assert.True(service.IsSelfPeer("192.168.0.224", 42424, presence2));
+
+        // Remote device IP on the same port is NOT self.
+        Assert.False(service.IsSelfPeer("192.168.0.125", 42424, presence1));
+
+        // Loopback test instance on a distinct port (or rotated presence on loopback) is NOT falsely treated as self.
+        Assert.False(service.IsSelfPeer("127.0.0.1", 42425, presence1));
+        Assert.False(service.IsSelfPeer("127.0.0.1", 42424, presence1));
+    }
 }

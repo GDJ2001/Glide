@@ -135,6 +135,12 @@ sealed interface LanPairOnlyState {
     data class Verifying(val peerName: String) : LanPairOnlyState
     data class Success(val peerName: String) : LanPairOnlyState
     data class Failed(val message: String, val errorCode: String? = null) : LanPairOnlyState
+
+    val isActivePairingSession: Boolean
+        get() = when (this) {
+            Idle, is Success, is Failed -> false
+            is TargetReady, is TargetApproval, is InitiatorApproval, is Verifying -> true
+        }
 }
 
 /**
@@ -409,7 +415,10 @@ class ProductionLanController private constructor(
             }
         }
 
-        stopAll()
+        stopAll(
+            preservePairSuccess = true,
+            preserveHotspotHost = AndroidHotspotConnections.hasActiveHost()
+        )
         val generation = synchronized(lock) { ++lifecycleGeneration }
         _receiverState.value = LanReceiverRuntimeState.Starting
 
@@ -468,13 +477,43 @@ class ProductionLanController private constructor(
                     )
                 }
 
+                val cleanReceiverName = deviceName.trim().ifEmpty { "Glide Device" }
                 val invitation = authority.mintInvitation(
                     endpoints = endpoints,
                     spkiSha256 = activeIdentity.spkiSha256,
-                    deviceName = deviceName.trim().ifEmpty { "Glide Device" },
+                    deviceName = cleanReceiverName,
                     platform = "android",
                     networkGeneration = available.generation
                 )
+
+                val appHotspot = AndroidHotspotConnections.host
+                val hasExternalHotspot = appHotspot == null &&
+                    appContext?.let { HotspotInterfaceWatcher.hasActiveHotspotIpv4(it) } == true
+                if (appHotspot != null && !appHotspot.isExternalSystemHotspot && appHotspot.ssid.isNotBlank()) {
+                    val hotspotUri = runCatching {
+                        HotspotInvitationCodec.encode(
+                            HotspotInvitation(
+                                ssid = appHotspot.ssid,
+                                passphrase = appHotspot.passphrase,
+                                pairing = invitation,
+                                hostRole = HotspotInvitationCodec.ROLE_RECEIVER,
+                                security = appHotspot.security
+                            )
+                        )
+                    }.getOrNull() ?: InvitationCodec.encode(invitation)
+                    bleSignaler?.startHosting(
+                        senderName = cleanReceiverName,
+                        invitationUri = hotspotUri,
+                        hostRoleOverride = HotspotInvitationCodec.ROLE_RECEIVER,
+                        bridgeSsid = appHotspot.ssid
+                    )
+                } else if (hasExternalHotspot) {
+                    bleSignaler?.startHosting(
+                        senderName = cleanReceiverName,
+                        invitationUri = InvitationCodec.encode(invitation),
+                        hostRoleOverride = HotspotInvitationCodec.ROLE_RECEIVER
+                    )
+                }
 
                 val isHotspotOnly = dev.glide.transport.lan.network.AndroidHotspotConnections.host != null ||
                     available.network == null
@@ -824,7 +863,10 @@ class ProductionLanController private constructor(
             return false
         }
 
-        stopAll()
+        stopAll(
+            preservePairSuccess = true,
+            preserveHotspotHost = AndroidHotspotConnections.hasActiveHost()
+        )
         val generation = synchronized(lock) { ++lifecycleGeneration }
         setupJob = ownerScope.launch {
             var networkScope: LanNetworkScope? = null
@@ -877,8 +919,20 @@ class ProductionLanController private constructor(
                 probeJob.cancel()
                 discovery?.stopDiscovery()
 
-                // Names order candidates; the selected saved identity is verified before any offer.
+                // Names order candidates; exclude distinct enrolled peers so multi-peer retries never poke the wrong saved device.
+                val otherEnrolledNames = runCatching { trustManager.trustedPeerSnapshot() }
+                    .getOrDefault(emptyList())
+                    .filter {
+                        !it.peerFingerprintHex.equals(trustedPeer.peerFingerprintHex, ignoreCase = true) &&
+                            !it.displayName.equals(trustedPeer.displayName, ignoreCase = true)
+                    }
+                    .map { it.displayName.trim().lowercase() }
+                    .toSet()
                 val candidates = found
+                    .filter { candidate ->
+                        candidate.displayName.equals(trustedPeer.displayName, ignoreCase = true) ||
+                            candidate.displayName.trim().lowercase() !in otherEnrolledNames
+                    }
                     .sortedWith(compareByDescending<dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate> {
                         it.displayName.equals(trustedPeer.displayName, ignoreCase = true)
                     }.thenByDescending { it.observedAtMs })
@@ -888,16 +942,25 @@ class ProductionLanController private constructor(
                 }
 
                 val peerId = PeerId("lan-trusted-${java.util.UUID.randomUUID()}")
+                val trustedCandidateEndpoints = candidates.map {
+                    LanTransferTransport.TrustedCandidateEndpoint(
+                        endpoint = LanEndpoint(it.address, it.port),
+                        expectedPresenceId = it.presenceId.ifBlank { null },
+                        isSavedEndpoint = false,
+                        displayNameMatched = it.displayName.equals(trustedPeer.displayName, ignoreCase = true)
+                    )
+                }.distinctBy { it.endpoint }
                 activeTransport.registerPendingTrustedPeer(
                     peerId,
                     LanTransferTransport.PendingTrustedPeer(
                         expectedFingerprintHex = trustedPeer.peerFingerprintHex,
                         expectedPublicKeyDerHex = trustedPeer.publicKeyDerHex,
                         displayName = trustedPeer.displayName,
-                        endpoints = candidates.map { LanEndpoint(it.address, it.port) }.distinct(),
+                        endpoints = trustedCandidateEndpoints.map { it.endpoint },
                         localIdentityPublicKeyDer = trustManager.localPublicKeyDer(),
-                        expectedPresenceId = candidates.singleOrNull()?.presenceId,
-                        resume = resume
+                        expectedPresenceId = trustedCandidateEndpoints.singleOrNull()?.expectedPresenceId,
+                        resume = resume,
+                        candidates = trustedCandidateEndpoints
                     )
                 )
                 val connectionJob = activeScope.launch {
@@ -1048,8 +1111,9 @@ class ProductionLanController private constructor(
             var transportScope: CoroutineScope? = null
 
             try {
+                val cleanDeviceName = localDeviceName.trim().ifEmpty { "Glide Device" }
                 createdHost = hostCreator?.invoke()
-                    ?: appContext?.let { AndroidHotspotConnections.createHost(it) }
+                    ?: appContext?.let { AndroidHotspotConnections.createHost(it, cleanDeviceName) }
                 if (createdHost == null && !allowLoopbackEndpointsForTesting) {
                     throw IllegalStateException(
                         "Could not start a Hotspot. Ensure Location is enabled or turn on Mobile Hotspot in Settings."
@@ -1083,6 +1147,7 @@ class ProductionLanController private constructor(
                     activeTransportScope
                 )
                 transport = activeTransport
+                activeTransport.configureTrustedReceive(trustedReceiveManager, cleanDeviceName)
 
                 val authority = InvitationAuthority()
                 activeTransport.attachServerListener(activeListener, authority)
@@ -1124,7 +1189,12 @@ class ProductionLanController private constructor(
                 } else null
 
                 val advertiseUri = hotspotQr ?: InvitationCodec.encode(invitation)
-                bleSignaler?.startHosting(senderName = cleanName, invitationUri = advertiseUri)
+                bleSignaler?.startHosting(
+                    senderName = cleanName,
+                    invitationUri = advertiseUri,
+                    hostRoleOverride = HotspotInvitationCodec.ROLE_SENDER,
+                    bridgeSsid = createdHost?.ssid
+                )
                 if (trustedReceiveManager != null) {
                     runCatching {
                         activeTransport.subnetPresenceBeacon.startAdvertising(
@@ -1304,9 +1374,16 @@ class ProductionLanController private constructor(
     }
 
     @SuppressLint("NewApi")
-    fun stopAll() {
+    fun stopAll(
+        preservePairSuccess: Boolean = false,
+        preserveHotspotHost: Boolean = false
+    ) {
         bleSignaler?.stopHosting()
-        stopPairReadyWindowInternal(resetState = true)
+        val keepSuccess = preservePairSuccess && _pairOnlyState.value is LanPairOnlyState.Success
+        stopPairReadyWindowInternal(
+            resetState = !keepSuccess,
+            preserveHotspotHost = preserveHotspotHost
+        )
         val receiver: ReceiverResources?
         val senderHost: SenderHostResources?
         val sender: SenderResources?
@@ -1426,7 +1503,7 @@ class ProductionLanController private constructor(
                     available = existingAvailable!!
                 } else {
                     if (useOfflineHotspot) {
-                        standaloneHost = appContext?.let { AndroidHotspotConnections.createHost(it) }
+                        standaloneHost = appContext?.let { AndroidHotspotConnections.createHost(it, cleanName) }
                         if (standaloneHost == null && !allowLoopbackEndpointsForTesting) {
                             throw IllegalStateException(
                                 "Could not start offline Hotspot. Turn on Location or enable Mobile Hotspot in Settings."
@@ -1556,10 +1633,25 @@ class ProductionLanController private constructor(
                             if (synchronized(lock) { pairGeneration != gen }) return@PairOnlyResponderHandler
                             val enrolledPeer = outcome.peer
                             if (outcome.succeeded && enrolledPeer != null) {
+                                val wasOfflineHotspot = synchronized(lock) { pairReadyResources?.isOfflineHotspot == true }
+                                val liveSsid = AndroidHotspotConnections.host?.ssid
+                                val keepHotspot = wasOfflineHotspot && !liveSsid.isNullOrBlank()
                                 _pairOnlyState.value = LanPairOnlyState.Success(enrolledPeer.displayName)
                                 onPaired(enrolledPeer)
                                 ownerScope.launch {
-                                    stopPairReadyWindowInternal(resetState = false)
+                                    stopPairReadyWindowInternal(
+                                        resetState = false,
+                                        preserveHotspotHost = keepHotspot
+                                    )
+                                    if (keepHotspot) {
+                                        appContext?.let { ctx ->
+                                            dev.glide.app.service.TransferService.startHotspotShareKeepAlive(
+                                                context = ctx,
+                                                ssid = liveSsid!!,
+                                                startIdleReceiver = true
+                                            )
+                                        }
+                                    }
                                 }
                             } else if (outcome.errorCode == Profile2Constants.ERROR_AUTH_FAILED &&
                                 authority.isActive()
@@ -1578,9 +1670,20 @@ class ProductionLanController private constructor(
                     )
                 )
 
+                val hasExternalHotspot = !useOfflineHotspot &&
+                    appContext?.let { HotspotInterfaceWatcher.hasActiveHotspotIpv4(it) } == true
                 val isHotspotNet = useOfflineHotspot ||
+                    hasExternalHotspot ||
                     AndroidHotspotConnections.host != null ||
                     available.network == null
+                if ((useOfflineHotspot && !hotspotSsid.isNullOrBlank()) || hasExternalHotspot) {
+                    bleSignaler?.startHosting(
+                        senderName = cleanName,
+                        invitationUri = effectiveQrUri,
+                        hostRoleOverride = HotspotInvitationCodec.ROLE_PAIR_ONLY,
+                        bridgeSsid = hotspotSsid
+                    )
+                }
                 transport.advertiseTrustedListener(
                     deviceName = cleanName,
                     presenceId = presenceId,
@@ -1678,7 +1781,22 @@ class ProductionLanController private constructor(
     }
 
     @SuppressLint("NewApi")
-    private fun stopPairReadyWindowInternal(resetState: Boolean) {
+    fun stopHostedHotspotShare() {
+        bleSignaler?.stopHosting()
+        stopPairReadyWindowInternal(resetState = false, preserveHotspotHost = false)
+        AndroidHotspotConnections.closeActiveHost()
+        notifyHotspotInterfaceChanged()
+    }
+
+    internal fun setPairOnlyStateForTesting(state: LanPairOnlyState) {
+        _pairOnlyState.value = state
+    }
+
+    @SuppressLint("NewApi")
+    private fun stopPairReadyWindowInternal(
+        resetState: Boolean,
+        preserveHotspotHost: Boolean = false
+    ) {
         pendingPairApproval?.complete(false)
         pendingPairApproval = null
         val resources: PairReadyResources?
@@ -1699,7 +1817,7 @@ class ProductionLanController private constructor(
                 runCatching {
                     res.reusedReceiver.transport.advertiseTrustedListener(
                         deviceName = res.localDeviceName,
-                        presenceId = java.util.UUID.randomUUID().toString().replace("-", ""),
+                        presenceId = res.presenceId,
                         enableNsd = !isHotspotOnly,
                         isPairReady = false
                     )
@@ -1711,11 +1829,16 @@ class ProductionLanController private constructor(
                 runCatching { res.standaloneListener?.close() }
                 runCatching { res.standaloneIdentity?.close() }
                 runCatching { res.standaloneNetworkScope?.close() }
-                runCatching { res.standaloneHost?.close() }
+                if (!preserveHotspotHost) {
+                    runCatching { res.standaloneHost?.close() }
+                }
                 res.standaloneListenerScope?.cancel()
                 res.standaloneTransportScope?.cancel()
                 if (res.isOfflineHotspot) {
-                    AndroidHotspotConnections.closeActiveHost()
+                    bleSignaler?.stopHosting()
+                    if (!preserveHotspotHost) {
+                        AndroidHotspotConnections.closeActiveHost()
+                    }
                 }
             }
         }
@@ -1850,24 +1973,27 @@ class ProductionLanController private constructor(
         val candidates = mutableListOf<dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate>()
         candidates.addAll(probeTrustedReconnectCandidates(timeoutMs))
         val existingReceiver = synchronized(lock) { receiverResources }
+        val existingPairReady = synchronized(lock) { pairReadyResources }
         existingReceiver?.transport?.nsdDiscoveryAdapter?.getTrustedReconnectCandidates()?.let {
             candidates.addAll(it)
         }
-        val deduped = linkedMapOf<String, PairReadyLanPeer>()
-        for (c in candidates) {
-            if (!c.isPairReady) continue
-            val key = c.presenceId.ifBlank { "${c.address}:${c.port}" }
-            if (!deduped.containsKey(key)) {
-                deduped[key] = PairReadyLanPeer(
-                    displayName = c.displayName,
-                    address = c.address,
-                    port = c.port,
-                    presenceId = c.presenceId,
-                    deviceType = c.deviceType
-                )
+        val localPorts = setOfNotNull(
+            existingReceiver?.listener?.let { runCatching { it.localPort }.getOrNull() },
+            existingPairReady?.standaloneListener?.let { runCatching { it.localPort }.getOrNull() }
+        ).filter { it > 0 }.toSet()
+        val localAddresses = buildSet {
+            (existingReceiver?.networkScope?.networkState?.value as? LanNetworkState.Available)?.localAddresses?.forEach {
+                it.hostAddress?.substringBefore('%')?.let(this::add)
+            }
+            (existingPairReady?.standaloneNetworkScope?.networkState?.value as? LanNetworkState.Available)?.localAddresses?.forEach {
+                it.hostAddress?.substringBefore('%')?.let(this::add)
             }
         }
-        return deduped.values.toList()
+        return deduplicatePairReadyCandidates(
+            candidates = candidates,
+            localAddresses = localAddresses,
+            localPorts = localPorts
+        )
     }
 
     private fun formatShortFingerprint(hex: String): String {
@@ -2014,9 +2140,9 @@ class ProductionLanController private constructor(
             java.net.NetworkInterface.getByInetAddress(address)?.name?.lowercase().orEmpty()
         }.getOrDefault("")
         return when {
-            iface.startsWith("swlan") || iface.startsWith("ap") || iface.startsWith("softap") || iface.startsWith("sap") -> 0
-            dev.glide.transport.lan.network.isSoftApInterfaceCandidate(iface, isWifiStaEnabled = true) && !iface.startsWith("p2p") -> 0
-            iface.startsWith("wlan") || iface.startsWith("wifi") || iface.startsWith("p2p") -> 1
+            iface.startsWith("swlan") || iface.startsWith("ap") || iface.startsWith("softap") || iface.startsWith("sap") || iface.startsWith("p2p") -> 0
+            dev.glide.transport.lan.network.isSoftApInterfaceCandidate(iface, isWifiStaEnabled = true) -> 0
+            iface.startsWith("wlan") || iface.startsWith("wifi") -> 1
             iface.startsWith("eth") -> 2
             else -> 3
         }
@@ -2055,6 +2181,36 @@ class ProductionLanController private constructor(
         internal const val RECEIVER_LEASE_TTL_MS = 10 * 60_000L
         internal const val SENDER_HOST_TTL_SECONDS = 300
         internal const val REUSE_LEASE_MARGIN_MS = 150_000L
+
+        internal fun deduplicatePairReadyCandidates(
+            candidates: List<dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate>,
+            localAddresses: Set<String> = emptySet(),
+            localPorts: Set<Int> = emptySet(),
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = 15_000L
+        ): List<PairReadyLanPeer> {
+            val deduped = linkedMapOf<String, PairReadyLanPeer>()
+            for (c in candidates.sortedByDescending { it.observedAtMs }) {
+                if (!c.isPairReady) continue
+                if (c.observedAtMs > 0L && nowMs - c.observedAtMs > maxAgeMs) continue
+                if (c.port in localPorts && c.address in localAddresses) continue
+                val peerKey = if (c.address.isNotBlank() && c.displayName.isNotBlank()) {
+                    "${c.address.lowercase()}:${c.displayName.trim().lowercase()}"
+                } else {
+                    c.presenceId.ifBlank { "${c.address}:${c.port}" }
+                }
+                if (!deduped.containsKey(peerKey)) {
+                    deduped[peerKey] = PairReadyLanPeer(
+                        displayName = c.displayName,
+                        address = c.address,
+                        port = c.port,
+                        presenceId = c.presenceId,
+                        deviceType = c.deviceType
+                    )
+                }
+            }
+            return deduped.values.toList()
+        }
 
         internal fun shouldDeferLeaseRotation(
             state: LanReceiverRuntimeState,

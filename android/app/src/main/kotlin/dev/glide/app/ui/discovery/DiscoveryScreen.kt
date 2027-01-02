@@ -83,7 +83,11 @@ fun DiscoveryScreen(
     pcHotspots: List<dev.glide.transport.lan.network.DiscoveredPcHotspot> = emptyList(),
     isJoiningPcHotspot: Boolean = false,
     pcBridgeStatus: String? = null,
-    onJoinPcHotspot: ((String) -> Unit)? = null
+    onJoinPcHotspot: ((String) -> Unit)? = null,
+    nearbyHotspotReceivers: List<HotspotSenderNearby> = emptyList(),
+    isConnectingHotspotReceiver: Boolean = false,
+    hotspotReceiverNotice: String? = null,
+    onSelectHotspotReceiver: ((HotspotSenderNearby) -> Unit)? = null
 ) {
     val haptics = dev.glide.designsystem.GlideTheme.haptics
     val context = LocalContext.current
@@ -167,6 +171,94 @@ fun DiscoveryScreen(
                         }
                     }
                 )
+            }
+        }
+
+        if (nearbyHotspotReceivers.isNotEmpty() && onSelectHotspotReceiver != null) {
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WifiTethering,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Nearby Hotspot Share devices",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        hotspotReceiverNotice?.let { notice ->
+                            Text(
+                                text = notice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        nearbyHotspotReceivers.forEach { receiver ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = receiver.senderName.isolateBidi(),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Fast connect · No password needed",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(
+                                        onClick = { onSelectHotspotReceiver(receiver) },
+                                        enabled = !isConnectingHotspotReceiver,
+                                        shape = PrimaryButtonShape,
+                                        modifier = Modifier.heightIn(min = 44.dp)
+                                    ) {
+                                        if (isConnectingHotspotReceiver) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Text("Fast connect")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -321,11 +413,47 @@ fun DiscoveryScreen(
                             }
                         )
                     }
-
+                } else if (uiState.secondsElapsed >= 6 && lanPeers.isEmpty()) {
+                    val locationManager = context.getSystemService(android.location.LocationManager::class.java)
+                    val locationDisabled = locationManager != null &&
+                        !runCatching { androidx.core.location.LocationManagerCompat.isLocationEnabled(locationManager) }.getOrDefault(true)
+                    if (locationDisabled) {
+                        item {
+                            LocationOffDiscoveryHintCard(
+                                onOpenLocationSettings = {
+                                    runCatching {
+                                        context.startActivity(
+                                            android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
             is DiscoveryUiState.TimedOut -> {
+                if (uiState.peers.isEmpty() && lanPeers.isEmpty()) {
+                    val locationManager = context.getSystemService(android.location.LocationManager::class.java)
+                    val locationDisabled = locationManager != null &&
+                        !runCatching { androidx.core.location.LocationManagerCompat.isLocationEnabled(locationManager) }.getOrDefault(true)
+                    if (locationDisabled) {
+                        item {
+                            LocationOffDiscoveryHintCard(
+                                onOpenLocationSettings = {
+                                    runCatching {
+                                        context.startActivity(
+                                            android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
                 item {
                     Card(
                         shape = MaterialTheme.shapes.medium,
@@ -413,7 +541,7 @@ fun DiscoveryScreen(
                             }
                         )
                     }
-                    if (uiState.reason is BlockedReason.WifiDisabled) {
+                    if (uiState.reason is BlockedReason.WifiDisabled && onStartHotspotSend == null) {
                         item {
                             OutlinedButton(
                                 onClick = { (onStartHotspotSend ?: onUseHotspot ?: onScanQrClicked).invoke() },
@@ -720,6 +848,44 @@ fun DiscoveryBlockedCard(
                         Text(error.secondaryActionLabel)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocationOffDiscoveryHintCard(
+    onOpenLocationSettings: () -> Unit
+) {
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Nearby phone not appearing?",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Some Android devices require Location to be on for off-network discovery, or use Hotspot Share above.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onOpenLocationSettings,
+                shape = PrimaryButtonShape,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Text("Turn on Location")
             }
         }
     }

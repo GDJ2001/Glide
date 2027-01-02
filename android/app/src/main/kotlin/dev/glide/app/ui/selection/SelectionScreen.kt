@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
@@ -131,6 +132,7 @@ fun SelectionScreen(
     onBack: () -> Unit,
     onProceedToSend: (SourceHandle) -> Unit,
     modifier: Modifier = Modifier,
+    onNavigateHome: (() -> Unit)? = null,
     onProceedToSendBatch: ((TransferBatch) -> Unit)? = null,
     initialState: SelectionUiState = SelectionUiState.Idle,
     initialUris: List<Uri> = emptyList(),
@@ -294,6 +296,14 @@ fun SelectionScreen(
             Modifier.padding(horizontal = 16.dp),
             onBack = { viewModel.clear(); onBack() }
         ) {
+            if (initialUris.isNotEmpty()) {
+                GlideIconAction(
+                    Icons.Default.Home,
+                    "Go to Home",
+                    { viewModel.clear(); (onNavigateHome ?: onBack)() },
+                    enabled = !busy
+                )
+            }
             if (batch?.items?.isNotEmpty() == true) {
                 GlideIconAction(Icons.Default.DeleteSweep, "Clear all selected files", viewModel::clear, enabled = !busy)
             }

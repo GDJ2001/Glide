@@ -505,6 +505,15 @@ public sealed class DesktopPairingCoordinator : IDisposable
             return Task.CompletedTask;
         }
 
+        return PairWithInvitationAsync(invitation, preferredGatewayAddress: null);
+    }
+
+    public Task PairWithInvitationAsync(
+        LanPairV2Invitation invitation,
+        string? preferredGatewayAddress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(invitation);
         return RunInitiatorAsync(
             invitation.Name,
             (trust, approve, verifying, ct) => Profile2PairingEngine.RunInitiatorQrPairAsync(
@@ -512,12 +521,15 @@ public sealed class DesktopPairingCoordinator : IDisposable
                 TimeoutPolicy.TcpConnectTimeout,
                 TimeoutPolicy.TlsHandshakeTimeout,
                 TimeoutPolicy.MachineAuthenticationTimeout,
-                TimeoutPolicy.HumanApprovalTimeout));
+                TimeoutPolicy.HumanApprovalTimeout,
+                preferredGatewayAddress: preferredGatewayAddress),
+            cancellationToken);
     }
 
     private async Task RunInitiatorAsync(
         string peerName,
-        Func<DesktopPersistentTrustManager, Func<VerifiedDesktopPeerIdentity, CancellationToken, Task<bool>>, Action, CancellationToken, Task<Profile2PairOutcome>> run)
+        Func<DesktopPersistentTrustManager, Func<VerifiedDesktopPeerIdentity, CancellationToken, Task<bool>>, Action, CancellationToken, Task<Profile2PairOutcome>> run,
+        CancellationToken externalCancellationToken = default)
     {
         if (_trustManager == null)
         {
@@ -536,7 +548,9 @@ public sealed class DesktopPairingCoordinator : IDisposable
 
         CancelReadyWindow(publish: false);
         CancelOperation();
-        var cts = new CancellationTokenSource();
+        var cts = externalCancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
+            : new CancellationTokenSource();
         lock (_gate) _operationCts = cts;
         string name = Sanitize(peerName);
         Publish(Snapshot with { Phase = DesktopPairingPhase.Verifying, PeerName = name, Message = "Verifying…", Diagnostic = "", RecoveryAction = "" });

@@ -41,6 +41,7 @@ import dev.glide.core.protocol.HelloBody
 import dev.glide.core.protocol.MessageTypes
 import dev.glide.core.protocol.NegotiationValidator
 import dev.glide.core.protocol.OfferBeginBody
+import dev.glide.core.protocol.OfferDecisionBody
 import dev.glide.core.protocol.OfferEndBody
 import dev.glide.core.protocol.OfferItemDto
 import dev.glide.core.protocol.OfferPageBody
@@ -53,6 +54,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -490,6 +492,128 @@ class Hard007NearbyProductionFlowTest {
                 )
             )
             runCurrent()
+            assertEquals(0, transport.streamStarts)
+            assertEquals(0, receiveStore.prepareCount)
+        }
+
+    @Test
+    fun receiverAwaitingConsent_autoExpiresAtZeroSeconds_rejectsAndFreesSession() =
+        runTest(dispatcher) {
+            val transport = FlowTransport()
+            val receiveStore = TestReceiveStore()
+            val runtime = newRuntime(
+                transport = transport,
+                receiveStore = receiveStore,
+                scope = backgroundScope
+            )
+            runtime.offerConsentTimeoutSeconds = 3
+            val peer = PeerDevice(PeerId("peer-expire"), "Desktop Sender")
+
+            assertTrue(
+                runtime.dispatch(
+                    TransferRuntimeCommand.StartReceiveAvailability("Glide Receiver")
+                )
+            )
+            runCurrent()
+
+            transport.connectionEvents.emit(ConnectionEvent.Initiated(peer, "246810"))
+            runCurrent()
+            assertTrue(runtime.dispatch(TransferRuntimeCommand.ConfirmPairing(peer.id)))
+            runCurrent()
+            transport.connectionEvents.emit(ConnectionEvent.Connected(peer))
+            runCurrent()
+
+            val sessionId = SessionId(UUID.randomUUID().toString())
+            val hello = NegotiationValidator.createHello(
+                role = DeviceRole.Sender,
+                ephemeralPeerId = UUID.randomUUID().toString(),
+                displayName = "Desktop Sender"
+            )
+            emitControl(
+                transport,
+                peer.id,
+                Envelope(
+                    v = 1,
+                    type = MessageTypes.HELLO,
+                    sessionId = sessionId,
+                    messageId = MessageId(UUID.randomUUID().toString()),
+                    seq = 1L,
+                    body = ProtocolCodec.encodeBody(hello)
+                )
+            )
+            runCurrent()
+
+            val batchId = BatchId(UUID.randomUUID().toString())
+            val itemId = ItemId(UUID.randomUUID().toString())
+            emitControl(
+                transport,
+                peer.id,
+                Envelope(
+                    1,
+                    MessageTypes.OFFER_BEGIN,
+                    sessionId,
+                    MessageId(UUID.randomUUID().toString()),
+                    2L,
+                    ProtocolCodec.encodeBody(OfferBeginBody(batchId, 1, "16", 1))
+                )
+            )
+            emitControl(
+                transport,
+                peer.id,
+                Envelope(
+                    1,
+                    MessageTypes.OFFER_PAGE,
+                    sessionId,
+                    MessageId(UUID.randomUUID().toString()),
+                    3L,
+                    ProtocolCodec.encodeBody(
+                        OfferPageBody(
+                            batchId,
+                            0,
+                            listOf(
+                                OfferItemDto(
+                                    itemId = itemId,
+                                    name = "expiring.bin",
+                                    mime = "application/octet-stream",
+                                    sizeBytes = "16"
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            emitControl(
+                transport,
+                peer.id,
+                Envelope(
+                    1,
+                    MessageTypes.OFFER_END,
+                    sessionId,
+                    MessageId(UUID.randomUUID().toString()),
+                    4L,
+                    ProtocolCodec.encodeBody(OfferEndBody(batchId))
+                )
+            )
+            runCurrent()
+
+            val initial = runtime.transferState.value as TransferUiState.AwaitingConsent
+            assertEquals(3, initial.secondsRemaining)
+
+            advanceTimeBy(3_500L)
+            runCurrent()
+
+            val finalState = runtime.transferState.value as TransferUiState.Cancelled
+            assertEquals(TransferRuntime.OFFER_EXPIRED_REASON, finalState.reason)
+            assertNull(runtime.getActiveSessionId())
+            assertFalse(runtime.isSessionActive.value)
+
+            val decisions = transport.sentControls
+                .map { ProtocolCodec.decode(it) }
+                .filter { it.type == MessageTypes.OFFER_DECISION }
+                .map { ProtocolCodec.decodeBody<OfferDecisionBody>(it) }
+            assertEquals(1, decisions.size)
+            assertFalse(decisions[0].accepted)
+            assertEquals("USER_REJECTED", decisions[0].code)
             assertEquals(0, transport.streamStarts)
             assertEquals(0, receiveStore.prepareCount)
         }

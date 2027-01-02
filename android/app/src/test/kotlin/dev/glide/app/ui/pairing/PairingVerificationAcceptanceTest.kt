@@ -110,4 +110,11 @@ class PairingVerificationAcceptanceTest {
         assertEquals(DeviceType.Computer, DeviceType.fromDeviceName("MacBook Air"))
         assertEquals(DeviceType.Computer, DeviceType.fromDeviceName("Office-Desktop-PC"))
     }
+
+    @Test
+    fun shouldStackVerificationActions_stacksAtLargeFontScaleOnPhoneWidth() {
+        assertFalse(shouldStackVerificationActions(maxWidthDp = 328f, fontScale = 1.0f))
+        assertTrue(shouldStackVerificationActions(maxWidthDp = 328f, fontScale = 1.45f))
+        assertFalse(shouldStackVerificationActions(maxWidthDp = 420f, fontScale = 1.45f))
+    }
 }

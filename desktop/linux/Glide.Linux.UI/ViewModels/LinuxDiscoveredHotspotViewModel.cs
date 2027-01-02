@@ -17,6 +17,10 @@ public sealed class LinuxDiscoveredHotspotViewModel : ViewModelBase
     public string StatusTag => Network.IsConnected ? "Connected" : Network.HasSavedProfile ? "Saved" : string.Empty;
     public bool HasStatusTag => !string.IsNullOrEmpty(StatusTag);
     public string ActionText => Network.IsConnected ? "Scan devices" : Network.IsDirectBridge ? "Auto-connect" : "Connect";
+    public string QuickConnectText => Network.IsConnected ? "Scan devices" : "Quick Connect";
+    public string QuickConnectBadgeText => Network.Kind == DiscoveredHotspotKind.GlidePhoneBridge
+        ? "Glide Phone Hotspot · Quick Connect"
+        : "Glide PC Hotspot · Quick Connect";
 
     public string DetailsText { get; }
     public string GenerationLabel { get; }

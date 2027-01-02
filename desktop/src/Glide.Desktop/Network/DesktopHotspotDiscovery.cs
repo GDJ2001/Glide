@@ -10,6 +10,7 @@ namespace Glide.Desktop.Network;
 public enum DiscoveredHotspotKind
 {
     GlideDirectBridge,
+    GlidePhoneBridge,
     GlideDesktop,
     GlideWifiDirect,
     AndroidLocalHotspot,
@@ -28,9 +29,10 @@ public sealed record DiscoveredHotspotNetwork(
     string RadioType = "",
     int Channel = 0)
 {
-    public bool IsDirectBridge => Kind == DiscoveredHotspotKind.GlideDirectBridge;
-    public bool IsPhoneHotspot => Kind is DiscoveredHotspotKind.AndroidLocalHotspot or DiscoveredHotspotKind.GlideWifiDirect or DiscoveredHotspotKind.LikelyPhoneHotspot;
-    public bool IsGlideHotspot => Kind is DiscoveredHotspotKind.GlideDirectBridge or DiscoveredHotspotKind.GlideDesktop or DiscoveredHotspotKind.GlideWifiDirect or DiscoveredHotspotKind.AndroidLocalHotspot;
+    public bool IsDirectBridge => Kind is DiscoveredHotspotKind.GlideDirectBridge or DiscoveredHotspotKind.GlidePhoneBridge;
+    public bool IsQuickConnectEligible => IsDirectBridge;
+    public bool IsPhoneHotspot => Kind is DiscoveredHotspotKind.GlidePhoneBridge or DiscoveredHotspotKind.AndroidLocalHotspot or DiscoveredHotspotKind.GlideWifiDirect or DiscoveredHotspotKind.LikelyPhoneHotspot;
+    public bool IsGlideHotspot => Kind is DiscoveredHotspotKind.GlideDirectBridge or DiscoveredHotspotKind.GlidePhoneBridge or DiscoveredHotspotKind.GlideDesktop or DiscoveredHotspotKind.GlideWifiDirect or DiscoveredHotspotKind.AndroidLocalHotspot;
     public bool IsRelevantHotspot => IsGlideHotspot || IsPhoneHotspot;
     public int LinkScore => HotspotBandScorer.EvaluateScanCandidate(this).Score;
 
@@ -48,6 +50,7 @@ public sealed record DiscoveredHotspotNetwork(
     public string BadgeText => Kind switch
     {
         DiscoveredHotspotKind.GlideDirectBridge => "Hotspot Share · Auto-connect",
+        DiscoveredHotspotKind.GlidePhoneBridge => "Glide Phone Hotspot · Quick Connect",
         DiscoveredHotspotKind.GlideDesktop => "Hotspot Share PC",
         DiscoveredHotspotKind.GlideWifiDirect => "Hotspot Share Phone",
         DiscoveredHotspotKind.AndroidLocalHotspot => "Android Hotspot",
@@ -113,6 +116,11 @@ public interface IDesktopHotspotScanner
     Task<string?> GetConnectedSsidAsync(CancellationToken cancellationToken = default);
 }
 
+public interface IProgressiveHotspotScanner : IDesktopHotspotScanner
+{
+    Task<IReadOnlyList<DiscoveredHotspotNetwork>?> TryReadCachedNetworksAsync(CancellationToken cancellationToken = default);
+}
+
 public static class DesktopHotspotDiscoveryClassifier
 {
     private static readonly string[] PhoneHotspotKeywords =
@@ -127,9 +135,11 @@ public static class DesktopHotspotDiscoveryClassifier
     {
         if (string.IsNullOrWhiteSpace(ssid)) return DiscoveredHotspotKind.OtherWifi;
 
-        if (GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out _))
+        if (GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out GlideBridgeBeaconInfo info))
         {
-            return DiscoveredHotspotKind.GlideDirectBridge;
+            return info.HostPlatform == GlideBridgeHostPlatform.Phone
+                ? DiscoveredHotspotKind.GlidePhoneBridge
+                : DiscoveredHotspotKind.GlideDirectBridge;
         }
 
         if (ssid.StartsWith("GLIDE-", StringComparison.OrdinalIgnoreCase))
@@ -410,8 +420,10 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
     private Timer? _hostWatchTimer;
     private string? _watchedHostIp;
     private string? _watchedGatewayIp;
+    private string? _activeJoinAttemptSsid;
     private PreviousNetworkSnapshot? _previousNetwork;
     private int _watchTickInFlight;
+    private int _disconnectCheckInFlight;
     private int _disposed;
 
     private HotspotDiscoverySnapshot _snapshot = HotspotDiscoverySnapshot.Initial;
@@ -438,6 +450,10 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
         _hostWatchInterval = hostWatchInterval ?? DefaultHostWatchInterval;
         _probeUnicastPeerAsync = probeUnicastPeerAsync;
         _isRadioQuietRequired = isRadioQuietRequired ?? (static () => false);
+        if (_hotspotService is IBridgeNetworkEvents netEvents)
+        {
+            netEvents.NetworkLinkChanged += OnNetworkLinkChanged;
+        }
     }
 
     public event Action<HotspotDiscoverySnapshot>? SnapshotChanged;
@@ -464,10 +480,47 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
 
         try
         {
+            string? ownHostedSsid = _hotspotService.ActiveHost?.Ssid;
+
+            if (_scanner is IProgressiveHotspotScanner progressive)
+            {
+                try
+                {
+                    IReadOnlyList<DiscoveredHotspotNetwork>? cached =
+                        await progressive.TryReadCachedNetworksAsync(opToken).ConfigureAwait(false);
+                    if (cached is { Count: > 0 } && !opToken.IsCancellationRequested)
+                    {
+                        IReadOnlyList<DiscoveredHotspotNetwork> cachedRanked =
+                            DesktopHotspotDiscoveryClassifier.NormalizeAndRank(
+                                cached,
+                                ownHostedSsid: ownHostedSsid);
+                        UpdateSnapshot(s => s with
+                        {
+                            Phase = HotspotDiscoveryPhase.ScanningNetworks,
+                            Networks = cachedRanked,
+                            StatusMessage = "Updating nearby Wi-Fi hotspots...",
+                            Diagnostic = null,
+                            TimestampUtc = _timeProvider.GetUtcNow()
+                        });
+                    }
+                }
+                catch (OperationCanceledException) when (opToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Proceed directly to active scan if cache read fails.
+                }
+            }
+
             IReadOnlyList<DiscoveredHotspotNetwork> raw =
                 await _scanner.ScanNetworksAsync(opToken).ConfigureAwait(false);
-            string? connectedSsid = await SafeGetConnectedSsidAsync(opToken).ConfigureAwait(false);
-            string? ownHostedSsid = _hotspotService.ActiveHost?.Ssid;
+            string? connectedSsid = raw.FirstOrDefault(static n => n.IsConnected)?.Ssid;
+            if (string.IsNullOrWhiteSpace(connectedSsid))
+            {
+                connectedSsid = await SafeGetConnectedSsidAsync(opToken).ConfigureAwait(false);
+            }
 
             IReadOnlyList<DiscoveredHotspotNetwork> ranked = DesktopHotspotDiscoveryClassifier.NormalizeAndRank(
                 raw,
@@ -534,6 +587,7 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
 
         using CancellationTokenSource opCts = BeginExclusiveOperation(cancellationToken);
         CancellationToken opToken = opCts.Token;
+        lock (_gate) _activeJoinAttemptSsid = network.Ssid;
 
         UpdateSnapshot(s => s with
         {
@@ -571,6 +625,16 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
 
             if (!joinResult.Succeeded)
             {
+                if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(network.Ssid))
+                {
+                    try
+                    {
+                        await _hotspotService.CleanupEphemeralProfileAsync(network.Ssid, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+
                 bool retryPassword = joinResult.RequiresPasswordRetry ||
                     joinResult.Failure?.Code == DirectBridgeFailureCode.WrongCredential;
                 UpdateSnapshot(s => s with
@@ -648,10 +712,28 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
         }
         catch (OperationCanceledException) when (opToken.IsCancellationRequested)
         {
+            if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(network.Ssid))
+            {
+                try
+                {
+                    await _hotspotService.CleanupEphemeralProfileAsync(network.Ssid, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
             return false;
         }
         catch (Exception ex)
         {
+            if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(network.Ssid))
+            {
+                try
+                {
+                    await _hotspotService.CleanupEphemeralProfileAsync(network.Ssid, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            }
             UpdateSnapshot(s => s with
             {
                 Phase = HotspotDiscoveryPhase.Error,
@@ -663,6 +745,13 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
         }
         finally
         {
+            lock (_gate)
+            {
+                if (string.Equals(_activeJoinAttemptSsid, network.Ssid, StringComparison.Ordinal))
+                {
+                    _activeJoinAttemptSsid = null;
+                }
+            }
             EndExclusiveOperation(opCts);
         }
     }
@@ -745,15 +834,16 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
             DesktopHotspotDiscoveryClassifier.ClassifySsid(connectedSsid) != DiscoveredHotspotKind.OtherWifi ||
             HotspotSubnetMatcher.IsKnownHotspotSubnet(localIp) ||
             HotspotSubnetMatcher.IsKnownHotspotSubnet(gatewayIp);
-        if (!isLikelyHotspot)
-        {
-            return false;
-        }
-
         string? effectiveGw = !string.IsNullOrWhiteSpace(gatewayIp) ? gatewayIp : TryDeriveDotOneGateway(localIp);
         IPAddress? parsedLocal = TryParseIpv4(localIp);
         IPAddress? parsedGw = TryParseIpv4(effectiveGw);
         if (parsedLocal == null || parsedGw == null)
+        {
+            return false;
+        }
+        // Only probe private RFC1918 IPv4 interfaces (covers Android 12-17 randomized 10.x.x.x SoftAP
+        // subnets with custom SSIDs as well as classic 192.168.43.x / 192.168.49.x / 192.168.137.x).
+        if (!isLikelyHotspot && !IsPrivateIpv4(parsedLocal))
         {
             return false;
         }
@@ -798,9 +888,102 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Adopts a hotspot that was joined externally (for example via a BLE GATT
+    /// <c>glide://hotspot/v1#</c> invitation) into the discovery state machine so the UI
+    /// tracks the connected SSID, watches for peers, and handles teardown cleanly.
+    /// </summary>
+    public async Task AdoptJoinedHotspotAsync(
+        string ssid,
+        string? localIp = null,
+        string? gatewayIp = null,
+        string? statusMessage = null,
+        CancellationToken cancellationToken = default,
+        PreviousNetworkSnapshot? previousNetwork = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(ssid))
+        {
+            return;
+        }
+
+        if (previousNetwork != null && !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(previousNetwork.Ssid ?? previousNetwork.ProfileOrUuid))
+        {
+            lock (_gate) _previousNetwork ??= previousNetwork;
+        }
+
+        string? effectiveLocalIp = !string.IsNullOrWhiteSpace(localIp) ? localIp : Snapshot.ConnectedLocalIp;
+        string? effectiveGw = !string.IsNullOrWhiteSpace(gatewayIp)
+            ? gatewayIp
+            : TryDeriveDotOneGateway(effectiveLocalIp);
+
+        UpdateSnapshot(s => s with
+        {
+            Phase = HotspotDiscoveryPhase.DiscoveringPeers,
+            ConnectedSsid = ssid,
+            ConnectedLocalIp = effectiveLocalIp,
+            ConnectedGatewayIp = effectiveGw,
+            Networks = MarkNetworkConnected(s.Networks, ssid),
+            StatusMessage = string.IsNullOrWhiteSpace(statusMessage)
+                ? $"Connected to '{ssid}'."
+                : statusMessage,
+            Diagnostic = null,
+            RequiresPasswordRetry = false,
+            PasswordRetrySsid = null,
+            TimestampUtc = _timeProvider.GetUtcNow()
+        });
+
+        if (!string.IsNullOrWhiteSpace(effectiveLocalIp))
+        {
+            StartBackgroundHostPeerWatch(effectiveLocalIp, effectiveGw);
+            await ProbeConnectedHotspotPeersAsync(effectiveLocalIp, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public void CancelActiveOperation(string? statusMessage = "Cancelled.")
+    {
+        CancellationTokenSource? op;
+        string? attemptSsid;
+        lock (_gate)
+        {
+            op = _activeOpCts;
+            _activeOpCts = null;
+            attemptSsid = _activeJoinAttemptSsid;
+            _activeJoinAttemptSsid = null;
+        }
+        try { op?.Cancel(); } catch { }
+        StopBackgroundHostPeerWatch();
+
+        if (!string.IsNullOrWhiteSpace(attemptSsid) &&
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(attemptSsid))
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await _hotspotService.CleanupEphemeralProfileAsync(attemptSsid, CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+            });
+        }
+
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            UpdateSnapshot(s => s.Phase is HotspotDiscoveryPhase.ScanningNetworks
+                or HotspotDiscoveryPhase.JoiningHotspot
+                or HotspotDiscoveryPhase.DiscoveringPeers
+                ? s with
+                {
+                    Phase = s.Networks.Count > 0 ? HotspotDiscoveryPhase.NetworksReady : HotspotDiscoveryPhase.Idle,
+                    StatusMessage = string.IsNullOrWhiteSpace(statusMessage) ? "Cancelled." : statusMessage,
+                    Diagnostic = null,
+                    RequiresPasswordRetry = false,
+                    PasswordRetrySsid = null,
+                    TimestampUtc = _timeProvider.GetUtcNow()
+                }
+                : s);
+        }
+    }
+
     public async Task DisconnectHotspotAsync(CancellationToken cancellationToken = default)
     {
-        StopBackgroundHostPeerWatch();
+        CancelActiveOperation("Disconnecting...");
         string? activeSsid = Snapshot.ConnectedSsid;
         PreviousNetworkSnapshot? toRestore;
         lock (_gate)
@@ -809,8 +992,23 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
             _previousNetwork = null;
         }
 
+        UpdateSnapshot(s => s with
+        {
+            Phase = s.Networks.Count > 0 ? HotspotDiscoveryPhase.NetworksReady : HotspotDiscoveryPhase.Idle,
+            ConnectedSsid = null,
+            ConnectedLocalIp = null,
+            ConnectedGatewayIp = null,
+            HotspotPeers = Array.Empty<DiscoveredPeer>(),
+            Networks = s.Networks.Select(static n => n with { IsConnected = false }).ToList(),
+            StatusMessage = "Disconnected from hotspot.",
+            RestoredNetworkMessage = null,
+            RequiresPasswordRetry = false,
+            PasswordRetrySsid = null,
+            TimestampUtc = _timeProvider.GetUtcNow()
+        });
+
         if (!string.IsNullOrWhiteSpace(activeSsid) &&
-            GlideHotspotBridgeCodec.TryParseBridgeSsid(activeSsid, out _))
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(activeSsid))
         {
             try
             {
@@ -823,7 +1021,7 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
             }
             catch
             {
-                // Best-effort cleanup of ephemeral GLIDE-BR1-* profile.
+                // Best-effort cleanup of ephemeral Hotspot Share profile.
             }
         }
 
@@ -846,20 +1044,15 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
             }
         }
 
-        UpdateSnapshot(s => s with
+        if (restoredMessage != null && Volatile.Read(ref _disposed) == 0)
         {
-            Phase = s.Networks.Count > 0 ? HotspotDiscoveryPhase.NetworksReady : HotspotDiscoveryPhase.Idle,
-            ConnectedSsid = null,
-            ConnectedLocalIp = null,
-            ConnectedGatewayIp = null,
-            HotspotPeers = Array.Empty<DiscoveredPeer>(),
-            Networks = s.Networks.Select(static n => n with { IsConnected = false }).ToList(),
-            StatusMessage = restoredMessage ?? "Disconnected from hotspot.",
-            RestoredNetworkMessage = restoredMessage,
-            RequiresPasswordRetry = false,
-            PasswordRetrySsid = null,
-            TimestampUtc = _timeProvider.GetUtcNow()
-        });
+            UpdateSnapshot(s => s with
+            {
+                StatusMessage = restoredMessage,
+                RestoredNetworkMessage = restoredMessage,
+                TimestampUtc = _timeProvider.GetUtcNow()
+            });
+        }
     }
 
     public void StartBackgroundHostPeerWatch(string? hostLocalIp, string? gatewayIp = null)
@@ -958,6 +1151,13 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
         {
             try
             {
+                if (!_hotspotService.IsHosting && !string.IsNullOrWhiteSpace(Snapshot.ConnectedSsid))
+                {
+                    if (await CheckUnexpectedHotspotDisconnectAsync(allowNullSsidDisconnect: false).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+                }
                 await ProbeConnectedHotspotPeersAsync(hostIp, CancellationToken.None).ConfigureAwait(false);
             }
             catch
@@ -969,6 +1169,99 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
                 Interlocked.Exchange(ref _watchTickInFlight, 0);
             }
         });
+    }
+
+    private void OnNetworkLinkChanged()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        if (_hotspotService.IsHosting || string.IsNullOrWhiteSpace(Snapshot.ConnectedSsid)) return;
+        if (Interlocked.CompareExchange(ref _disconnectCheckInFlight, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1_200).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) != 0) return;
+                await CheckUnexpectedHotspotDisconnectAsync(allowNullSsidDisconnect: true).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort disconnect check.
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _disconnectCheckInFlight, 0);
+            }
+        });
+    }
+
+    private async Task<bool> CheckUnexpectedHotspotDisconnectAsync(bool allowNullSsidDisconnect)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _hotspotService.IsHosting)
+        {
+            return false;
+        }
+
+        string? connectedSsid = Snapshot.ConnectedSsid;
+        if (string.IsNullOrWhiteSpace(connectedSsid))
+        {
+            return false;
+        }
+
+        string? liveSsid = await SafeGetConnectedSsidAsync(CancellationToken.None).ConfigureAwait(false);
+        bool disconnected =
+            (!string.IsNullOrWhiteSpace(liveSsid) && !string.Equals(liveSsid, connectedSsid, StringComparison.Ordinal)) ||
+            (allowNullSsidDisconnect && string.IsNullOrWhiteSpace(liveSsid));
+        if (!disconnected)
+        {
+            return false;
+        }
+
+        StopBackgroundHostPeerWatch();
+        lock (_gate)
+        {
+            if (_previousNetwork != null &&
+                !string.IsNullOrWhiteSpace(liveSsid) &&
+                string.Equals(liveSsid, _previousNetwork.Ssid, StringComparison.Ordinal))
+            {
+                _previousNetwork = null;
+            }
+        }
+
+        UpdateSnapshot(s => s with
+        {
+            Phase = s.Networks.Count > 0 ? HotspotDiscoveryPhase.NetworksReady : HotspotDiscoveryPhase.Idle,
+            ConnectedSsid = null,
+            ConnectedLocalIp = null,
+            ConnectedGatewayIp = null,
+            HotspotPeers = Array.Empty<DiscoveredPeer>(),
+            Networks = s.Networks.Select(n => n with
+            {
+                IsConnected = !string.IsNullOrWhiteSpace(liveSsid) &&
+                              string.Equals(n.Ssid, liveSsid, StringComparison.Ordinal)
+            }).ToList(),
+            StatusMessage = $"Hotspot '{connectedSsid}' disconnected.",
+            Diagnostic = null,
+            RequiresPasswordRetry = false,
+            PasswordRetrySsid = null,
+            TimestampUtc = _timeProvider.GetUtcNow()
+        });
+
+        if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(connectedSsid))
+        {
+            try
+            {
+                await _hotspotService.CleanupEphemeralProfileAsync(connectedSsid, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup of ephemeral Hotspot Share profile.
+            }
+        }
+
+        return true;
     }
 
     private async Task<string?> SafeGetConnectedSsidAsync(CancellationToken ct)
@@ -1149,18 +1442,56 @@ public sealed class DesktopHotspotDiscoveryService : IDisposable
             : null;
     }
 
+    private static bool IsPrivateIpv4(IPAddress ip)
+    {
+        byte[] b = ip.GetAddressBytes();
+        return b[0] == 10 ||
+               (b[0] == 172 && b[1] is >= 16 and <= 31) ||
+               (b[0] == 192 && b[1] == 168);
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
+        if (_hotspotService is IBridgeNetworkEvents netEvents)
+        {
+            netEvents.NetworkLinkChanged -= OnNetworkLinkChanged;
+        }
+
         StopBackgroundHostPeerWatch();
         CancellationTokenSource? op;
+        string? ephemeral;
+        PreviousNetworkSnapshot? prev;
         lock (_gate)
         {
             op = _activeOpCts;
             _activeOpCts = null;
+            ephemeral = _activeJoinAttemptSsid ?? _snapshot.ConnectedSsid;
+            _activeJoinAttemptSsid = null;
+            prev = _previousNetwork;
+            _previousNetwork = null;
         }
         try { op?.Cancel(); } catch { }
         op?.Dispose();
+
+        if (!string.IsNullOrWhiteSpace(ephemeral) &&
+            GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ephemeral))
+        {
+            try
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await _hotspotService.CleanupEphemeralProfileAsync(ephemeral, CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                    if (prev != null)
+                    {
+                        try { _ = await _hotspotService.RestorePreviousNetworkAsync(prev, CancellationToken.None).ConfigureAwait(false); }
+                        catch { }
+                    }
+                }).Wait(TimeSpan.FromSeconds(2));
+            }
+            catch { }
+        }
     }
 }

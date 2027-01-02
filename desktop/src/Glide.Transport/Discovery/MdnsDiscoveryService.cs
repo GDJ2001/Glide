@@ -710,6 +710,8 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             bridgeSessionTag = _advertisedBridgeSessionTag;
         }
 
+        EvictSelfPeersAndPublish();
+
         SendAnnouncement();
         _presenceBeacon?.StartAdvertising(
             LanDiscoveryConstants.NormalizeDeviceName(deviceName),
@@ -821,14 +823,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         {
             if (Volatile.Read(ref _disposed) != 0) break;
 
-            bool isSelf;
-            lock (_advertisementLock)
-            {
-                isSelf = _isAdvertising &&
-                         string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
-                         peer.Port == _advertisedPort;
-            }
-            if (isSelf) continue;
+            if (IsSelfPeer(peer.Host, peer.Port, peer.PresenceId)) continue;
 
             UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
             discovered[$"{peer.Host}:{peer.Port}"] = peer;
@@ -873,14 +868,7 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         {
             if (Volatile.Read(ref _disposed) != 0) break;
 
-            bool isSelf;
-            lock (_advertisementLock)
-            {
-                isSelf = _isAdvertising &&
-                         string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
-                         peer.Port == _advertisedPort;
-            }
-            if (isSelf) continue;
+            if (IsSelfPeer(peer.Host, peer.Port, peer.PresenceId)) continue;
 
             UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
             discovered[$"{peer.Host}:{peer.Port}"] = peer;
@@ -906,14 +894,9 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
                 foreach (DiscoveredPeer peer in peers)
                 {
                     if (Volatile.Read(ref _disposed) != 0) break;
-                    lock (_advertisementLock)
+                    if (IsSelfPeer(peer.Host, peer.Port, peer.PresenceId))
                     {
-                        if (_isAdvertising &&
-                            string.Equals(peer.PresenceId, _advertisedPresenceId, StringComparison.Ordinal) &&
-                            peer.Port == _advertisedPort)
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                     UpsertPeer(peer, LanDiscoveryConstants.DefaultTtlSeconds);
                 }
@@ -1369,17 +1352,9 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
             bool supportsTrustedReconnect = txtAttributes.TryGetValue("tr", out string? trVal) && trVal == "1";
             string hostIp = remoteEndPoint.Address.ToString();
 
-            lock (_advertisementLock)
+            if (IsSelfPeer(hostIp, port, presenceId))
             {
-                if (_isAdvertising &&
-                    string.Equals(
-                        presenceId,
-                        _advertisedPresenceId,
-                        StringComparison.Ordinal) &&
-                    port == _advertisedPort)
-                {
-                    return;
-                }
+                return;
             }
 
             if (minTtl == 0)
@@ -1447,8 +1422,85 @@ public sealed class MdnsDiscoveryService : IAsyncDisposable, IDisposable
         return false;
     }
 
+    internal bool IsSelfPeer(string host, int port, string? presenceId)
+    {
+        bool isAdvertising;
+        int advertisedPort;
+        string advertisedPresenceId;
+        lock (_advertisementLock)
+        {
+            isAdvertising = _isAdvertising;
+            advertisedPort = _advertisedPort;
+            advertisedPresenceId = _advertisedPresenceId;
+        }
+
+        if (!isAdvertising || port != advertisedPort)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(presenceId) &&
+            string.Equals(presenceId, advertisedPresenceId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? ip) && !IPAddress.IsLoopback(ip))
+        {
+            if (Diagnostics.ActiveInterfaceAddresses.Any(a => string.Equals(a, host, StringComparison.OrdinalIgnoreCase)) ||
+                _interfaceAddressProvider().Any(a => a.Equals(ip)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void EvictSelfPeersAndPublish()
+    {
+        List<DiscoveredPeer>? removed = null;
+        DiscoverySnapshot? nextSnapshot = null;
+
+        lock (_cacheLock)
+        {
+            foreach (var (key, entry) in _peers.ToList())
+            {
+                if (IsSelfPeer(entry.Peer.Host, entry.Peer.Port, entry.Peer.PresenceId) &&
+                    _peers.Remove(key))
+                {
+                    removed ??= [];
+                    removed.Add(entry.Peer);
+                }
+            }
+
+            if (removed is { Count: > 0 })
+            {
+                nextSnapshot = CreateAndStoreSnapshotLocked(_timeProvider.GetUtcNow());
+            }
+        }
+
+        if (removed != null)
+        {
+            foreach (DiscoveredPeer lost in removed)
+            {
+                PeerLost?.Invoke(lost);
+            }
+        }
+
+        if (nextSnapshot != null)
+        {
+            SnapshotChanged?.Invoke(nextSnapshot);
+        }
+    }
+
     private void UpsertPeer(DiscoveredPeer peer, uint effectiveTtlSeconds)
     {
+        if (IsSelfPeer(peer.Host, peer.Port, peer.PresenceId))
+        {
+            return;
+        }
+
         string endpointKey = EndpointKey(peer.Host, peer.Port);
         DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset expiresAt = now.AddSeconds(effectiveTtlSeconds);

@@ -20,7 +20,8 @@ public sealed record TrustedEndpointCandidate(
     LanEndpoint Endpoint,
     bool IsSavedEndpoint,
     bool DisplayNameMatched,
-    string? AdvertisedPresenceId = null);
+    string? AdvertisedPresenceId = null,
+    string? AdvertisedDeviceName = null);
 
 /// <summary>
 /// Resolves, validates, deduplicates, and ranks candidate endpoints for a saved trusted peer.
@@ -51,7 +52,8 @@ public static class TrustedEndpointResolver
         DesktopTrustedPeer peer,
         IEnumerable<DiscoveredPeer>? discoveredPeers,
         Func<IPAddress, bool>? addressPolicy = null,
-        int maxCandidates = DefaultMaxCandidates)
+        int maxCandidates = DefaultMaxCandidates,
+        IReadOnlyCollection<string>? excludedDistinctPeerNames = null)
     {
         ArgumentNullException.ThrowIfNull(peer);
         int limit = Math.Clamp(maxCandidates, 1, DefaultMaxCandidates);
@@ -62,6 +64,13 @@ public static class TrustedEndpointResolver
 
         if (discoveredPeers != null)
         {
+            var excludedSet = excludedDistinctPeerNames is { Count: > 0 }
+                ? new HashSet<string>(
+                    excludedDistinctPeerNames
+                        .Where(static n => !string.IsNullOrWhiteSpace(n))
+                        .SelectMany(static n => new[] { n.Trim(), FriendlyPeerNameFormatter.FormatDisplayName(n) }),
+                    StringComparer.OrdinalIgnoreCase)
+                : null;
             var eligibleDiscovery = new List<(DiscoveredPeer Peer, LanEndpoint Endpoint, int NameRank)>();
             foreach (var discovered in discoveredPeers)
             {
@@ -88,6 +97,13 @@ public static class TrustedEndpointResolver
                         ? 1
                         : 2;
 
+                if (nameRank == 2 && excludedSet != null &&
+                    (excludedSet.Contains(discovered.DeviceName.Trim()) ||
+                     excludedSet.Contains(discoveredFriendly)))
+                {
+                    continue;
+                }
+
                 eligibleDiscovery.Add((discovered, endpoint, nameRank));
             }
 
@@ -105,7 +121,8 @@ public static class TrustedEndpointResolver
                         item.Endpoint,
                         IsSavedEndpoint: false,
                         DisplayNameMatched: item.NameRank <= 1,
-                        AdvertisedPresenceId: item.Peer.PresenceId));
+                        AdvertisedPresenceId: item.Peer.PresenceId,
+                        AdvertisedDeviceName: item.Peer.DeviceName));
                 }
             }
         }

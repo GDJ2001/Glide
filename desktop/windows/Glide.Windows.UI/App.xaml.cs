@@ -127,6 +127,11 @@ public partial class App : Application
 
         mainWindow.Show();
 
+        if (mainWindow.DataContext is MainViewModel startupViewModel)
+        {
+            _ = Task.Run(() => startupViewModel.RecoverOrphanedHotspotStateAsync());
+        }
+
         _updateCoordinator = new GlideUpdateCoordinator(
             GlideUpdateConfiguration.FromBuildProperties(),
             () => mainWindow.DataContext is MainViewModel viewModel && viewModel.IsTransferActive);

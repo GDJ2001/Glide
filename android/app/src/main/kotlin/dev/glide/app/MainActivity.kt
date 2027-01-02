@@ -87,6 +87,9 @@ class MainActivity : ComponentActivity() {
         // The service owns the socket so an incoming authenticated offer can be handled
         // from Home, History or Settings. A terminal transfer may tear down the service;
         // the resulting Idle state re-establishes availability while still foregrounded.
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            dev.glide.transport.lan.network.AndroidHotspotConnections.cleanupOrphanedGlideHotspotState(applicationContext)
+        }
         lifecycleScope.launch {
             transferRuntime.refreshPersistentTrustState()
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -99,21 +102,19 @@ class MainActivity : ComponentActivity() {
                     ) { peers, receiver, sessionActive, pairing ->
                         Tuple4(peers, receiver, sessionActive, pairing)
                     },
-                    transferRuntime.receiveReadinessState,
+                    transferRuntime.isNearbyAdvertisingActive,
                     transferRuntime.lanSenderHostState,
                     transferRuntime.pairOnlyState,
                     transferRuntime.isServiceAttached
-                ) { (peers, receiver, sessionActive, pairing), receiveState, senderHostState, pairOnlyState, _ ->
+                ) { (peers, receiver, sessionActive, pairing), nearbyAdvertisingActive, senderHostState, pairOnlyState, _ ->
                     shouldAutoStartTrustedLanReceiver(
                         hasTrustedPeers = peers.isNotEmpty(),
                         lanReceiverState = receiver,
                         isSessionActive = sessionActive,
                         pairingState = pairing,
-                        isNearbyAdvertisingActive =
-                            receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
-                                receiveState is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
+                        isNearbyAdvertisingActive = nearbyAdvertisingActive,
                         lanSenderHostState = senderHostState,
-                        isPairOnlyActive = pairOnlyState !is dev.glide.app.lan.LanPairOnlyState.Idle,
+                        isPairOnlyActive = pairOnlyState.isActivePairingSession,
                         allowUnpairedPresence = true
                     )
                 }.collect { shouldStart ->
@@ -122,18 +123,15 @@ class MainActivity : ComponentActivity() {
                         val permitted = PermissionPolicy.lanTransferPermissions().all {
                             PermissionPolicy.isPermissionSatisfied(this@MainActivity, it)
                         }
-                        val receiveStateNow = transferRuntime.receiveReadinessState.value
                         if (permitted &&
                             shouldAutoStartTrustedLanReceiver(
                                 hasTrustedPeers = persistentTrustManager.trustedPeers.first().isNotEmpty(),
                                 lanReceiverState = transferRuntime.lanReceiverState.value,
                                 isSessionActive = transferRuntime.isSessionActive.value,
                                 pairingState = transferRuntime.pairingState.value,
-                                isNearbyAdvertisingActive =
-                                    receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.Advertising ||
-                                        receiveStateNow is dev.glide.app.ui.discovery.ReceiveReadinessUiState.IncomingConnection,
+                                isNearbyAdvertisingActive = transferRuntime.isNearbyAdvertisingActive.value,
                                 lanSenderHostState = transferRuntime.lanSenderHostState.value,
-                                isPairOnlyActive = transferRuntime.pairOnlyState.value !is dev.glide.app.lan.LanPairOnlyState.Idle,
+                                isPairOnlyActive = transferRuntime.pairOnlyState.value.isActivePairingSession,
                                 allowUnpairedPresence = true
                             )
                         ) {
@@ -182,6 +180,14 @@ class MainActivity : ComponentActivity() {
             when (outcome) {
                 is IngressOutcome.Route -> {
                     ShareIngressHandler.tryTakePersistableUriPermissions(contentResolver, outcome.urisToPersist)
+                    if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {
+                        lastHandledFingerprint = ShareIngressHandler.computeIntentFingerprint(intent)
+                        // Consume the one-shot OS Share Sheet intent so configuration changes or
+                        // relaunches never re-trap the user on Select files to send.
+                        intent.action = Intent.ACTION_MAIN
+                        intent.clipData = null
+                        intent.replaceExtras(Bundle())
+                    }
                     outcome.route
                 }
                 is IngressOutcome.ActiveSessionBusy -> {

@@ -180,4 +180,11 @@ class OfferConsentAcceptanceTest {
         assertEquals(unicodeName, state.items[1].name)
         assertTrue(state.items[0].name.length > 50)
     }
+
+    @Test
+    fun shouldStackOfferConsentActions_adaptsToWidthAndFontScale() {
+        assertFalse(shouldStackOfferConsentActions(maxWidthDp = 328f, fontScale = 1.0f))
+        assertFalse(shouldStackOfferConsentActions(maxWidthDp = 328f, fontScale = 1.45f))
+        assertTrue(shouldStackOfferConsentActions(maxWidthDp = 280f, fontScale = 1.75f))
+    }
 }

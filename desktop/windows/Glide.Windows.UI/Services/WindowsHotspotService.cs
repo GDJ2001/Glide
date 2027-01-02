@@ -19,9 +19,11 @@ namespace Glide.Windows.UI.Services;
 /// <see cref="WindowsWlanProfileManager"/>, and firewall checks/repair to
 /// <see cref="WindowsFirewallReadiness"/>. Retains <c>netsh</c> strictly as a fallback.
 /// </summary>
-public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHotspotScanner, IBridgeNetworkEvents
+public sealed class WindowsHotspotService : IDesktopHotspotService, IProgressiveHotspotScanner, IBridgeNetworkEvents
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _ephemeralLock = new();
+    private readonly HashSet<string> _joinedEphemeralSsids = new(StringComparer.OrdinalIgnoreCase);
     private readonly WindowsTetheringHostEngine _hostEngine = new();
     private readonly WindowsWiFiAdapterJoinEngine _joinEngine = new();
     private DesktopHotspotHostInfo? _activeHost;
@@ -140,6 +142,32 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         return Task.FromResult(WindowsWlanProfileManager.ReconnectProfile(previous));
     }
 
+    public async Task<IReadOnlyList<DiscoveredHotspotNetwork>?> TryReadCachedNetworksAsync(
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        IReadOnlyList<DiscoveredHotspotNetwork>? cached = await _joinEngine
+            .TryReadCachedNativeAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (cached is null || cached.Count == 0)
+        {
+            return null;
+        }
+
+        string? connectedSsid = WindowsWlanProfileManager.TryCaptureConnectedProfileNative(out PreviousNetworkSnapshot? connected, _activeJoinAdapterId)
+            ? connected?.Ssid
+            : null;
+        HashSet<string> savedProfiles = WindowsWlanProfileManager.TryListSavedProfileSsidsNative(out HashSet<string> nativeProfiles)
+            ? nativeProfiles
+            : new HashSet<string>(StringComparer.Ordinal);
+
+        return DesktopHotspotDiscoveryClassifier.NormalizeAndRank(
+            cached,
+            ownHostedSsid: ActiveHost?.Ssid,
+            connectedSsid: connectedSsid,
+            savedProfiles: savedProfiles);
+    }
+
     public async Task<IReadOnlyList<DiscoveredHotspotNetwork>> ScanNetworksAsync(
         CancellationToken cancellationToken = default)
     {
@@ -182,15 +210,10 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
     {
         if (_disposed) return null;
 
-        try
+        if (WindowsWlanProfileManager.TryCaptureConnectedProfileNative(out PreviousNetworkSnapshot? connected, _activeJoinAdapterId))
         {
-            PreviousNetworkSnapshot? connected = WindowsWlanProfileManager.CaptureConnectedProfile(_activeJoinAdapterId);
-            if (connected != null && !string.IsNullOrWhiteSpace(connected.Ssid))
-            {
-                return connected.Ssid;
-            }
+            return string.IsNullOrWhiteSpace(connected?.Ssid) ? null : connected.Ssid;
         }
-        catch { }
 
         try
         {
@@ -211,16 +234,12 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
 
     private async Task<HashSet<string>> GetSavedProfilesAsync(CancellationToken cancellationToken)
     {
-        var combined = new HashSet<string>(StringComparer.Ordinal);
-        try
+        if (WindowsWlanProfileManager.TryListSavedProfileSsidsNative(out HashSet<string> nativeProfiles))
         {
-            foreach (string name in WindowsWlanProfileManager.ListSavedProfileSsids())
-            {
-                combined.Add(name);
-            }
+            return nativeProfiles;
         }
-        catch { }
 
+        var combined = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             (int code, string stdout, _) = await RunNetshAsync(
@@ -260,6 +279,40 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         ObjectDisposedException.ThrowIf(_disposed, this);
         ValidateSsid(ssid);
 
+        bool isEphemeral = GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ssid);
+        if (isEphemeral)
+        {
+            lock (_ephemeralLock) _joinedEphemeralSsids.Add(ssid);
+        }
+
+        try
+        {
+            DesktopHotspotJoinResult result = await JoinHotspotOnInterfaceCoreAsync(
+                ssid, passphrase, security, interfaceName, cancellationToken).ConfigureAwait(false);
+            if (!result.Succeeded && isEphemeral)
+            {
+                await CleanupEphemeralIfDisconnectedAsync(ssid).ConfigureAwait(false);
+            }
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            if (isEphemeral)
+            {
+                await CleanupEphemeralIfDisconnectedAsync(ssid).ConfigureAwait(false);
+            }
+            throw;
+        }
+    }
+
+    private async Task<DesktopHotspotJoinResult> JoinHotspotOnInterfaceCoreAsync(
+        string ssid,
+        string passphrase,
+        string security,
+        string? interfaceName,
+        CancellationToken cancellationToken)
+    {
+
         string? connectedSsid = await GetConnectedSsidAsync(cancellationToken).ConfigureAwait(false);
         (string? previousIp, string? previousGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(_activeJoinAdapterId);
         if (previousIp == null)
@@ -269,8 +322,17 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         if (!string.IsNullOrEmpty(connectedSsid) &&
             string.Equals(connectedSsid, ssid, StringComparison.Ordinal))
         {
-            return previousIp != null
-                ? new DesktopHotspotJoinResult(true, $"Already connected to '{ssid}' ({previousIp}).", previousIp, _activeJoinAdapterId?.ToString(), previousGw)
+            if (previousIp != null)
+            {
+                return new DesktopHotspotJoinResult(true, $"Already connected to '{ssid}' ({previousIp}).", previousIp, _activeJoinAdapterId?.ToString(), previousGw);
+            }
+            (string? settledIp, string? settledGw, _) = await WaitForClientWifiIpOnSsidAsync(
+                ssid, connectedSsid, previousIp: null, previousGateway: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (settledGw == null) (_, settledGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(_activeJoinAdapterId);
+            if (settledGw == null) (_, settledGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+            return settledIp != null
+                ? new DesktopHotspotJoinResult(true, $"Already connected to '{ssid}' ({settledIp}).", settledIp, _activeJoinAdapterId?.ToString(), settledGw)
                 : new DesktopHotspotJoinResult(false, $"Connected to '{ssid}', but no IPv4 address is assigned yet.");
         }
 
@@ -307,10 +369,11 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
             (bool wlanOk, _, Guid? connectedGuid) = WindowsWlanProfileManager.TryConnectSavedProfileForSsid(ssid, preferredGuid);
             if (wlanOk)
             {
-                string? savedIp = await WaitForClientWifiIpOnSsidAsync(ssid, connectedSsid, previousIp, cancellationToken)
+                (string? savedIp, string? savedGw, _) = await WaitForClientWifiIpOnSsidAsync(
+                    ssid, connectedSsid, previousIp, previousGw, cancellationToken)
                     .ConfigureAwait(false);
                 if (connectedGuid.HasValue) _activeJoinAdapterId = connectedGuid.Value;
-                (_, string? savedGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(connectedGuid);
+                if (savedGw == null) (_, savedGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(connectedGuid);
                 if (savedGw == null) (_, savedGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
                 return savedIp != null
                     ? new DesktopHotspotJoinResult(true, $"Connected to hotspot '{ssid}' ({savedIp}).", savedIp, connectedGuid?.ToString(), savedGw)
@@ -329,9 +392,10 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     cancellationToken).ConfigureAwait(false);
                 if (savedConnCode == 0)
                 {
-                    string? savedIp = await WaitForClientWifiIpOnSsidAsync(ssid, connectedSsid, previousIp, cancellationToken)
+                    (string? savedIp, string? savedGw, _) = await WaitForClientWifiIpOnSsidAsync(
+                        ssid, connectedSsid, previousIp, previousGw, cancellationToken)
                         .ConfigureAwait(false);
-                    (_, string? savedGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+                    if (savedGw == null) (_, savedGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
                     return savedIp != null
                         ? new DesktopHotspotJoinResult(true, $"Connected to hotspot '{ssid}' ({savedIp}).", savedIp, null, savedGw)
                         : new DesktopHotspotJoinResult(false, $"Joined '{ssid}', but waiting for an IPv4 address timed out.");
@@ -367,9 +431,13 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                 return nativeResult;
             }
 
+            bool allowWpaProfileFallback =
+                GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out _) ||
+                ssid.StartsWith("AndroidShare_", StringComparison.OrdinalIgnoreCase);
             bool isHardStop =
                 nativeResult.Failure?.Code == DirectBridgeFailureCode.LocationConsentRequired ||
-                (nativeResult.Failure?.Code == DirectBridgeFailureCode.WrongCredential &&
+                (!allowWpaProfileFallback &&
+                 nativeResult.Failure?.Code == DirectBridgeFailureCode.WrongCredential &&
                  nativeResult.Failure.TechnicalDetail?.Contains("InvalidCredential", StringComparison.OrdinalIgnoreCase) == true);
             if (isHardStop)
             {
@@ -379,7 +447,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
 
         // Fallback path: temporary XML WLAN profile + netsh (fixes Android 13-17 WPA2/WPA3 Transition SoftAPs).
         DesktopHotspotJoinResult firstAttempt = await JoinWithTempProfileAsync(
-            ssid, passphrase, security, connectedSsid, previousIp, friendlyInterface, cancellationToken).ConfigureAwait(false);
+            ssid, passphrase, security, connectedSsid, previousIp, previousGw, friendlyInterface, cancellationToken).ConfigureAwait(false);
         if (firstAttempt.Succeeded)
         {
             return firstAttempt;
@@ -391,7 +459,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                 ? HotspotInvitationCodec.SecurityWpa2
                 : HotspotInvitationCodec.SecurityWpa3;
             DesktopHotspotJoinResult secondAttempt = await JoinWithTempProfileAsync(
-                ssid, passphrase, alternateSecurity, connectedSsid, previousIp, friendlyInterface, cancellationToken)
+                ssid, passphrase, alternateSecurity, connectedSsid, previousIp, previousGw, friendlyInterface, cancellationToken)
                 .ConfigureAwait(false);
             if (secondAttempt.Succeeded)
             {
@@ -454,32 +522,94 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
 
     public async Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
     {
-        if (_disposed || !GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out _))
+        if (!GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(ssid))
         {
             return;
         }
 
-        Guid? adapterId = _activeJoinAdapterId;
+        lock (_ephemeralLock) _joinedEphemeralSsids.Remove(ssid);
         _activeJoinAdapterId = null;
 
         try
         {
-            if (WindowsWlanProfileManager.DeleteProfile(ssid, adapterId))
-            {
-                return;
-            }
+            _ = WindowsWlanProfileManager.DeleteProfile(ssid, adapterId: null);
         }
         catch { }
 
         try
         {
-            _ = await RunNetshAsync(["wlan", "delete", "profile", $"name={ssid}"], cancellationToken)
-                .ConfigureAwait(false);
+            HashSet<string> remaining = WindowsWlanProfileManager.ListSavedProfileSsids();
+            if (remaining.Contains(ssid, StringComparer.OrdinalIgnoreCase))
+            {
+                _ = await RunNetshAsync(["wlan", "delete", "profile", $"name={ssid}"], CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
         }
         catch
         {
-            // Best-effort cleanup of ephemeral Direct Bridge profile.
+            // Best-effort cleanup of ephemeral Hotspot Share profile.
         }
+    }
+
+    public async Task RecoverOrphanedHotspotStateAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed || !OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            await _hostEngine.RecoverOrphanedHotspotConfigAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch { }
+
+        try
+        {
+            _ = WindowsWlanProfileManager.DeleteAllDisconnectedEphemeralProfiles(
+                GlideHotspotBridgeCodec.IsEphemeralHotspotSsid);
+        }
+        catch { }
+
+        try
+        {
+            string? connectedSsid = WindowsWlanProfileManager.TryCaptureConnectedProfileNative(out PreviousNetworkSnapshot? connected)
+                ? connected?.Ssid
+                : null;
+            foreach (string profileName in WindowsWlanProfileManager.ListSavedProfileSsids())
+            {
+                if (!GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(profileName)) continue;
+                if (!string.IsNullOrWhiteSpace(connectedSsid) &&
+                    string.Equals(profileName, connectedSsid, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                _ = await RunNetshAsync(["wlan", "delete", "profile", $"name={profileName}"], CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch { }
+    }
+
+    private async Task CleanupEphemeralIfDisconnectedAsync(string ssid)
+    {
+        try
+        {
+            string? connectedSsid = WindowsWlanProfileManager.TryCaptureConnectedProfileNative(out PreviousNetworkSnapshot? connected)
+                ? connected?.Ssid
+                : null;
+            if (!string.IsNullOrWhiteSpace(connectedSsid) &&
+                string.Equals(connectedSsid, ssid, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            await CleanupEphemeralProfileAsync(ssid, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch { }
     }
 
     private void OnNetworkStatusChanged(object? sender)
@@ -509,6 +639,7 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         string security,
         string? previousSsid,
         string? previousIp,
+        string? previousGateway,
         string? interfaceName,
         CancellationToken cancellationToken)
     {
@@ -546,12 +677,20 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
                     Message: $"Could not connect to hotspot '{ssid}': {reason.Trim()}");
             }
 
-            string? localIp = await WaitForClientWifiIpOnSsidAsync(ssid, previousSsid, previousIp, cancellationToken)
+            (string? localIp, string? gwIp, bool everAssociated) = await WaitForClientWifiIpOnSsidAsync(
+                ssid, previousSsid, previousIp, previousGateway, cancellationToken)
                 .ConfigureAwait(false);
-            (_, string? gwIp) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
-            return localIp != null
-                ? new DesktopHotspotJoinResult(true, $"Connected to hotspot '{ssid}' ({localIp}).", localIp, null, gwIp)
-                : new DesktopHotspotJoinResult(false, $"Joined '{ssid}', but waiting for an IPv4 address timed out.");
+            if (gwIp == null && localIp != null)
+            {
+                (_, gwIp) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+            }
+            if (localIp != null)
+            {
+                return new DesktopHotspotJoinResult(true, $"Connected to hotspot '{ssid}' ({localIp}).", localIp, null, gwIp);
+            }
+            return everAssociated
+                ? new DesktopHotspotJoinResult(false, $"Joined '{ssid}', but waiting for an IPv4 address timed out.")
+                : new DesktopHotspotJoinResult(false, $"Could not connect to '{ssid}'. Make sure Hotspot Share is still open on the other device and in range.");
         }
         finally
         {
@@ -640,49 +779,113 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
 
         using var process = new Process { StartInfo = psi };
         process.Start();
+        using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch { }
+        });
         Task<string> outTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         Task<string> errTask = process.StandardError.ReadToEndAsync(cancellationToken);
         await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         return (process.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
     }
 
-    private async Task<string?> WaitForClientWifiIpOnSsidAsync(
+    private async Task<(string? LocalIp, string? GatewayIp, bool EverAssociated)> WaitForClientWifiIpOnSsidAsync(
         string expectedSsid,
         string? previousSsid,
         string? previousIp,
+        string? previousGateway,
         CancellationToken cancellationToken)
     {
-        long deadline = Environment.TickCount64 + 18_000;
-        bool switchedFromOldSsid = string.IsNullOrEmpty(previousSsid) ||
-                                   string.Equals(previousSsid, expectedSsid, StringComparison.Ordinal);
-        bool sawTransition = switchedFromOldSsid;
+        const int staleLeaseGraceMs = 3_500;
+        const int gatewayGraceMs = 1_200;
+
+        long startTick = Environment.TickCount64;
+        long deadline = startTick + 18_000;
+        long associateDeadline = startTick + 6_000;
+        bool switchingSsid = !string.Equals(previousSsid, expectedSsid, StringComparison.Ordinal);
+        bool sawIpCleared = false;
+        long? firstUnchangedSeenAt = null;
+        long? firstMissingGwSeenAt = null;
+        bool everAssociated = false;
 
         while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
         {
+            long now = Environment.TickCount64;
             string? activeSsid = await GetConnectedSsidAsync(cancellationToken).ConfigureAwait(false);
-            if (!sawTransition && !string.Equals(activeSsid, previousSsid, StringComparison.Ordinal))
+            (string? ip, string? gw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+            if (string.IsNullOrWhiteSpace(ip))
             {
-                sawTransition = true;
+                sawIpCleared = true;
+                firstUnchangedSeenAt = null;
+                firstMissingGwSeenAt = null;
             }
 
             if (string.Equals(activeSsid, expectedSsid, StringComparison.Ordinal))
             {
-                (string? ip, _) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
-                if (ip != null &&
-                    (switchedFromOldSsid || sawTransition || !string.Equals(ip, previousIp, StringComparison.Ordinal)))
+                everAssociated = true;
+                if (!string.IsNullOrWhiteSpace(ip))
                 {
-                    return ip;
+                    bool ipChanged = !string.Equals(ip, previousIp, StringComparison.Ordinal);
+                    bool gwChanged = !string.IsNullOrWhiteSpace(gw) &&
+                                     !string.Equals(gw, previousGateway, StringComparison.Ordinal);
+                    bool looksStale = switchingSsid &&
+                                      !string.IsNullOrWhiteSpace(previousIp) &&
+                                      !sawIpCleared &&
+                                      !ipChanged &&
+                                      !gwChanged;
+                    if (looksStale)
+                    {
+                        firstUnchangedSeenAt ??= now;
+                        if (now - firstUnchangedSeenAt.Value < staleLeaseGraceMs)
+                        {
+                            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+
+                    if (string.IsNullOrWhiteSpace(gw))
+                    {
+                        firstMissingGwSeenAt ??= now;
+                        if (now - firstMissingGwSeenAt.Value < gatewayGraceMs)
+                        {
+                            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+
+                    return (ip, gw, true);
                 }
             }
+            else if (!everAssociated && now >= associateDeadline)
+            {
+                return (null, null, false);
+            }
 
-            await Task.Delay(350, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
         }
 
         if (string.Equals(await GetConnectedSsidAsync(cancellationToken).ConfigureAwait(false), expectedSsid, StringComparison.Ordinal))
         {
-            return WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null).LocalIp;
+            (string? finalIp, string? finalGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(null);
+            bool finalStale = switchingSsid &&
+                              !string.IsNullOrWhiteSpace(previousIp) &&
+                              !sawIpCleared &&
+                              string.Equals(finalIp, previousIp, StringComparison.Ordinal) &&
+                              string.Equals(finalGw, previousGateway, StringComparison.Ordinal);
+            if (finalStale && (firstUnchangedSeenAt == null || Environment.TickCount64 - firstUnchangedSeenAt.Value < staleLeaseGraceMs))
+            {
+                return (null, null, true);
+            }
+            return (finalIp, finalGw, true);
         }
-        return null;
+        return (null, null, everAssociated);
     }
 
     public const string DefaultWindowsIcsHostIp = "192.168.137.1";
@@ -841,12 +1044,22 @@ public sealed class WindowsHotspotService : IDesktopHotspotService, IDesktopHots
         if (_disposed) return;
         _disposed = true;
         _activeHost = null;
+        string[] ephemeralToClean;
+        lock (_ephemeralLock)
+        {
+            ephemeralToClean = _joinedEphemeralSsids.ToArray();
+            _joinedEphemeralSsids.Clear();
+        }
         if (_networkSubscribed)
         {
             _networkSubscribed = false;
             try { NetworkInformation.NetworkStatusChanged -= OnNetworkStatusChanged; } catch { }
         }
         _hostEngine.Dispose();
+        foreach (string ssid in ephemeralToClean)
+        {
+            try { _ = WindowsWlanProfileManager.DeleteProfile(ssid, adapterId: null); } catch { }
+        }
         _gate.Dispose();
     }
 }

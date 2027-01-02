@@ -81,6 +81,21 @@ public partial class MainWindow : Window
         HostedQrImage.Width = HostedQrImage.Height = shortWindow ? 196 : 260;
         ZoomQrImage.Width = ZoomQrImage.Height = shortWindow ? 232 : 320;
         TrustedDevicesScroll.MaxHeight = shortWindow ? 160 : 260;
+
+        if (HotspotDiscoveryColumnsGrid is not null && GlideHotspotsColumn is not null && UserHotspotsColumn is not null)
+        {
+            bool sideBySide = layoutWidth >= 780;
+            HotspotDiscoveryColumnsGrid.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+            HotspotDiscoveryColumnsGrid.ColumnDefinitions[1].Width = new GridLength(sideBySide ? 12 : 0);
+            HotspotDiscoveryColumnsGrid.ColumnDefinitions[2].Width = sideBySide
+                ? new GridLength(1, GridUnitType.Star)
+                : new GridLength(0);
+            Grid.SetRow(GlideHotspotsColumn, 0);
+            Grid.SetColumn(GlideHotspotsColumn, 0);
+            Grid.SetRow(UserHotspotsColumn, sideBySide ? 0 : 1);
+            Grid.SetColumn(UserHotspotsColumn, sideBySide ? 2 : 0);
+            UserHotspotsColumn.Margin = sideBySide ? new Thickness(0) : new Thickness(0, 12, 0, 0);
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)

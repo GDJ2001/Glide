@@ -186,7 +186,39 @@
             </ItemsControl>
           </StackPanel>
 
+          <!-- Tier 1 (Primary): Glide-created Phone & PC Hotspots (password-free Quick Connect) -->
+          <StackPanel Spacing="8" IsVisible="{Binding HasGlideHotspots}">
+            <StackPanel Spacing="2">
+              <TextBlock Text="Glide Hotspots Nearby" FontWeight="SemiBold" />
+              <TextBlock Text="Created by Glide on a nearby phone or PC — connects without a password or QR code." Classes="muted" TextWrapping="Wrap" />
+            </StackPanel>
+            <ItemsControl ItemsSource="{Binding GlideHotspots}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:LinuxDiscoveredHotspotViewModel">
+                  <Border Classes="trusted-peer-row" Margin="0,0,0,8">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <WrapPanel>
+                          <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                          <TextBlock Text="{Binding QuickConnectBadgeText}" Classes="muted" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding DetailsText}" Classes="muted" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding SuitabilityBadge}" Classes="muted" FontWeight="SemiBold" TextWrapping="Wrap"
+                                   ToolTip.Tip="{Binding SuitabilityGuidance}" IsVisible="{Binding HasSuitabilityBadge}" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding QuickConnectText}" Classes="primary"
+                              Command="{Binding $parent[ItemsControl].DataContext.SelectHotspotToJoinCommand}"
+                              CommandParameter="{Binding}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <!-- Tier 2 (Secondary): Manual Phone Hotspots & Other Wi-Fi Networks -->
           <StackPanel Spacing="8" IsVisible="{Binding ShowManualHotspotFallback}">
+            <TextBlock Text="Other Hotspots &amp; Wi-Fi Networks" FontWeight="SemiBold" Classes="secondary" />
             <WrapPanel>
               <Button Content="Rescan links" Command="{Binding ScanHotspotsCommand}" Classes="secondary" Margin="0,0,12,4" />
               <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}" VerticalAlignment="Center" Margin="0,0,0,4" />

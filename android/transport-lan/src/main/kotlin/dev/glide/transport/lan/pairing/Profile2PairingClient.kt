@@ -55,7 +55,7 @@ class Profile2PairingClient(
     ): Profile2AndroidPairOutcome = withContext(Dispatchers.IO) {
         val nowSeconds = System.currentTimeMillis() / 1000L
         val expiresAtSeconds = invitation.expiresAt.toLongOrNull() ?: 0L
-        if (nowSeconds > expiresAtSeconds) {
+        if (nowSeconds > expiresAtSeconds + CLIENT_CLOCK_SKEW_GRACE_SECONDS) {
             return@withContext Profile2AndroidPairOutcome(
                 succeeded = false,
                 errorCode = Profile2Constants.ERROR_EXPIRED,
@@ -524,6 +524,8 @@ class Profile2PairingClient(
     }
 
     companion object {
+        const val CLIENT_CLOCK_SKEW_GRACE_SECONDS: Long = 300L
+
         fun mapErrorToUserCopy(errorCode: String?, peerName: String? = null, fallback: String? = null): String {
             return when (errorCode) {
                 Profile2Constants.ERROR_EXPIRED -> "Code expired — get a new code"

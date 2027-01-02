@@ -3,6 +3,8 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text;
 using Glide.Core.Discovery;
 using Glide.Core.Pairing;
 using Glide.Desktop.Network;
@@ -15,7 +17,7 @@ using Windows.Security.Credentials;
 namespace Glide.Windows.UI.Services;
 
 /// <summary>
-/// Pure native in-process WinRT hotspot host engine for Direct Laptop Bridge on Windows.
+/// Pure native in-process WinRT hotspot host engine for Hotspot Share on Windows.
 /// Eliminates PowerShell subprocesses, temp scripts, and reflection-based <c>AsTask</c> calls,
 /// producing typed <see cref="DirectBridgeFailure"/> diagnostics for every capability/operation status.
 /// </summary>
@@ -25,6 +27,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
     private readonly Lock _wfdLock = new();
     private readonly Lock _dhcpLock = new();
     private readonly WindowsBleBridgeAdvertiser _bleAdvertiser = new();
+    private readonly WindowsHotspotApBackupStore _apBackupStore;
     private WiFiDirectAdvertisementPublisher? _publisher;
     private WiFiDirectConnectionListener? _listener;
     private NetworkOperatorTetheringManager? _tetherManager;
@@ -38,6 +41,15 @@ public sealed class WindowsTetheringHostEngine : IDisposable
     private TetheringWiFiBand? _origBand;
     private bool? _sixGhzCache;
     private bool _disposed;
+
+    public WindowsTetheringHostEngine() : this(new WindowsHotspotApBackupStore())
+    {
+    }
+
+    internal WindowsTetheringHostEngine(WindowsHotspotApBackupStore apBackupStore)
+    {
+        _apBackupStore = apBackupStore ?? throw new ArgumentNullException(nameof(apBackupStore));
+    }
 
     public bool IsActive => _startedTether || _publisher != null;
 
@@ -92,7 +104,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
             nameof(TetheringOperationStatus.WiFiDeviceOff) => new(
                 DirectBridgeFailureCode.WifiRadioOff,
                 "Wi-Fi is turned off",
-                "Turn on Wi-Fi to host a Direct Laptop Bridge.",
+                "Turn on Wi-Fi to host Hotspot Share.",
                 DirectBridgeFixAction.OpenWifiSettings,
                 detail),
             nameof(TetheringOperationStatus.BandInterference) or nameof(TetheringOperationStatus.OperationInProgress) => new(
@@ -140,7 +152,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                     BlockingFailure: new DirectBridgeFailure(
                         DirectBridgeFailureCode.HotspotNoShareableConnection,
                         "No network profiles found",
-                        "Turn on Wi-Fi or connect a network adapter to host a Direct Bridge.",
+                        "Turn on Wi-Fi or connect a network adapter to host Hotspot Share.",
                         DirectBridgeFixAction.OpenWifiSettings,
                         "NetworkInformation.GetConnectionProfiles() returned 0 entries."),
                     FirewallStatus: fw,
@@ -182,7 +194,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
             }
 
             string summary = fw.IsReady
-                ? "Ready to host Direct Bridge."
+                ? "Ready to host Hotspot Share."
                 : fw.Detail;
             return Task.FromResult(new BridgePreflightReport(
                 IsReady: true,
@@ -265,6 +277,10 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                     await Task.Delay(350, cancellationToken).ConfigureAwait(false);
                 }
 
+                // Capture and persist the user's pre-Glide AP config before either session-scoped
+                // or legacy tethering starts, so shutdown or crash recovery always restores it.
+                CaptureOriginalApConfig(mgr);
+
                 // Prefer Windows 11 session-scoped AP config (never overwrites user's saved Mobile Hotspot SSID/PSK).
                 if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100) && IsSessionAccessPointConfigSupported())
                 {
@@ -275,7 +291,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
                     {
                         _tetherManager = mgr;
                         _startedTether = true;
-                        _restoreOriginalConfig = false;
+                        _restoreOriginalConfig = true;
                         activeBandLabel = bandLabel;
                         tetherStarted = true;
                         bridgeInterfaceId = profile.NetworkAdapter?.NetworkAdapterId.ToString();
@@ -317,14 +333,30 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         }
 
         // Fallback to in-process Wi-Fi Direct Legacy Access Point (2.4 GHz) unless user pinned 5 GHz only.
+        string effectiveSsid = ssid;
+        string effectivePassphrase = passphrase;
         if (!tetherStarted && bandPreference != HotspotBandPreference.FiveGhzHighSpeed)
         {
-            (bool wfdOk, DirectBridgeFailure? wfdFail) = await TryStartWifiDirectLegacyApAsync(ssid, passphrase, cancellationToken)
+            string wfdSsid = ssid;
+            string wfdPassphrase = passphrase;
+            if (!wfdSsid.StartsWith(GlideHotspotBridgeCodec.PhoneDirectSsidPrefix, StringComparison.Ordinal) &&
+                GlideHotspotBridgeCodec.TryParseBridgeSsid(ssid, out GlideBridgeBeaconInfo parsedBridge))
+            {
+                GlideBridgeCredentials wfdCreds = GlideHotspotBridgeCodec.CreatePhoneDirectSessionCredentials(
+                    parsedBridge.HostDisplayName,
+                    parsedBridge.SessionNonce);
+                wfdSsid = wfdCreds.Ssid;
+                wfdPassphrase = wfdCreds.Passphrase;
+            }
+
+            (bool wfdOk, DirectBridgeFailure? wfdFail) = await TryStartWifiDirectLegacyApAsync(wfdSsid, wfdPassphrase, cancellationToken)
                 .ConfigureAwait(false);
             if (wfdOk)
             {
                 tetherStarted = true;
                 activeBandLabel = "2.4 GHz";
+                effectiveSsid = wfdSsid;
+                effectivePassphrase = wfdPassphrase;
             }
             else
             {
@@ -336,7 +368,7 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         {
             DirectBridgeFailure finalFailure = lastFailure ?? new DirectBridgeFailure(
                 DirectBridgeFailureCode.HotspotUnsupportedByHardware,
-                "Direct Bridge hotspot unavailable",
+                "Hotspot Share unavailable",
                 "Windows Mobile Hotspot and Wi-Fi Direct Access Point are unavailable on this adapter for the selected band.",
                 bandPreference == HotspotBandPreference.FiveGhzHighSpeed
                     ? DirectBridgeFixAction.SwitchTo24Ghz
@@ -381,13 +413,13 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         // Always inspect the real hosted adapter band so Intel/OEM drivers that silently
         // fall back from 5 GHz to 2.4 GHz report the true hardware band before a peer joins.
         WifiCapabilityProfile hostedCap = WindowsWlanLinkInspector.InspectLocalCapability(IsSixGigahertzSupported());
-        HotspotActiveLinkTelemetry? hostedTel = WindowsWlanLinkInspector.TryInspectHostedHotspotAdapter(ssid, activeBandLabel, hostedCap);
+        HotspotActiveLinkTelemetry? hostedTel = WindowsWlanLinkInspector.TryInspectHostedHotspotAdapter(effectiveSsid, activeBandLabel, hostedCap);
         if (hostedTel != null && !string.Equals(hostedTel.Band, "Auto", StringComparison.OrdinalIgnoreCase))
         {
             activeBandLabel = hostedTel.Band;
         }
 
-        bool bleStarted = _bleAdvertiser.TryStart(ssid);
+        bool bleStarted = _bleAdvertiser.TryStart(effectiveSsid);
 
         var notes = new List<string>(2);
         if (bandPreference == HotspotBandPreference.SmartAuto5GhzPriority &&
@@ -402,8 +434,8 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         string? fallbackReason = notes.Count > 0 ? string.Join(" ", notes) : null;
 
         return new DesktopHotspotHostInfo(
-            Ssid: ssid,
-            Passphrase: passphrase,
+            Ssid: effectiveSsid,
+            Passphrase: effectivePassphrase,
             Security: HotspotInvitationCodec.SecurityWpa2,
             IsExternalSystemHotspot: false,
             LocalIpAddress: ip,
@@ -476,22 +508,253 @@ public sealed class WindowsTetheringHostEngine : IDisposable
             }
             catch { }
 
-            if (restore &&
-                !string.IsNullOrWhiteSpace(origSsid) &&
-                !string.IsNullOrEmpty(origPsk) &&
-                origPsk.Length >= 8)
+            if (restore)
             {
-                try
+                _ = await RestoreAccessPointConfigAsync(mgr, origSsid, origPsk, origBand, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+        }
+    }
+
+    public async Task<bool> RecoverOrphanedHotspotConfigAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsActive || !OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        WindowsHotspotApBackup? backup = _apBackupStore.TryLoad();
+        foreach (ConnectionProfile profile in OrderCandidateProfiles())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            NetworkOperatorTetheringManager mgr;
+            try
+            {
+                if (NetworkOperatorTetheringManager.GetTetheringCapabilityFromConnectionProfile(profile) != TetheringCapability.Enabled)
                 {
-                    NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
-                    cfg.Ssid = origSsid;
-                    cfg.Passphrase = origPsk;
-                    if (origBand.HasValue) cfg.Band = origBand.Value;
-                    await mgr.ConfigureAccessPointAsync(cfg).AsTask().ConfigureAwait(false);
+                    continue;
                 }
+                mgr = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+            }
+            catch
+            {
+                continue;
+            }
+
+            try
+            {
+                if (mgr.TetheringOperationalState == TetheringOperationalState.On)
+                {
+                    return false;
+                }
+
+                NetworkOperatorTetheringAccessPointConfiguration current = mgr.GetCurrentAccessPointConfiguration();
+                bool isStuckOnEphemeral = GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(current.Ssid);
+                if (backup == null && !isStuckOnEphemeral)
+                {
+                    return false;
+                }
+
+                return await RestoreAccessPointConfigAsync(
+                    mgr,
+                    backup?.Ssid,
+                    backup?.Passphrase,
+                    ParseBandOrNull(backup?.BandName),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string BuildFallbackDefaultHotspotSsid(string? machineName)
+    {
+        if (string.IsNullOrWhiteSpace(machineName))
+        {
+            return "Windows";
+        }
+
+        var sb = new StringBuilder(Math.Min(32, machineName.Length));
+        foreach (char ch in machineName.Trim())
+        {
+            if (!char.IsControl(ch))
+            {
+                sb.Append(ch);
+            }
+        }
+
+        string sanitized = sb.ToString().Trim();
+        while (sanitized.Length > 0 && Encoding.UTF8.GetByteCount(sanitized) > 32)
+        {
+            sanitized = sanitized[..^1].TrimEnd();
+        }
+
+        if (string.IsNullOrWhiteSpace(sanitized) || GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(sanitized))
+        {
+            return "Windows";
+        }
+
+        return sanitized;
+    }
+
+    private void CaptureOriginalApConfig(NetworkOperatorTetheringManager mgr)
+    {
+        try
+        {
+            NetworkOperatorTetheringAccessPointConfiguration current = mgr.GetCurrentAccessPointConfiguration();
+            if (!string.IsNullOrWhiteSpace(current.Ssid) &&
+                !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(current.Ssid) &&
+                !string.IsNullOrEmpty(current.Passphrase) &&
+                current.Passphrase.Length >= 8)
+            {
+                _apBackupStore.SaveIfNotPresent(current.Ssid, current.Passphrase, current.Band.ToString());
+                _origSsid = current.Ssid;
+                _origPassphrase = current.Passphrase;
+                _origBand = current.Band;
+                return;
+            }
+        }
+        catch { }
+
+        WindowsHotspotApBackup? saved = _apBackupStore.TryLoad();
+        if (saved != null)
+        {
+            _origSsid = saved.Ssid;
+            _origPassphrase = saved.Passphrase;
+            _origBand = ParseBandOrNull(saved.BandName);
+        }
+    }
+
+    private async Task<bool> RestoreAccessPointConfigAsync(
+        NetworkOperatorTetheringManager mgr,
+        string? origSsid,
+        string? origPsk,
+        TetheringWiFiBand? origBand,
+        CancellationToken cancellationToken)
+    {
+        NetworkOperatorTetheringAccessPointConfiguration current;
+        try
+        {
+            current = mgr.GetCurrentAccessPointConfiguration();
+        }
+        catch
+        {
+            return false;
+        }
+
+        string? targetSsid = null;
+        string? targetPsk = null;
+        TetheringWiFiBand? targetBand = null;
+
+        if (!string.IsNullOrWhiteSpace(origSsid) &&
+            !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(origSsid) &&
+            !string.IsNullOrEmpty(origPsk) &&
+            origPsk.Length >= 8)
+        {
+            targetSsid = origSsid;
+            targetPsk = origPsk;
+            targetBand = origBand;
+        }
+        else if (_apBackupStore.TryLoad() is { } saved)
+        {
+            targetSsid = saved.Ssid;
+            targetPsk = saved.Passphrase;
+            targetBand = ParseBandOrNull(saved.BandName);
+        }
+        else if (GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(current.Ssid))
+        {
+            targetSsid = BuildFallbackDefaultHotspotSsid(Environment.MachineName);
+            targetPsk = !string.IsNullOrEmpty(current.Passphrase) && current.Passphrase.Length >= 8
+                ? current.Passphrase
+                : CreateFallbackPassphrase();
+            targetBand = TetheringWiFiBand.Auto;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetSsid) || string.IsNullOrEmpty(targetPsk) || targetPsk.Length < 8)
+        {
+            if (!GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(current.Ssid))
+            {
+                _apBackupStore.Clear();
+                return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(current.Ssid, targetSsid, StringComparison.Ordinal) &&
+            !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(current.Ssid))
+        {
+            _apBackupStore.Clear();
+            return true;
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
+                cfg.Ssid = targetSsid;
+                cfg.Passphrase = targetPsk;
+                if (targetBand.HasValue && cfg.IsBandSupported(targetBand.Value))
+                {
+                    cfg.Band = targetBand.Value;
+                }
+                else
+                {
+                    cfg.Band = TetheringWiFiBand.Auto;
+                }
+
+                await mgr.ConfigureAccessPointAsync(cfg).AsTask(cancellationToken).ConfigureAwait(false);
+
+                NetworkOperatorTetheringAccessPointConfiguration verify = mgr.GetCurrentAccessPointConfiguration();
+                if (string.Equals(verify.Ssid, targetSsid, StringComparison.Ordinal) &&
+                    !GlideHotspotBridgeCodec.IsEphemeralHotspotSsid(verify.Ssid))
+                {
+                    _apBackupStore.Clear();
+                    return true;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Retry after short settle delay for icssvc.
+            }
+
+            if (attempt < 2)
+            {
+                try { await Task.Delay(250, cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch { }
             }
         }
+
+        return false;
+    }
+
+    private static TetheringWiFiBand? ParseBandOrNull(string? bandName) =>
+        !string.IsNullOrWhiteSpace(bandName) && Enum.TryParse(bandName, ignoreCase: true, out TetheringWiFiBand parsed)
+            ? parsed
+            : null;
+
+    private static string CreateFallbackPassphrase()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        Span<char> chars = stackalloc char[12];
+        for (int i = 0; i < chars.Length; i++)
+        {
+            chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+        }
+        return new string(chars);
     }
 
     public bool IsSixGigahertzSupported()
@@ -628,64 +891,65 @@ public sealed class WindowsTetheringHostEngine : IDisposable
         CancellationToken cancellationToken)
     {
         NetworkOperatorTetheringAccessPointConfiguration cfg = mgr.GetCurrentAccessPointConfiguration();
-        string? prevSsid = cfg.Ssid;
-        string? prevPsk = cfg.Passphrase;
-        TetheringWiFiBand prevBand = cfg.Band;
+        string? prevSsid = _origSsid ?? cfg.Ssid;
+        string? prevPsk = _origPassphrase ?? cfg.Passphrase;
+        TetheringWiFiBand? prevBand = _origBand ?? cfg.Band;
         DirectBridgeFailure? lastFail = null;
+        bool configMutated = false;
+        bool succeeded = false;
 
-        foreach (TetheringWiFiBand band in bandOrder)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            foreach (TetheringWiFiBand band in bandOrder)
             {
-                if (!cfg.IsBandSupported(band)) continue;
-                cfg.Ssid = ssid;
-                cfg.Passphrase = passphrase;
-                cfg.Band = band;
-                await mgr.ConfigureAccessPointAsync(cfg).AsTask(cancellationToken).ConfigureAwait(false);
-
-                NetworkOperatorTetheringOperationResult res = await mgr
-                    .StartTetheringAsync()
-                    .AsTask(cancellationToken)
-                    .ConfigureAwait(false);
-                if (res.Status == TetheringOperationStatus.Success)
+                cancellationToken.ThrowIfCancellationRequested();
+                try
                 {
-                    _restoreOriginalConfig = true;
-                    _origSsid = prevSsid;
-                    _origPassphrase = prevPsk;
-                    _origBand = prevBand;
-                    return (true, FormatBandLabel(band), null);
-                }
+                    if (!cfg.IsBandSupported(band)) continue;
+                    cfg.Ssid = ssid;
+                    cfg.Passphrase = passphrase;
+                    cfg.Band = band;
+                    configMutated = true;
+                    await mgr.ConfigureAccessPointAsync(cfg).AsTask(cancellationToken).ConfigureAwait(false);
 
-                lastFail = MapTetheringOperationResult(res.Status.ToString(), res.AdditionalErrorMessage);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastFail = new DirectBridgeFailure(
-                    DirectBridgeFailureCode.Unknown,
-                    "Could not configure hotspot",
-                    ex.Message,
-                    DirectBridgeFixAction.OpenMobileHotspotSettings,
-                    ex.ToString());
+                    NetworkOperatorTetheringOperationResult res = await mgr
+                        .StartTetheringAsync()
+                        .AsTask(cancellationToken)
+                        .ConfigureAwait(false);
+                    if (res.Status == TetheringOperationStatus.Success)
+                    {
+                        _restoreOriginalConfig = true;
+                        _origSsid = prevSsid;
+                        _origPassphrase = prevPsk;
+                        _origBand = prevBand;
+                        succeeded = true;
+                        return (true, FormatBandLabel(band), null);
+                    }
+
+                    lastFail = MapTetheringOperationResult(res.Status.ToString(), res.AdditionalErrorMessage);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastFail = new DirectBridgeFailure(
+                        DirectBridgeFailureCode.Unknown,
+                        "Could not configure hotspot",
+                        ex.Message,
+                        DirectBridgeFixAction.OpenMobileHotspotSettings,
+                        ex.ToString());
+                }
             }
         }
-
-        if (!string.IsNullOrWhiteSpace(prevSsid) &&
-            !string.IsNullOrEmpty(prevPsk) &&
-            prevPsk.Length >= 8)
+        finally
         {
-            try
+            if (!succeeded && configMutated)
             {
-                cfg.Ssid = prevSsid;
-                cfg.Passphrase = prevPsk;
-                cfg.Band = prevBand;
-                await mgr.ConfigureAccessPointAsync(cfg).AsTask().ConfigureAwait(false);
+                _ = await RestoreAccessPointConfigAsync(mgr, prevSsid, prevPsk, prevBand, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
-            catch { }
         }
 
         return (false, "Auto", lastFail);
@@ -948,7 +1212,10 @@ public sealed class WindowsTetheringHostEngine : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        try { StopAsync().GetAwaiter().GetResult(); } catch { }
+        if (IsActive || _tetherManager != null)
+        {
+            try { _ = Task.Run(StopAsync).Wait(TimeSpan.FromSeconds(4)); } catch { }
+        }
         _bleAdvertiser.Dispose();
     }
 }

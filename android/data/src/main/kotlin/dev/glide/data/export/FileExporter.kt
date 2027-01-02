@@ -172,6 +172,9 @@ class DefaultMediaStoreExportAdapter(
         return try {
             val uri = Uri.parse(uriString)
             val rows = context.contentResolver.update(uri, values, null, null)
+            if (rows > 0) {
+                runCatching { context.contentResolver.notifyChange(uri, null) }
+            }
             rows > 0
         } catch (_: Exception) {
             false

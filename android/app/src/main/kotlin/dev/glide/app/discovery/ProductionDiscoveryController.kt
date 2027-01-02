@@ -95,6 +95,9 @@ class ProductionDiscoveryController private constructor(
     val receiveReadinessState: StateFlow<ReceiveReadinessUiState> =
         _receiveReadinessState.asStateFlow()
 
+    private val _isAdvertisingActive = MutableStateFlow(false)
+    val isAdvertisingActive: StateFlow<Boolean> = _isAdvertisingActive.asStateFlow()
+
     fun startDiscovery(): Boolean {
         stopDiscovery()
         stopAdvertising()
@@ -179,6 +182,7 @@ class ProductionDiscoveryController private constructor(
             activeAdvertisingTransport = activeTransport
         }
         val safeName = localDeviceName.trim().ifEmpty { "Glide Device" }
+        _isAdvertisingActive.value = true
         _receiveReadinessState.value = ReceiveReadinessUiState.Advertising(
             localDeviceName = safeName,
             secondsRemaining = 120
@@ -209,11 +213,22 @@ class ProductionDiscoveryController private constructor(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                _receiveReadinessState.value = ReceiveReadinessUiState.Blocked(
-                    BlockedReason.TransportError(
-                        error.message ?: "Nearby advertising failed"
+                val isCurrent = synchronized(lock) {
+                    if (activeAdvertisingTransport === activeTransport) {
+                        activeAdvertisingTransport = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (isCurrent) {
+                    _isAdvertisingActive.value = false
+                    _receiveReadinessState.value = ReceiveReadinessUiState.Blocked(
+                        BlockedReason.TransportError(
+                            error.message ?: "Nearby advertising failed"
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -240,6 +255,7 @@ class ProductionDiscoveryController private constructor(
         advertisingTimerJob = null
         advertisingJob?.cancel()
         advertisingJob = null
+        _isAdvertisingActive.value = false
 
         val activeTransport = synchronized(lock) {
             activeAdvertisingTransport.also { activeAdvertisingTransport = null }
@@ -273,6 +289,7 @@ class ProductionDiscoveryController private constructor(
     internal fun resetForTesting() {
         stopDiscovery()
         stopAdvertising()
+        _isAdvertisingActive.value = false
         _discoveryState.value = DiscoveryUiState.Blocked(
             BlockedReason.TransportError("Nearby discovery has not started")
         )

@@ -193,6 +193,82 @@ class HotspotAndPairDeviceBehaviorTest {
                 allowUnpairedPresence = true
             )
         )
+        assertFalse(LanPairOnlyState.Success("OPPO Reno7 5G").isActivePairingSession)
+        assertFalse(LanPairOnlyState.Failed("Timed out").isActivePairingSession)
+        assertTrue(
+            shouldAutoStartTrustedLanReceiver(
+                hasTrustedPeers = true,
+                lanReceiverState = LanReceiverRuntimeState.Idle,
+                isSessionActive = false,
+                pairingState = PairingUiState.Idle,
+                isPairOnlyActive = LanPairOnlyState.Success("OPPO Reno7 5G").isActivePairingSession
+            )
+        )
+        assertTrue(
+            shouldAutoStartTrustedLanReceiver(
+                hasTrustedPeers = true,
+                lanReceiverState = LanReceiverRuntimeState.Idle,
+                isSessionActive = false,
+                pairingState = PairingUiState.Idle,
+                isPairOnlyActive = LanPairOnlyState.Failed("Timed out").isActivePairingSession
+            )
+        )
+    }
+
+    @Test
+    fun deduplicatePairReadyCandidates_collapsesRotatedPortsAndExcludesSelf() {
+        val now = 100_000L
+        val rotated = listOf(
+            dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate(
+                displayName = "OPPO Reno7 5G",
+                address = "192.168.0.125",
+                port = 44407,
+                presenceId = "11111111111111111111111111111111",
+                observedAtMs = now - 5_000L,
+                networkGeneration = 1L,
+                isPairReady = true,
+                deviceType = "phone"
+            ),
+            dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate(
+                displayName = "OPPO Reno7 5G",
+                address = "192.168.0.125",
+                port = 46593,
+                presenceId = "22222222222222222222222222222222",
+                observedAtMs = now - 2_000L,
+                networkGeneration = 1L,
+                isPairReady = true,
+                deviceType = "phone"
+            ),
+            dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate(
+                displayName = "OPPO Reno7 5G",
+                address = "192.168.0.125",
+                port = 35469,
+                presenceId = "33333333333333333333333333333333",
+                observedAtMs = now - 500L,
+                networkGeneration = 1L,
+                isPairReady = true,
+                deviceType = "phone"
+            ),
+            dev.glide.transport.lan.discovery.NsdDiscoveryAdapter.TrustedReconnectCandidate(
+                displayName = "Self Phone",
+                address = "192.168.0.207",
+                port = 39647,
+                presenceId = "44444444444444444444444444444444",
+                observedAtMs = now - 100L,
+                networkGeneration = 1L,
+                isPairReady = true,
+                deviceType = "phone"
+            )
+        )
+        val result = ProductionLanController.deduplicatePairReadyCandidates(
+            candidates = rotated,
+            localAddresses = setOf("192.168.0.207"),
+            localPorts = setOf(39647),
+            nowMs = now
+        )
+        assertEquals(1, result.size)
+        assertEquals(35469, result.single().port)
+        assertEquals("OPPO Reno7 5G", result.single().displayName)
     }
 
     @Test
@@ -260,6 +336,139 @@ class HotspotAndPairDeviceBehaviorTest {
             assertTrue(runtime.pairingState.value is PairingUiState.Failed)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun startSenderHotspotHost_configuresTrustedReceiveForEnrolledPeer() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val peerIdentity = InMemoryIdentityStore()
+        val hostIdentity = InMemoryIdentityStore()
+        val peerPubHex = peerIdentity.getOrCreatePublicKeyDer().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        val peerFpHex = peerIdentity.getFingerprint()
+        val trustedPeer = dev.glide.core.domain.TrustedPeerRecord(
+            peerFingerprintHex = peerFpHex,
+            publicKeyDerHex = peerPubHex,
+            displayName = "Paired Laptop",
+            pairedAtMs = 1_000L,
+            lastSeenAtMs = 1_000L
+        )
+        val hostTrust = PersistentTrustManager(
+            hostIdentity,
+            object : TrustedPeerStore {
+                private val flow = MutableStateFlow(listOf(trustedPeer))
+                override fun observeAll(): Flow<List<dev.glide.core.domain.TrustedPeerRecord>> = flow
+                override suspend fun getAll() = flow.value
+                override suspend fun getByFingerprint(fingerprintHex: String) =
+                    flow.value.firstOrNull { it.peerFingerprintHex.equals(fingerprintHex, ignoreCase = true) }
+                override suspend fun upsert(peer: dev.glide.core.domain.TrustedPeerRecord) {}
+                override suspend fun updateLastSeen(fingerprintHex: String, lastSeenAtMs: Long) {}
+                override suspend fun revoke(fingerprintHex: String) {}
+                override suspend fun revokeAll() {}
+                override suspend fun count() = 1
+            }
+        ).apply { initialize() }
+
+        val netScope = LanNetworkScope(null, null).apply {
+            updateNetworkStateForTesting(
+                LanNetworkState.Available(
+                    network = null,
+                    localAddresses = listOf(InetAddress.getByName("127.0.0.1")),
+                    subnets = listOf(SubnetPrefix(InetAddress.getByName("127.0.0.0"), 8)),
+                    generation = 1L
+                )
+            )
+        }
+        val controller = ProductionLanController.forTesting(networkScopeFactory = { netScope })
+        controller.configureTrustedReceive(hostTrust)
+
+        val connectedPeer = kotlinx.coroutines.CompletableDeferred<dev.glide.core.domain.PeerDevice>()
+        try {
+            assertTrue(
+                controller.startSenderHotspotHost(
+                    ownerScope = scope,
+                    localDeviceName = "Sender Phone",
+                    hostCreator = { null },
+                    onConnected = { _, peer -> connectedPeer.complete(peer) }
+                )
+            )
+            val ready = withTimeout(5_000L) {
+                controller.senderHostState.first { it is LanSenderHostState.Ready }
+            } as LanSenderHostState.Ready
+            val endpoint = ready.invitation.endpoints.first()
+
+            val clientTransport = LanTransferTransport(
+                networkScope = netScope,
+                allowLoopbackForTesting = true,
+                coroutineScope = scope
+            )
+            val clientPeerId = PeerId("trusted-host-test")
+            clientTransport.registerPendingTrustedPeer(
+                clientPeerId,
+                LanTransferTransport.PendingTrustedPeer(
+                    expectedFingerprintHex = hostIdentity.getFingerprint(),
+                    expectedPublicKeyDerHex = hostIdentity.getOrCreatePublicKeyDer().joinToString("") { "%02x".format(it.toInt() and 0xFF) },
+                    displayName = "Sender Phone",
+                    endpoints = listOf(endpoint),
+                    localIdentityPublicKeyDer = peerIdentity.getOrCreatePublicKeyDer()
+                )
+            )
+            try {
+                clientTransport.initiateConnection(clientPeerId, "Paired Laptop")
+                val accepted = withTimeout(5_000L) { connectedPeer.await() }
+                assertEquals("Paired Laptop", accepted.displayName)
+            } finally {
+                clientTransport.close()
+            }
+        } finally {
+            controller.stopAll()
+            scope.cancel()
+            netScope.close()
+        }
+    }
+
+    @Test
+    fun stopAllWithPreserveFlags_keepsPairSuccessAndHostedHotspot_andStopHostedClosesIt(): Unit = runBlocking {
+        val controller = ProductionLanController.forTesting(
+            networkScopeFactory = {
+                LanNetworkScope(null, null).apply {
+                    updateNetworkStateForTesting(
+                        LanNetworkState.Available(
+                            network = null,
+                            localAddresses = listOf(InetAddress.getByName("127.0.0.1")),
+                            subnets = listOf(SubnetPrefix(InetAddress.getByName("127.0.0.0"), 8)),
+                            generation = 1L
+                        )
+                    )
+                }
+            }
+        )
+        var closedCount = 0
+        try {
+            dev.glide.transport.lan.network.AndroidHotspotConnections.setActiveHostForTesting(
+                ssid = "AndroidShare_TEST",
+                passphrase = "TestPassword12",
+                addresses = setOf("127.0.0.1"),
+                security = "WPA2",
+                isExternalSystemHotspot = false
+            ) {
+                closedCount++
+            }
+            assertEquals("AndroidShare_TEST", dev.glide.transport.lan.network.AndroidHotspotConnections.activeHostedSsid.value)
+
+            controller.setPairOnlyStateForTesting(LanPairOnlyState.Success("LAPTOP-H99OPQFQ"))
+            controller.stopAll(preservePairSuccess = true, preserveHotspotHost = true)
+
+            assertTrue(controller.pairOnlyState.value is LanPairOnlyState.Success)
+            assertEquals("AndroidShare_TEST", dev.glide.transport.lan.network.AndroidHotspotConnections.activeHostedSsid.value)
+            assertEquals(0, closedCount)
+
+            controller.stopHostedHotspotShare()
+            assertEquals(null, dev.glide.transport.lan.network.AndroidHotspotConnections.activeHostedSsid.value)
+            assertEquals(1, closedCount)
+        } finally {
+            dev.glide.transport.lan.network.AndroidHotspotConnections.closeActiveHost()
+            controller.stopAll()
         }
     }
 }

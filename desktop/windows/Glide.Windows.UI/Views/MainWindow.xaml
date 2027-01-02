@@ -235,21 +235,6 @@
                                 </ItemsControl>
                                 <TextBlock Text="{Binding SelectedSendMethodText}" Visibility="{Binding HasSelectedSendMethodText, Converter={StaticResource BoolToVis}}" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,14,0,0" AutomationProperties.LiveSetting="Polite" />
                                 <Button x:Name="SendChosenDeviceButton" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding SendActionText}" Command="{Binding SendFilesCommand}" Visibility="{Binding IsSendActionVisible, Converter={StaticResource BoolToVis}}" HorizontalAlignment="Right" Margin="0,14,0,0" AutomationProperties.Name="Send selected files to chosen device" />
-                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,12,0,0">
-                                    <Border.Style>
-                                        <Style TargetType="Border">
-                                            <Setter Property="Visibility" Value="Visible" />
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsOfflineHotspotActive}" Value="True"><Setter Property="Visibility" Value="Collapsed" /></DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Border.Style>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="Want a direct high-speed link without a router or cable?" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
-                                        <Button x:Name="SendDirectBridgeShortcutButton" Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Hotspot Share" Command="{Binding OpenDirectBridgeCommand}" MinHeight="34" Padding="12,6" VerticalAlignment="Center" AutomationProperties.Name="Open Hotspot Share" />
-                                    </Grid>
-                                </Border>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -429,7 +414,7 @@
                                 </Border>
 
                                 <WrapPanel Visibility="{Binding IsDirectBridgeIdleActionsVisible, Converter={StaticResource BoolToVis}}">
-                                    <Button x:Name="FindHotspotsButton" Style="{StaticResource PrimaryButtonStyle}" Content="Join Hotspot Share (Phone or PC)" Command="{Binding ScanHotspotsCommand}" Margin="0,0,8,8" AutomationProperties.Name="Join Hotspot Share on a nearby phone or PC" />
+                                    <Button x:Name="FindHotspotsButton" Style="{StaticResource PrimaryButtonStyle}" Content="Auto-connect Glide Hotspot" Command="{Binding JoinHotspotAutoFinderCommand}" Margin="0,0,8,8" AutomationProperties.Name="Auto-connect to a nearby Glide Hotspot Share device" />
                                     <Button x:Name="TogglePcHotspotButton" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding DirectBridgeHostButtonText}" Command="{Binding ToggleDirectBridgeHostCommand}" Margin="0,0,8,8" AutomationProperties.Name="Start or stop Hotspot Share on this PC" />
                                 </WrapPanel>
 
@@ -481,6 +466,20 @@
                                     </StackPanel>
                                 </Border>
 
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,10,0,0" Visibility="{Binding SuperGlide.IsOwnPairVerifying, Converter={StaticResource BoolToVis}}">
+                                    <WrapPanel>
+                                        <TextBlock Text="{Binding SuperGlide.OwnPairVerifyingMessage}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" Margin="0,0,12,0" TextWrapping="Wrap" />
+                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding SuperGlide.CancelOwnSuperGlideCodeCommand}" />
+                                    </WrapPanel>
+                                </Border>
+
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,10,0,0" Visibility="{Binding SuperGlide.IsOwnPairResultVisible, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding SuperGlide.OwnPairResultMessage}" FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap" />
+                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Dismiss" Command="{Binding SuperGlide.DismissOwnPairingResultCommand}" HorizontalAlignment="Left" Margin="0,8,0,0" />
+                                    </StackPanel>
+                                </Border>
+
                                 <!-- Devices on Hotspot Share with inline continuous 6-digit code box immediately left of [Pair] -->
                                 <StackPanel Visibility="{Binding HasConnectedOrHostedHotspot, Converter={StaticResource BoolToVis}}" Margin="0,14,0,0">
                                     <Grid Margin="0,0,0,6">
@@ -516,46 +515,115 @@
                                     </ItemsControl>
                                 </StackPanel>
 
-                                <StackPanel Visibility="{Binding ShowManualHotspotFallback, Converter={StaticResource BoolToVis}}" Margin="0,14,0,0">
-                                    <WrapPanel Margin="0,0,0,8">
-                                        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Rescan links" Command="{Binding ScanHotspotsCommand}" Margin="0,0,12,4" />
-                                        <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,4" />
-                                    </WrapPanel>
-                                    <TextBlock Text="{Binding HotspotDiscoveryStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite" />
+                                <!-- Shared manual Wi-Fi password fallback prompt (Column 1 fallback + Column 2 user hotspots) -->
+                                <Border Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Visibility="{Binding IsHotspotPassphrasePromptVisible, Converter={StaticResource BoolToVis}}" Margin="0,12,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='Enter password for {0}'}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                        <TextBlock Text="{Binding ManualPasswordPromptSubtitle}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" />
+                                        <TextBox x:Name="HotspotPassphraseInput" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding HotspotJoinPassphrase, UpdateSourceTrigger=PropertyChanged}" Height="38" Margin="0,0,0,8" AutomationProperties.Name="Hotspot Share Wi-Fi password" />
+                                        <WrapPanel>
+                                            <Button Style="{StaticResource PrimaryButtonStyle}" Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}" Margin="0,0,8,0" />
+                                            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding CancelJoinHotspotCommand}" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
 
-                                    <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10" Visibility="{Binding IsHotspotPassphrasePromptVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                                <!-- Two-column discovery: App-originated Glide Hotspots (left) vs. User-initiated Hotspots & Wi-Fi (right) -->
+                                <Grid x:Name="HotspotDiscoveryColumnsGrid" Margin="0,14,0,0">
+                                    <Grid.Style>
+                                        <Style TargetType="Grid">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsOfflineHotspotActive}" Value="True">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Grid.Style>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Column 1: App-originated Glide Hotspots -->
+                                    <Border x:Name="GlideHotspotsColumn" Grid.Row="0" Grid.Column="0" Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
                                         <StackPanel>
-                                            <TextBlock Text="{Binding SelectedHotspotForJoin.DisplayName, StringFormat='Enter password for {0}'}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,6" />
-                                            <TextBox x:Name="HotspotPassphraseInput" Style="{StaticResource ModernTextBoxStyle}" Text="{Binding HotspotJoinPassphrase, UpdateSourceTrigger=PropertyChanged}" Height="38" Margin="0,0,0,8" AutomationProperties.Name="Hotspot Share Wi-Fi password" />
-                                            <WrapPanel>
-                                                <Button Style="{StaticResource PrimaryButtonStyle}" Content="Connect" Command="{Binding ConfirmJoinHotspotCommand}" Margin="0,0,8,0" />
-                                                <Button Style="{StaticResource SecondaryButtonStyle}" Content="Cancel" Command="{Binding CancelJoinHotspotCommand}" />
-                                            </WrapPanel>
+                                            <Grid Margin="0,0,0,4" MinHeight="32">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Glide Hotspots" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" />
+                                                <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="Auto-connect" Command="{Binding JoinHotspotAutoFinderCommand}" MinHeight="32" Padding="12,5" AutomationProperties.Name="Auto-connect to Glide hotspot" Visibility="{Binding SuperGlide.HasNoGlideHotspots, Converter={StaticResource BoolToVis}}" />
+                                            </Grid>
+                                            <TextBlock Text="Created by Glide on a nearby phone or PC — connects automatically without a password." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                            <TextBlock Text="No Glide hotspots detected yet. Start Hotspot Share on the other device, then click Auto-connect." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Visibility="{Binding SuperGlide.HasNoGlideHotspots, Converter={StaticResource BoolToVis}}" />
+                                            <ItemsControl ItemsSource="{Binding SuperGlide.GlideHotspots}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                                    <WrapPanel>
+                                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                                                                        <TextBlock Text="{Binding BadgeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                                    </WrapPanel>
+                                                                    <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                                    <TextBlock Text="{Binding SuitabilityBadge}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding SuitabilityGuidance}" Visibility="{Binding HasSuitabilityBadge, Converter={StaticResource BoolToVis}}" />
+                                                                </StackPanel>
+                                                                <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.QuickConnectGlideHotspotCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" MinHeight="34" Padding="12,5" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
                                         </StackPanel>
                                     </Border>
 
-                                    <ItemsControl ItemsSource="{Binding SuperGlide.VisibleNetworks}" Visibility="{Binding HasVisibleHotspots, Converter={StaticResource BoolToVis}}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
-                                                    <Grid>
-                                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                                            <WrapPanel>
-                                                                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
-                                                                <TextBlock Text="{Binding BadgeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                                                <TextBlock Text="{Binding StatusTag}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center" Visibility="{Binding HasStatusTag, Converter={StaticResource BoolToVis}}" />
-                                                            </WrapPanel>
-                                                            <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
-                                                            <TextBlock Text="{Binding SuitabilityBadge}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding SuitabilityGuidance}" Visibility="{Binding HasSuitabilityBadge, Converter={StaticResource BoolToVis}}" />
-                                                        </StackPanel>
-                                                        <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.SelectHotspotToJoinCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" VerticalAlignment="Center" />
-                                                    </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </StackPanel>
+                                    <!-- Column 2: User-initiated Hotspots & Wi-Fi -->
+                                    <Border x:Name="UserHotspotsColumn" Grid.Row="0" Grid.Column="2" Background="{DynamicResource SurfaceRaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="User Hotspots &amp; Wi-Fi" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" />
+                                                <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Rescan" Command="{Binding ScanHotspotsCommand}" MinHeight="32" Padding="12,5" AutomationProperties.Name="Rescan user hotspots and Wi-Fi networks" />
+                                            </Grid>
+                                            <TextBlock Text="Hotspots turned on manually in phone settings and other Wi-Fi networks." Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,6" />
+                                            <CheckBox Content="Show all Wi-Fi networks" IsChecked="{Binding ShowAllWifiHotspots}" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,6" />
+                                            <TextBlock Text="{Binding UserHotspotsStatusText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,6" AutomationProperties.LiveSetting="Polite" />
+                                            <ItemsControl ItemsSource="{Binding SuperGlide.VisibleNetworks}" Visibility="{Binding HasVisibleHotspots, Converter={StaticResource BoolToVis}}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="0,8">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                                    <WrapPanel>
+                                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                                                                        <TextBlock Text="{Binding BadgeText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                                        <TextBlock Text="{Binding StatusTag}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center" Visibility="{Binding HasStatusTag, Converter={StaticResource BoolToVis}}" />
+                                                                    </WrapPanel>
+                                                                    <TextBlock Text="{Binding DetailsText}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                                    <TextBlock Text="{Binding SuitabilityBadge}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding SuitabilityGuidance}" Visibility="{Binding HasSuitabilityBadge, Converter={StaticResource BoolToVis}}" />
+                                                                </StackPanel>
+                                                                <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="{Binding ActionText}" Command="{Binding DataContext.SelectHotspotToJoinCommand, RelativeSource={RelativeSource AncestorType=Window}}" CommandParameter="{Binding}" MinHeight="34" Padding="12,5" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
 
                                 <Expander Header="Hotspot Share options" Margin="0,12,0,0">
                                     <StackPanel Margin="0,10,0,0">

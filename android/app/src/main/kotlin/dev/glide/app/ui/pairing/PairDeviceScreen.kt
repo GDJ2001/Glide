@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -68,9 +69,11 @@ import dev.glide.app.lan.LanPairOnlyState
 import dev.glide.app.lan.PairReadyLanPeer
 import dev.glide.app.qr.QrEncoder
 import dev.glide.app.ui.components.GlideCompactTopBar
+import dev.glide.core.pairing.GlideHotspotBridgeCodec
 import dev.glide.designsystem.AdaptiveLayoutTokens
 import dev.glide.designsystem.PrimaryButtonShape
 import dev.glide.designsystem.glideHoverHand
+import dev.glide.transport.lan.discovery.DiscoveredHotspotHost
 import dev.glide.transport.lan.network.AndroidActiveWifiSnapshot
 import dev.glide.transport.lan.network.DiscoveredPcHotspot
 
@@ -103,11 +106,17 @@ fun PairDeviceScreen(
     onRequestLocalNetworkPermission: () -> Unit = {},
     pcHotspots: List<DiscoveredPcHotspot> = emptyList(),
     activePcBridgeSsid: String? = null,
+    activeHostedHotspotSsid: String? = null,
     pcBridgeStatus: String? = null,
     isJoiningPcHotspot: Boolean = false,
     onScanPcHotspots: () -> Unit = {},
     onJoinPcHotspot: (String) -> Unit = {},
     onDisconnectPcHotspot: () -> Unit = {},
+    onStopHostedHotspot: () -> Unit = {},
+    nearbyBleHotspots: List<DiscoveredHotspotHost> = emptyList(),
+    isConnectingBleHotspot: Boolean = false,
+    bleHotspotNotice: String? = null,
+    onSelectBleHotspot: ((DiscoveredHotspotHost) -> Unit)? = null,
     isPersonalHotspotActive: Boolean = false,
     wifiSnapshot: AndroidActiveWifiSnapshot? = null,
     onOpenWifiSettings: () -> Unit = {}
@@ -161,16 +170,32 @@ fun PairDeviceScreen(
                 SegmentedButton(
                     selected = selectedMode == MODE_ROUTER_LAN,
                     onClick = { selectedMode = MODE_ROUTER_LAN },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    icon = {},
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
-                    Text("Wi-Fi & Ethernet", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = "Wi-Fi & Ethernet",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
                 SegmentedButton(
                     selected = selectedMode == MODE_SUPER_GLIDE,
                     onClick = { selectedMode = MODE_SUPER_GLIDE },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    icon = {},
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
-                    Text("Hotspot Share", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = "Hotspot Share",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
             }
 
@@ -200,6 +225,7 @@ fun PairDeviceScreen(
                     pairReadyPeers = pairReadyPeers,
                     pcHotspots = pcHotspots,
                     activePcBridgeSsid = activePcBridgeSsid,
+                    activeHostedHotspotSsid = activeHostedHotspotSsid,
                     pcBridgeStatus = pcBridgeStatus,
                     isJoiningPcHotspot = isJoiningPcHotspot,
                     isPersonalHotspotActive = isPersonalHotspotActive,
@@ -207,6 +233,11 @@ fun PairDeviceScreen(
                     onScanPcHotspots = onScanPcHotspots,
                     onJoinPcHotspot = onJoinPcHotspot,
                     onDisconnectPcHotspot = onDisconnectPcHotspot,
+                    onStopHostedHotspot = onStopHostedHotspot,
+                    nearbyBleHotspots = nearbyBleHotspots,
+                    isConnectingBleHotspot = isConnectingBleHotspot,
+                    bleHotspotNotice = bleHotspotNotice,
+                    onSelectBleHotspot = onSelectBleHotspot,
                     onStartHostCode = { onStartReadyWindow(true) },
                     onStartExistingLinkCode = { onStartReadyWindow(false) },
                     onStopReadyWindow = onStopReadyWindow,
@@ -369,6 +400,7 @@ private fun SuperGlideSection(
     pairReadyPeers: List<PairReadyLanPeer>,
     pcHotspots: List<DiscoveredPcHotspot>,
     activePcBridgeSsid: String?,
+    activeHostedHotspotSsid: String? = null,
     pcBridgeStatus: String?,
     isJoiningPcHotspot: Boolean,
     isPersonalHotspotActive: Boolean,
@@ -376,6 +408,11 @@ private fun SuperGlideSection(
     onScanPcHotspots: () -> Unit,
     onJoinPcHotspot: (String) -> Unit,
     onDisconnectPcHotspot: () -> Unit,
+    onStopHostedHotspot: () -> Unit = {},
+    nearbyBleHotspots: List<DiscoveredHotspotHost>,
+    isConnectingBleHotspot: Boolean,
+    bleHotspotNotice: String?,
+    onSelectBleHotspot: ((DiscoveredHotspotHost) -> Unit)?,
     onStartHostCode: () -> Unit,
     onStartExistingLinkCode: () -> Unit,
     onStopReadyWindow: () -> Unit,
@@ -430,7 +467,7 @@ private fun SuperGlideSection(
             }
         }
 
-        if (isPersonalHotspotActive && pairOnlyState is LanPairOnlyState.Idle) {
+        if (isPersonalHotspotActive && pairOnlyState is LanPairOnlyState.Idle && activeHostedHotspotSsid.isNullOrBlank()) {
             Card(
                 shape = MaterialTheme.shapes.medium,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
@@ -455,6 +492,36 @@ private fun SuperGlideSection(
                         shape = PrimaryButtonShape,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) { Text("Show my 6-digit code") }
+                }
+            }
+        }
+
+        if (!activeHostedHotspotSsid.isNullOrBlank() && pairOnlyState !is LanPairOnlyState.TargetReady) {
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Hotspot Share active on this phone",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "Ready for transfers on $activeHostedHotspotSsid",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    OutlinedButton(onClick = onStopHostedHotspot) {
+                        Text("Stop")
+                    }
                 }
             }
         }
@@ -527,15 +594,67 @@ private fun SuperGlideSection(
             }
         }
 
-        val otherPcHotspots = pcHotspots.filterNot {
-            !activePcBridgeSsid.isNullOrBlank() && it.ssid.equals(activePcBridgeSsid, ignoreCase = true)
+        val bleSlugs = remember(nearbyBleHotspots) {
+            nearbyBleHotspots.map { GlideHotspotBridgeCodec.sanitizeHostSlug(it.senderName, fallback = "Phone").lowercase() }.toSet()
         }
-        if (otherPcHotspots.isNotEmpty()) {
+        val otherPcHotspots = pcHotspots.filterNot { pc ->
+            (!activePcBridgeSsid.isNullOrBlank() && pc.ssid.equals(activePcBridgeSsid, ignoreCase = true)) ||
+                bleSlugs.any { slug ->
+                    val pcSlug = pc.hostDisplayName.lowercase()
+                    slug == pcSlug || (slug.length >= 4 && pcSlug.startsWith(slug)) || (pcSlug.length >= 4 && slug.startsWith(pcSlug))
+                }
+        }
+        val hasNearbyHotspotDevices = (nearbyBleHotspots.isNotEmpty() && onSelectBleHotspot != null) || otherPcHotspots.isNotEmpty()
+        if (hasNearbyHotspotDevices) {
             Text(
-                text = "Nearby Hotspot Share PCs",
+                text = "Nearby Hotspot Share devices",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
+            nearbyBleHotspots.forEach { ble ->
+                if (onSelectBleHotspot != null) {
+                    Card(
+                        shape = MaterialTheme.shapes.medium,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ble.senderName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Hotspot Share · Instant fast connect · No password",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onSelectBleHotspot(ble) },
+                                enabled = !isConnectingBleHotspot && !isJoiningPcHotspot,
+                                shape = PrimaryButtonShape
+                            ) {
+                                if (isConnectingBleHotspot) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Text("Fast connect")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             otherPcHotspots.forEach { pc ->
                 Card(
                     shape = MaterialTheme.shapes.medium,
@@ -556,7 +675,7 @@ private fun SuperGlideSection(
                             )
                             Text(
                                 text = listOfNotNull(
-                                    "Hotspot Share · Auto-connect",
+                                    "Hotspot Share · Fast connect",
                                     pc.bandLabel.takeIf { it.isNotBlank() && !it.equals("Hotspot Share", ignoreCase = true) },
                                     "${pc.signalPercent}%"
                                 ).joinToString(" · "),
@@ -567,14 +686,22 @@ private fun SuperGlideSection(
                         Spacer(Modifier.width(8.dp))
                         Button(
                             onClick = { onJoinPcHotspot(pc.ssid) },
-                            enabled = !isJoiningPcHotspot,
+                            enabled = !isJoiningPcHotspot && !isConnectingBleHotspot,
                             shape = PrimaryButtonShape
                         ) {
-                            Text(if (isJoiningPcHotspot) "Joining…" else "Connect")
+                            Text(if (isJoiningPcHotspot) "Joining…" else "Fast connect")
                         }
                     }
                 }
             }
+        }
+
+        bleHotspotNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
         }
 
         if (activePcBridgeSsid.isNullOrBlank()) {
@@ -589,13 +716,13 @@ private fun SuperGlideSection(
 
         OutlinedButton(
             onClick = onScanPcHotspots,
-            enabled = !isJoiningPcHotspot,
+            enabled = !isJoiningPcHotspot && !isConnectingBleHotspot,
             shape = PrimaryButtonShape,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
         ) {
             Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.size(8.dp))
-            Text("Check for Hotspot Share")
+            Text("Find & fast-connect Hotspot Share")
         }
 
         OutlinedButton(
@@ -740,27 +867,44 @@ private fun OwnCodeCard(
                 }
             }
             if (!pairOnlyState.hotspotSsid.isNullOrBlank() && !pairOnlyState.hotspotPassphrase.isNullOrBlank()) {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                var showManualWifiPassword by rememberSaveable(pairOnlyState.hotspotSsid) {
+                    mutableStateOf(false)
+                }
+                Text(
+                    text = "Fast connect ready — join from your other device's Hotspot Share screen (no password needed).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    textAlign = TextAlign.Center
+                )
+                TextButton(onClick = { showManualWifiPassword = !showManualWifiPassword }) {
+                    Text(
+                        if (showManualWifiPassword) "Hide Wi-Fi password"
+                        else "Need Wi-Fi password? Show manual details"
+                    )
+                }
+                if (showManualWifiPassword) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = if (isSuperGlide) "Hotspot Share active" else "Direct link active",
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                        Text(
-                            text = "Network: ${pairOnlyState.hotspotSsid}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                        )
-                        Text(
-                            text = "Password: ${pairOnlyState.hotspotPassphrase}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                        )
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (isSuperGlide) "Hotspot Share manual Wi-Fi details" else "Direct link details",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                text = "Network: ${pairOnlyState.hotspotSsid}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                            )
+                            Text(
+                                text = "Password: ${pairOnlyState.hotspotPassphrase}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                            )
+                        }
                     }
                 }
             }

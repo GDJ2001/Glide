@@ -232,7 +232,7 @@ object ShareIngressHandler {
         }
     }
 
-    private fun computeIntentFingerprint(intent: Intent): String? {
+    internal fun computeIntentFingerprint(intent: Intent): String? {
         val action = intent.action ?: return null
         val data = intent.dataString ?: ""
         val type = intent.type ?: ""

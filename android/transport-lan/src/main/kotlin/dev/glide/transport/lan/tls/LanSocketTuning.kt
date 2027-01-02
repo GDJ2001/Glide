@@ -18,6 +18,7 @@ internal object LanSocketTuning {
 
     fun applyHighThroughputOptions(socket: Socket) {
         runCatching { socket.tcpNoDelay = true }
+        runCatching { socket.keepAlive = true }
         runCatching { socket.sendBufferSize = HIGH_THROUGHPUT_SOCKET_BUFFER_BYTES }
         runCatching { socket.receiveBufferSize = HIGH_THROUGHPUT_SOCKET_BUFFER_BYTES }
     }

@@ -43,10 +43,10 @@ public sealed class HotspotPeerRowViewModel : ViewModelBase
             ? "Ready to pair"
             : "Available on Hotspot Share";
 
-    public string SubtitleText => Peer.IsPairReady
-        ? $"{EndpointText} · Ready to pair"
-        : IsTrustedPeer
-            ? $"{EndpointText} · Paired · Ready"
+    public string SubtitleText => IsTrustedPeer
+        ? $"{EndpointText} · Paired · Ready"
+        : Peer.IsPairReady
+            ? $"{EndpointText} · Ready to pair"
             : $"{EndpointText} · Available on Hotspot Share";
 
     public string ActionText => IsTrustedPeer ? "Send files" : "Pair";

@@ -287,4 +287,40 @@ class ProductionDiscoveryControllerTest {
         assertEquals(1, transport.advertisingStarts)
         assertTrue(receiveViewModel.uiState.value is ReceiveReadinessUiState.Advertising)
     }
+
+    @Test
+    fun advertisingActive_tracksStartIncomingStopAndTimeoutWithoutClobberingTimedOutState() = runTest(dispatcher) {
+        val transport = FakeNearbyTransport()
+        val controller = ProductionDiscoveryController.forTesting(
+            runtimeScope = backgroundScope,
+            transportFactory = { transport }
+        )
+
+        assertFalse(controller.isAdvertisingActive.value)
+
+        assertTrue(controller.startAdvertising("Glide Receiver"))
+        testScheduler.runCurrent()
+        assertTrue(controller.isAdvertisingActive.value)
+
+        transport.advertisingEvents.emit(
+            AdvertisingEvent.ConnectionInitiated(PeerDevice(PeerId("sender-1"), "OPPO Reno7 5G"), "123456")
+        )
+        testScheduler.runCurrent()
+        assertTrue(controller.receiveReadinessState.value is ReceiveReadinessUiState.IncomingConnection)
+        assertTrue(controller.isAdvertisingActive.value)
+
+        controller.stopAdvertising()
+        assertFalse(controller.isAdvertisingActive.value)
+        assertTrue(controller.receiveReadinessState.value is ReceiveReadinessUiState.IncomingConnection)
+
+        assertTrue(controller.startAdvertising("Glide Receiver"))
+        testScheduler.runCurrent()
+        assertTrue(controller.isAdvertisingActive.value)
+
+        advanceTimeBy(120_000L)
+        testScheduler.runCurrent()
+
+        assertTrue(controller.receiveReadinessState.value is ReceiveReadinessUiState.TimedOut)
+        assertFalse(controller.isAdvertisingActive.value)
+    }
 }

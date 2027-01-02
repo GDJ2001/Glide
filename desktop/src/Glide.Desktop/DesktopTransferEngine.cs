@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Glide.Core.Codec;
+using Glide.Core.Discovery;
 using Glide.Core.Models;
 using Glide.Core.Pack;
 using Glide.Core.Pairing;
@@ -13,6 +14,7 @@ using Glide.Core.Transport.Lan;
 using Glide.Desktop.Diagnostics;
 using Glide.Desktop.Services;
 using Glide.Transport.Framing;
+using Glide.Transport.Pairing;
 using Glide.Transport.Sockets;
 
 namespace Glide.Desktop;
@@ -308,7 +310,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
         try
         {
             LanInvitation invitation = request.Invitation;
-            if (invitation.IsExpired())
+            if (invitation.IsExpired(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - Profile2PairingEngine.ClientClockSkewGraceSeconds))
             {
                 return DesktopTransferResult.Failed(
                     "Pairing invitation has expired. Request a new pairing code.");
@@ -320,7 +322,11 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             var timingContext = new DesktopAttemptTimingContext { PairingMode = "qr-v1" };
             long connectStart = Stopwatch.GetTimestamp();
 
-            foreach (LanEndpoint endpoint in LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints))
+            IReadOnlyList<LanEndpoint> orderedEndpoints = Profile2PairingEngine.BuildPreferredEndpoints(
+                LanEndpointOrderer.OrderForLocalSubnets(invitation.Endpoints),
+                request.PreferredGatewayAddress);
+
+            foreach (LanEndpoint endpoint in orderedEndpoints)
             {
                 string host = endpoint.Address;
                 int port = endpoint.Port;
@@ -545,8 +551,54 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             }
         }
 
-        IReadOnlyList<TrustedEndpointCandidate> candidates =
+        IReadOnlyList<TrustedEndpointCandidate> rawCandidates =
             TrustedEndpointResolver.BuildSendCandidates(request, enrolledPeer);
+        IReadOnlyList<DesktopTrustedPeer> otherEnrolledPeers = request.TrustManager.GetTrustedPeers()
+            .Where(p =>
+                !string.Equals(p.FingerprintHex, enrolledPeer.FingerprintHex, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(p.DisplayName, enrolledPeer.DisplayName, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(
+                    FriendlyPeerNameFormatter.FormatDisplayName(p.DisplayName),
+                    FriendlyPeerNameFormatter.FormatDisplayName(enrolledPeer.DisplayName),
+                    StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        var otherEnrolledNames = new HashSet<string>(
+            otherEnrolledPeers
+                .Where(static p => !string.IsNullOrWhiteSpace(p.DisplayName))
+                .SelectMany(static p => new[] { p.DisplayName.Trim(), FriendlyPeerNameFormatter.FormatDisplayName(p.DisplayName) }),
+            StringComparer.OrdinalIgnoreCase);
+        var otherEnrolledEndpoints = new HashSet<(string Host, int Port)>(
+            otherEnrolledPeers
+                .Where(static p => !string.IsNullOrWhiteSpace(p.LastKnownHost) && p.LastKnownPort is > 0)
+                .Select(static p => (p.LastKnownHost!.Trim(), p.LastKnownPort!.Value)),
+            EqualityComparer<(string Host, int Port)>.Default);
+        var otherEnrolledNonLoopbackHosts = new HashSet<string>(
+            otherEnrolledPeers
+                .Where(static p => !string.IsNullOrWhiteSpace(p.LastKnownHost) &&
+                    System.Net.IPAddress.TryParse(p.LastKnownHost.Trim(), out System.Net.IPAddress? ip) &&
+                    !System.Net.IPAddress.IsLoopback(ip))
+                .Select(static p => p.LastKnownHost!.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+
+        IReadOnlyList<TrustedEndpointCandidate> candidates = rawCandidates
+            .Where(c =>
+            {
+                if (c.IsSavedEndpoint || c.DisplayNameMatched) return true;
+                if (!string.IsNullOrWhiteSpace(c.AdvertisedDeviceName) &&
+                    (otherEnrolledNames.Contains(c.AdvertisedDeviceName.Trim()) ||
+                     otherEnrolledNames.Contains(FriendlyPeerNameFormatter.FormatDisplayName(c.AdvertisedDeviceName))))
+                {
+                    return false;
+                }
+                if (otherEnrolledEndpoints.Contains((c.Endpoint.Address, c.Endpoint.Port))) return false;
+                if (!string.Equals(c.Endpoint.Address, enrolledPeer.LastKnownHost?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                    otherEnrolledNonLoopbackHosts.Contains(c.Endpoint.Address))
+                {
+                    return false;
+                }
+                return true;
+            })
+            .ToArray();
         if (candidates.Count == 0)
         {
             interaction.OnStatus(
@@ -657,7 +709,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 if (ackRaw is not Profile2Message.SessionOpenAck parsedAck ||
                     !string.Equals(parsedAck.SessionId, sessionId.Value, StringComparison.Ordinal))
                 {
-                    sawUnrelatedCandidateIdentity = true;
+                    if (candidate.DisplayNameMatched || candidate.IsSavedEndpoint)
+                    {
+                        sawUnrelatedCandidateIdentity = true;
+                    }
                     continue;
                 }
 
@@ -670,7 +725,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
             }
             catch
             {
-                sawUnrelatedCandidateIdentity = true;
+                if (candidate.DisplayNameMatched || candidate.IsSavedEndpoint)
+                {
+                    sawUnrelatedCandidateIdentity = true;
+                }
                 continue;
             }
 
@@ -708,7 +766,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     {
                         sawSavedEndpointIdentityChanged = true;
                     }
-                    else
+                    else if (candidate.DisplayNameMatched)
                     {
                         sawUnrelatedCandidateIdentity = true;
                     }
@@ -721,7 +779,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     {
                         sawBusyOnSavedOrVerified = true;
                     }
-                    else
+                    else if (candidate.DisplayNameMatched)
                     {
                         sawUnrelatedCandidateIdentity = true;
                     }
@@ -736,7 +794,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     {
                         sawSavedEndpointIdentityChanged = true;
                     }
-                    else
+                    else if (candidate.DisplayNameMatched)
                     {
                         sawUnrelatedCandidateIdentity = true;
                     }
@@ -757,7 +815,10 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     return DesktopTransferResult.Failed(mapped, TransferErrorCategory.Protocol);
                 }
 
-                sawUnrelatedCandidateIdentity = true;
+                if (candidate.DisplayNameMatched || candidate.IsSavedEndpoint)
+                {
+                    sawUnrelatedCandidateIdentity = true;
+                }
                 continue;
             }
 
@@ -768,7 +829,7 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                 {
                     sawSavedEndpointIdentityChanged = true;
                 }
-                else
+                else if (candidate.DisplayNameMatched)
                 {
                     sawUnrelatedCandidateIdentity = true;
                 }
@@ -834,12 +895,12 @@ public sealed partial class DesktopTransferEngine : IDesktopTransferExecutor
                     {
                         sawSavedEndpointIdentityChanged = true;
                     }
-                    else
+                    else if (candidate.DisplayNameMatched)
                     {
                         sawUnrelatedCandidateIdentity = true;
                     }
                 }
-                else
+                else if (candidate.DisplayNameMatched || candidate.IsSavedEndpoint)
                 {
                     sawUnrelatedCandidateIdentity = true;
                 }

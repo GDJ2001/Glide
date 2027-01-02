@@ -22,10 +22,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.TabletAndroid
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -350,8 +353,14 @@ private fun PairedDeviceCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val deviceIcon = when (dev.glide.app.ui.discovery.DeviceType.fromDeviceName(peer.displayName)) {
+                dev.glide.app.ui.discovery.DeviceType.Phone -> Icons.Default.PhoneAndroid
+                dev.glide.app.ui.discovery.DeviceType.Tablet -> Icons.Default.TabletAndroid
+                dev.glide.app.ui.discovery.DeviceType.Computer -> Icons.Default.Computer
+                dev.glide.app.ui.discovery.DeviceType.Unknown -> Icons.Default.Devices
+            }
             Icon(
-                imageVector = Icons.Default.Devices,
+                imageVector = deviceIcon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(24.dp)

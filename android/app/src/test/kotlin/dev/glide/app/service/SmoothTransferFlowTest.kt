@@ -406,6 +406,241 @@ class SmoothTransferFlowTest {
     }
 
     @Test
+    fun userInitiatedPause_keepsTransferPausedWordingInsteadOfConnectionInterrupted() {
+        kotlinx.coroutines.runBlocking {
+            withTimeout(10_000L) {
+                val scope = kotlinx.coroutines.CoroutineScope(
+                    kotlinx.coroutines.SupervisorJob() + Dispatchers.Default
+                )
+                val runtime = TransferRuntime.forTesting()
+                runtime.attachServiceScope(scope)
+                try {
+                    val itemId = ItemId(UUID.randomUUID().toString())
+                    val batchId = BatchId(UUID.randomUUID().toString())
+                    val sessionId = SessionId(UUID.randomUUID().toString())
+                    val payload = ByteArray(128) { it.toByte() }
+                    val digestHex = "a".repeat(64)
+                    val batch = TransferBatch(
+                        id = batchId,
+                        items = listOf(TransferItem(itemId, "big.bin", "application/octet-stream", payload.size.toLong()))
+                    )
+                    val manifest = dev.glide.core.resume.ResumeBatchManifest(
+                        sessionId = sessionId,
+                        batchId = batchId,
+                        senderFingerprint = Sha256Digest("1".repeat(64)),
+                        receiverFingerprint = Sha256Digest("2".repeat(64)),
+                        items = listOf(
+                            dev.glide.core.resume.ResumeBatchManifest.Item(
+                                id = itemId,
+                                name = "big.bin",
+                                relativePath = null,
+                                sizeBytes = payload.size.toLong(),
+                                chunkSize = 64,
+                                rootHash = Sha256Digest("b".repeat(64)),
+                                digest = Sha256Digest(digestHex)
+                            )
+                        )
+                    )
+                    val transport = RecordingNearbyTransport(mutableListOf())
+                    val sourceAccess = object : SourceAccess {
+                        override suspend fun validateSource(handle: SourceHandle) =
+                            SourceMetadata("big.bin", "application/octet-stream", payload.size.toLong())
+                        override suspend fun openSource(handle: SourceHandle) = ByteArrayInputStream(payload)
+                    }
+                    val receiveStore = object : ReceiveStore {
+                        override suspend fun hasAvailableSpace(requiredBytes: Long) = true
+                        override suspend fun prepareStaging(
+                            sessionId: SessionId,
+                            itemId: ItemId,
+                            expectedBytes: Long,
+                            displayName: String,
+                            mimeType: String,
+                            relativePath: String?
+                        ) = StagingHandle("stage-${itemId.value}")
+                        override suspend fun openStagingOutput(handle: StagingHandle) = ByteArrayOutputStream()
+                        override suspend fun commitVerified(handle: StagingHandle, digest: Sha256Digest) =
+                            CommittedFileHandle("committed-${handle.value}")
+                        override suspend fun discardStaging(handle: StagingHandle) {}
+                    }
+                    val coordinator = TransferCoordinator(
+                        sessionId = sessionId,
+                        role = DeviceRole.Sender,
+                        peerId = PeerId("peer-pause"),
+                        localDisplayName = "REDMI",
+                        transport = transport,
+                        sourceAccess = sourceAccess,
+                        receiveStore = receiveStore,
+                        scope = scope,
+                        senderBatch = batch,
+                        sourceMap = mapOf(itemId to SourceHandle("content://sample/big.bin")),
+                        resumeBatch = dev.glide.core.resume.ResumeBatchReconnect(
+                            manifest = manifest,
+                            receiverVerifiedCount = 0,
+                            localInitiated = true
+                        )
+                    )
+                    assertTrue(runtime.attachCoordinatorForTesting(coordinator, "OPPO Reno7 5G"))
+                    assertTrue(runtime.dispatch(TransferRuntimeCommand.Pause(sessionId.value, "USER_PAUSED")))
+
+                    val paused = withContext(Dispatchers.Default) {
+                        runtime.transferState.first { it is TransferUiState.Paused } as TransferUiState.Paused
+                    }
+                    // Give observeCoordinator a chance to run after finalizeTerminalCoordinator.
+                    kotlinx.coroutines.delay(150L)
+                    val settled = runtime.transferState.value as TransferUiState.Paused
+                    assertEquals(sessionId.value, paused.sessionId)
+                    assertEquals("Transfer paused", settled.statusMessage)
+                } finally {
+                    runtime.detachServiceScope()?.join()
+                    scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun idleLanReceiverStart_recoversAfterNearbyAdvertisingStopped() = runTest(dispatcher) {
+        val events = mutableListOf<String>()
+        val transport = RecordingNearbyTransport(events)
+        val controller = ProductionDiscoveryController.forTesting(
+            runtimeScope = backgroundScope,
+            transportFactory = { transport }
+        )
+        val lanController = ProductionLanController.forTesting(
+            networkScopeFactory = {
+                LanNetworkScope().apply {
+                    updateNetworkStateForTesting(
+                        LanNetworkState.Available(
+                            localAddresses = listOf(InetAddress.getByName("127.0.0.1")),
+                            subnets = listOf(SubnetPrefix(InetAddress.getByName("127.0.0.1"), 8)),
+                            generation = 1L
+                        )
+                    )
+                }
+            }
+        )
+        val runtime = TransferRuntime.forTesting(
+            discoveryController = controller,
+            lanController = lanController,
+            persistentTrustManager = PersistentTrustManager(JvmDeviceIdentityKeyStore(), InMemoryPeerStore())
+        )
+        val serviceScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+        )
+        runtime.attachServiceScope(serviceScope)
+        try {
+            assertTrue(controller.startAdvertising("REDMI Note 17 5G"))
+            testScheduler.runCurrent()
+            assertTrue(runtime.isNearbyAdvertisingActive.value)
+
+            transport.advertisingEvents.emit(
+                AdvertisingEvent.ConnectionInitiated(PeerDevice(PeerId("nearby-1"), "OPPO Reno7 5G"), "849201")
+            )
+            testScheduler.runCurrent()
+            assertTrue(runtime.receiveReadinessState.value is ReceiveReadinessUiState.IncomingConnection)
+
+            controller.stopAdvertising()
+            assertFalse(runtime.isNearbyAdvertisingActive.value)
+
+            assertTrue(
+                runtime.dispatch(
+                    TransferRuntimeCommand.StartLanReceiver(
+                        localDeviceName = "REDMI Note 17 5G",
+                        idleAutoStart = true
+                    )
+                )
+            )
+            val ready = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    runtime.lanReceiverState.first { it is LanReceiverRuntimeState.Ready }
+                }
+            }
+            assertTrue(ready is LanReceiverRuntimeState.Ready)
+        } finally {
+            lanController.stopAll()
+            runtime.detachServiceScope()?.join()
+            serviceScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun rejectedNearbyPairing_stopsAdvertisingAndAllowsIdleLanRecovery() = runTest(dispatcher) {
+        val events = mutableListOf<String>()
+        val transport = RecordingNearbyTransport(events)
+        val controller = ProductionDiscoveryController.forTesting(
+            runtimeScope = backgroundScope,
+            transportFactory = { transport }
+        )
+        val lanController = ProductionLanController.forTesting(
+            networkScopeFactory = {
+                LanNetworkScope().apply {
+                    updateNetworkStateForTesting(
+                        LanNetworkState.Available(
+                            localAddresses = listOf(InetAddress.getByName("127.0.0.1")),
+                            subnets = listOf(SubnetPrefix(InetAddress.getByName("127.0.0.1"), 8)),
+                            generation = 1L
+                        )
+                    )
+                }
+            }
+        )
+        val runtime = TransferRuntime.forTesting(
+            discoveryController = controller,
+            lanController = lanController,
+            persistentTrustManager = PersistentTrustManager(JvmDeviceIdentityKeyStore(), InMemoryPeerStore())
+        )
+        val serviceScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+        )
+        runtime.attachServiceScope(serviceScope)
+        try {
+            assertTrue(
+                runtime.dispatch(
+                    TransferRuntimeCommand.StartReceiveAvailability("OPPO Reno7 5G")
+                )
+            )
+            testScheduler.runCurrent()
+            assertTrue(runtime.isNearbyAdvertisingActive.value)
+
+            val remote = PeerDevice(PeerId("nearby-2"), "REDMI Note 17 5G")
+            transport.connectionEvents.emit(ConnectionEvent.Initiated(remote, "482910"))
+            withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    runtime.pairingState.first { it is PairingUiState.Verifying }
+                }
+            }
+
+            transport.connectionEvents.emit(ConnectionEvent.Rejected(remote.id))
+            withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    runtime.pairingState.first { it is PairingUiState.Failed }
+                }
+            }
+
+            assertFalse(runtime.isNearbyAdvertisingActive.value)
+
+            assertTrue(
+                runtime.dispatch(
+                    TransferRuntimeCommand.StartLanReceiver(
+                        localDeviceName = "OPPO Reno7 5G",
+                        idleAutoStart = true
+                    )
+                )
+            )
+            val ready = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    runtime.lanReceiverState.first { it is LanReceiverRuntimeState.Ready }
+                }
+            }
+            assertTrue(ready is LanReceiverRuntimeState.Ready)
+        } finally {
+            lanController.stopAll()
+            runtime.detachServiceScope()?.join()
+            serviceScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
     fun completedSenderSession_disconnectsTransportOnFinalize_whileReceiverStaysOpen() {
         kotlinx.coroutines.runBlocking {
             withTimeout(10_000L) {

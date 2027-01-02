@@ -1,25 +1,33 @@
 import Foundation
 import CryptoKit
 
+public enum GlideBridgeHostPlatform: Equatable, Sendable {
+    case desktop
+    case phone
+}
+
 public struct GlideBridgeCredentials: Equatable, Sendable {
     public let ssid: String
     public let passphrase: String
     public let hostDisplayName: String
     public let sessionNonce: String
     public let security: String
+    public let hostPlatform: GlideBridgeHostPlatform
 
     public init(
         ssid: String,
         passphrase: String,
         hostDisplayName: String,
         sessionNonce: String,
-        security: String
+        security: String,
+        hostPlatform: GlideBridgeHostPlatform = .desktop
     ) {
         self.ssid = ssid
         self.passphrase = passphrase
         self.hostDisplayName = hostDisplayName
         self.sessionNonce = sessionNonce
         self.security = security
+        self.hostPlatform = hostPlatform
     }
 }
 
@@ -27,11 +35,18 @@ public struct GlideBridgeBeaconInfo: Equatable, Sendable {
     public let ssid: String
     public let hostDisplayName: String
     public let sessionNonce: String
+    public let hostPlatform: GlideBridgeHostPlatform
 
-    public init(ssid: String, hostDisplayName: String, sessionNonce: String) {
+    public init(
+        ssid: String,
+        hostDisplayName: String,
+        sessionNonce: String,
+        hostPlatform: GlideBridgeHostPlatform = .desktop
+    ) {
         self.ssid = ssid
         self.hostDisplayName = hostDisplayName
         self.sessionNonce = sessionNonce
+        self.hostPlatform = hostPlatform
     }
 }
 
@@ -40,10 +55,12 @@ public enum GlideHotspotBridgeError: Error, Equatable, Sendable {
     case invalidBridgeSsid(String)
 }
 
-/// Pure-Swift protocol codec for Glide Hotspot Share (`GLIDE-BR1-<Nonce4>-<HostSlug>`).
+/// Pure-Swift protocol codec for Glide Hotspot Share (`GLIDE-BR1-<Nonce4>-<HostSlug>` for PCs
+/// and `DIRECT-GL-<Nonce4>-<HostSlug>` for Android Wi-Fi Direct Autonomous GO phones).
 /// Matches Android `GlideHotspotBridgeCodec` and Desktop `GlideHotspotBridgeCodec` byte-for-byte.
 public enum GlideHotspotBridgeCodec {
     public static let ssidPrefix = "GLIDE-BR1-"
+    public static let phoneDirectSsidPrefix = "DIRECT-GL-"
     public static let maxSsidBytes = 32
     public static let nonceLength = 4
     public static let derivedPassphraseLength = 16
@@ -54,10 +71,13 @@ public enum GlideHotspotBridgeCodec {
     private static let passphraseAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
     private static let domainKeyBytes = Data("Glide.DirectBridge.V1.WPA2KeyDerivation".utf8)
 
-    public static func sanitizeHostSlug(_ rawName: String?) -> String {
+    public static func sanitizeHostSlug(_ rawName: String?, fallback: String = "PC") -> String {
+        let safeFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "PC"
+            : fallback.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed = rawName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
-            return "PC"
+            return safeFallback
         }
 
         let decomposed = trimmed.decomposedStringWithCanonicalMapping
@@ -80,7 +100,7 @@ public enum GlideHotspotBridgeCodec {
         }
 
         let slug = result.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return slug.isEmpty ? "PC" : slug
+        return slug.isEmpty ? safeFallback : slug
     }
 
     public static func createSessionCredentials(
@@ -88,7 +108,7 @@ public enum GlideHotspotBridgeCodec {
         nonceOverride: String? = nil
     ) throws -> GlideBridgeCredentials {
         let nonce = try normalizeOrGenerateNonce(nonceOverride)
-        let slug = sanitizeHostSlug(hostDeviceName)
+        let slug = sanitizeHostSlug(hostDeviceName, fallback: "PC")
         let ssid = "\(ssidPrefix)\(nonce)-\(slug)"
         let passphrase = try deriveBridgePassphrase(ssid)
         return GlideBridgeCredentials(
@@ -96,7 +116,26 @@ public enum GlideHotspotBridgeCodec {
             passphrase: passphrase,
             hostDisplayName: slug,
             sessionNonce: nonce,
-            security: securityWpa2
+            security: securityWpa2,
+            hostPlatform: .desktop
+        )
+    }
+
+    public static func createPhoneDirectSessionCredentials(
+        hostDeviceName: String?,
+        nonceOverride: String? = nil
+    ) throws -> GlideBridgeCredentials {
+        let nonce = try normalizeOrGenerateNonce(nonceOverride)
+        let slug = sanitizeHostSlug(hostDeviceName, fallback: "Phone")
+        let ssid = "\(phoneDirectSsidPrefix)\(nonce)-\(slug)"
+        let passphrase = try deriveBridgePassphrase(ssid)
+        return GlideBridgeCredentials(
+            ssid: ssid,
+            passphrase: passphrase,
+            hostDisplayName: slug,
+            sessionNonce: nonce,
+            security: securityWpa2,
+            hostPlatform: .phone
         )
     }
 
@@ -106,12 +145,23 @@ public enum GlideHotspotBridgeCodec {
         if ssid.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
             return nil
         }
-        guard ssid.hasPrefix(ssidPrefix) else { return nil }
 
-        let minLength = ssidPrefix.count + nonceLength + 2
+        let prefixCount: Int
+        let platform: GlideBridgeHostPlatform
+        if ssid.hasPrefix(ssidPrefix) {
+            prefixCount = ssidPrefix.count
+            platform = .desktop
+        } else if ssid.hasPrefix(phoneDirectSsidPrefix) {
+            prefixCount = phoneDirectSsidPrefix.count
+            platform = .phone
+        } else {
+            return nil
+        }
+
+        let minLength = prefixCount + nonceLength + 2
         guard ssid.count >= minLength else { return nil }
 
-        let nonceStart = ssid.index(ssid.startIndex, offsetBy: ssidPrefix.count)
+        let nonceStart = ssid.index(ssid.startIndex, offsetBy: prefixCount)
         let nonceEnd = ssid.index(nonceStart, offsetBy: nonceLength)
         let nonce = String(ssid[nonceStart..<nonceEnd])
         guard nonce.unicodeScalars.allSatisfy(isAsciiLetterOrDigit) else { return nil }
@@ -123,7 +173,7 @@ public enum GlideHotspotBridgeCodec {
         guard slug.count >= 1 && slug.count <= maxSlugLength else { return nil }
         guard slug.unicodeScalars.allSatisfy({ isAsciiLetterOrDigit($0) || $0 == "-" }) else { return nil }
 
-        return GlideBridgeBeaconInfo(ssid: ssid, hostDisplayName: slug, sessionNonce: nonce)
+        return GlideBridgeBeaconInfo(ssid: ssid, hostDisplayName: slug, sessionNonce: nonce, hostPlatform: platform)
     }
 
     public static func tryGetSessionTag(_ ssid: String?) -> String? {

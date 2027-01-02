@@ -193,18 +193,6 @@
 
           </StackPanel>
 
-          <Border BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,1,0,0"
-                  Padding="0,12,0,0" IsVisible="{Binding !IsOfflineHotspotActive}">
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0" Text="Want a direct high-speed link without a router or cable?"
-                         Classes="muted" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0" />
-              <Button x:Name="SendDirectBridgeShortcutButton" Grid.Column="1" Content="Hotspot Share"
-                      Command="{Binding OpenDirectBridgeCommand}" Classes="secondary"
-                      MinHeight="34" Padding="12,6" VerticalAlignment="Center"
-                      AutomationProperties.Name="Open Hotspot Share" />
-            </Grid>
-          </Border>
-
         </StackPanel>
       </Border>
 

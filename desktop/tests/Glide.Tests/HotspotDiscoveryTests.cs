@@ -461,6 +461,113 @@ public sealed class HotspotDiscoveryTests
         Assert.Empty(wrongSubnet);
     }
 
+    [Fact]
+    public async Task DisconnectAndFailedJoin_CleanupOnlyEphemeralProfiles()
+    {
+        var fake = new FakeHotspotBackend();
+        using var service = new DesktopHotspotDiscoveryService(
+            fake,
+            fake,
+            (_, _, _) => Task.FromResult<IReadOnlyList<DiscoveredPeer>>(Array.Empty<DiscoveredPeer>()),
+            () => Array.Empty<DiscoveredPeer>(),
+            maxPostJoinProbeAttempts: 1,
+            probeTimeout: TimeSpan.FromMilliseconds(100));
+
+        // 1. Disconnect from AndroidShare_* cleans up the profile.
+        fake.JoinResult = new DesktopHotspotJoinResult(true, "Connected", "192.168.43.12");
+        Assert.True(await service.JoinAndDiscoverAsync(
+            new DiscoveredHotspotNetwork("AndroidShare_9683", HotspotInvitationCodec.SecurityWpa2, 90, "5 GHz", Kind: DiscoveredHotspotKind.AndroidLocalHotspot),
+            "TestPass123"));
+        await service.DisconnectHotspotAsync();
+        Assert.Contains("AndroidShare_9683", fake.CleanedProfiles);
+
+        // 2. Disconnect from user-owned phone hotspot must NEVER delete it.
+        fake.CleanedProfiles.Clear();
+        Assert.True(await service.JoinAndDiscoverAsync(
+            new DiscoveredHotspotNetwork("OPPO Reno7 5G", HotspotInvitationCodec.SecurityWpa2, 90, "5 GHz", Kind: DiscoveredHotspotKind.LikelyPhoneHotspot),
+            "TestPass123"));
+        await service.DisconnectHotspotAsync();
+        Assert.Empty(fake.CleanedProfiles);
+
+        // 3. Failed join to DIRECT-GL-* and GLIDE-BR1-* cleans up immediately.
+        fake.JoinResult = new DesktopHotspotJoinResult(false, "Association failed");
+        Assert.False(await service.JoinAndDiscoverAsync(
+            new DiscoveredHotspotNetwork("DIRECT-GL-KDDV-REDMI", HotspotInvitationCodec.SecurityWpa2, 85, "5 GHz", Kind: DiscoveredHotspotKind.GlidePhoneBridge),
+            "TestPass123"));
+        Assert.False(await service.JoinAndDiscoverAsync(
+            new DiscoveredHotspotNetwork("GLIDE-BR1-LL27-LAPTOP", HotspotInvitationCodec.SecurityWpa2, 85, "5 GHz", Kind: DiscoveredHotspotKind.GlideDirectBridge),
+            "TestPass123"));
+        Assert.Contains("DIRECT-GL-KDDV-REDMI", fake.CleanedProfiles);
+        Assert.Contains("GLIDE-BR1-LL27-LAPTOP", fake.CleanedProfiles);
+    }
+
+    [Fact]
+    public async Task UnexpectedHotspotDisconnect_ClearsConnectedStateAndDeletesEphemeralProfile()
+    {
+        var fake = new FakeLinkEventHotspotBackend
+        {
+            ConnectedSsid = "AndroidShare_7350"
+        };
+        using var service = new DesktopHotspotDiscoveryService(
+            fake,
+            fake,
+            (_, _, _) => Task.FromResult<IReadOnlyList<DiscoveredPeer>>(Array.Empty<DiscoveredPeer>()),
+            () => Array.Empty<DiscoveredPeer>(),
+            maxPostJoinProbeAttempts: 1,
+            probeTimeout: TimeSpan.FromMilliseconds(100),
+            hostWatchInterval: TimeSpan.FromSeconds(30));
+
+        await service.AdoptJoinedHotspotAsync("AndroidShare_7350", "10.92.232.226", "10.92.232.53");
+        Assert.Equal("AndroidShare_7350", service.Snapshot.ConnectedSsid);
+
+        fake.ConnectedSsid = "OPPO A73 5G";
+        fake.RaiseLinkChanged();
+
+        long deadline = Environment.TickCount64 + 4_000;
+        while (Environment.TickCount64 < deadline &&
+               (service.Snapshot.ConnectedSsid != null || !fake.CleanedProfiles.Contains("AndroidShare_7350")))
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.Null(service.Snapshot.ConnectedSsid);
+        Assert.Empty(service.Snapshot.HotspotPeers);
+        Assert.Contains("AndroidShare_7350", fake.CleanedProfiles);
+    }
+
+    private sealed class FakeLinkEventHotspotBackend : IDesktopHotspotService, IDesktopHotspotScanner, IBridgeNetworkEvents
+    {
+        public event Action? NetworkLinkChanged;
+        public bool IsHosting { get; set; }
+        public DesktopHotspotHostInfo? ActiveHost { get; set; }
+        public string? ConnectedSsid { get; set; }
+        public List<string> CleanedProfiles { get; } = new();
+
+        public void RaiseLinkChanged() => NetworkLinkChanged?.Invoke();
+
+        public Task<DesktopHotspotHostInfo> StartHostAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DesktopHotspotHostInfo("GLIDE-TEST", "TestPass1", HotspotInvitationCodec.SecurityWpa2, false, "192.168.137.1"));
+
+        public Task StopHostAsync() => Task.CompletedTask;
+
+        public Task<DesktopHotspotJoinResult> JoinHotspotAsync(string ssid, string passphrase, string security, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DesktopHotspotJoinResult(true, "Connected", "10.92.232.226"));
+
+        public Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
+        {
+            CleanedProfiles.Add(ssid);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<DiscoveredHotspotNetwork>> ScanNetworksAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<DiscoveredHotspotNetwork>>(Array.Empty<DiscoveredHotspotNetwork>());
+
+        public Task<string?> GetConnectedSsidAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(ConnectedSsid);
+
+        public void Dispose() { }
+    }
+
     private sealed class FakeHotspotBackend : IDesktopHotspotService, IDesktopHotspotScanner
     {
         public bool IsHosting { get; set; }
@@ -469,6 +576,7 @@ public sealed class HotspotDiscoveryTests
         public Exception? ScanException { get; set; }
         public string? ConnectedSsid { get; set; }
         public DesktopHotspotJoinResult JoinResult { get; set; } = new(true, "Connected", "192.168.137.2");
+        public List<string> CleanedProfiles { get; } = new();
 
         public Task<DesktopHotspotHostInfo> StartHostAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(ActiveHost ?? new DesktopHotspotHostInfo("GLIDE-TEST", "TestPass1", HotspotInvitationCodec.SecurityWpa2, false, "192.168.137.1"));
@@ -482,6 +590,12 @@ public sealed class HotspotDiscoveryTests
 
         public Task<DesktopHotspotJoinResult> JoinHotspotAsync(string ssid, string passphrase, string security, CancellationToken cancellationToken = default) =>
             Task.FromResult(JoinResult);
+
+        public Task CleanupEphemeralProfileAsync(string ssid, CancellationToken cancellationToken = default)
+        {
+            CleanedProfiles.Add(ssid);
+            return Task.CompletedTask;
+        }
 
         public Task<IReadOnlyList<DiscoveredHotspotNetwork>> ScanNetworksAsync(CancellationToken cancellationToken = default)
         {

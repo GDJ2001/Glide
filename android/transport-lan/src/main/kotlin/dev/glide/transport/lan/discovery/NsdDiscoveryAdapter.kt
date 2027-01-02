@@ -315,9 +315,21 @@ class NsdDiscoveryAdapter(
             }
             observationCache[resolved.serviceName] = observation
             if ((txtRecord.supportsTrustedReconnect || txtRecord.isPairReady) && resolved.port in 1..65535) {
+                val addrStr = eligibleAddress.hostAddress?.substringBefore('%') ?: return
+                val normalizedLabel = observation.label.trim().lowercase()
+                if (addrStr.isNotBlank() && normalizedLabel.isNotBlank()) {
+                    val staleKeys = trustedCandidates.entries
+                        .filter { (key, existing) ->
+                            key != resolved.serviceName &&
+                                existing.address.equals(addrStr, ignoreCase = true) &&
+                                existing.displayName.trim().lowercase() == normalizedLabel
+                        }
+                        .map { it.key }
+                    staleKeys.forEach { trustedCandidates.remove(it) }
+                }
                 trustedCandidates[resolved.serviceName] = TrustedReconnectCandidate(
                     displayName = observation.label,
-                    address = eligibleAddress.hostAddress?.substringBefore('%') ?: return,
+                    address = addrStr,
                     port = resolved.port,
                     presenceId = txtRecord.p,
                     observedAtMs = observation.observedAtMs,

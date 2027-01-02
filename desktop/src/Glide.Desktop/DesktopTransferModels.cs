@@ -269,7 +269,8 @@ public sealed record DesktopReceiveRequest(
     DesktopPersistentTrustManager? TrustManager = null,
     string? ExpectedPeerFingerprintHex = null,
     LanInvitation? Invitation = null,
-    DesktopResumeStore? ResumeStore = null);
+    DesktopResumeStore? ResumeStore = null,
+    string? PreferredGatewayAddress = null);
 
 public sealed record DesktopResumeRequest(
     DesktopAcceptedResumeBatch Batch,

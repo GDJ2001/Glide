@@ -130,7 +130,15 @@ public sealed class WindowsWiFiAdapterJoinEngine
         }
     }
 
-    public async Task<IReadOnlyList<DiscoveredHotspotNetwork>?> TryScanNativeAsync(CancellationToken cancellationToken)
+    public Task<IReadOnlyList<DiscoveredHotspotNetwork>?> TryReadCachedNativeAsync(CancellationToken cancellationToken) =>
+        ScanNativeCoreAsync(triggerActiveSweep: false, cancellationToken);
+
+    public Task<IReadOnlyList<DiscoveredHotspotNetwork>?> TryScanNativeAsync(CancellationToken cancellationToken) =>
+        ScanNativeCoreAsync(triggerActiveSweep: true, cancellationToken);
+
+    private async Task<IReadOnlyList<DiscoveredHotspotNetwork>?> ScanNativeCoreAsync(
+        bool triggerActiveSweep,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -150,17 +158,22 @@ public sealed class WindowsWiFiAdapterJoinEngine
             foreach (WiFiAdapter adapter in adapters)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                try
+                if (triggerActiveSweep)
                 {
-                    await adapter.ScanAsync().AsTask(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Read last available report even if a fresh sweep was throttled.
+                    try
+                    {
+                        using var sweepTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        sweepTimeoutCts.CancelAfter(2200);
+                        await adapter.ScanAsync().AsTask(sweepTimeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Soft timeout or throttled sweep: fall through to latest NetworkReport.
+                    }
                 }
 
                 foreach (WiFiAvailableNetwork net in adapter.NetworkReport.AvailableNetworks)
@@ -265,6 +278,12 @@ public sealed class WindowsWiFiAdapterJoinEngine
                 return null;
             }
 
+            Guid adapterGuid = matchedAdapter.NetworkAdapter.NetworkAdapterId;
+            string? priorSsid = WindowsWlanProfileManager.TryCaptureConnectedProfileNative(out PreviousNetworkSnapshot? priorSnap, adapterGuid)
+                ? priorSnap?.Ssid
+                : null;
+            (string? priorIp, string? priorGw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(adapterGuid);
+
             WiFiConnectionResult connResult;
             bool usedSavedProfile = string.IsNullOrEmpty(passphrase) && security != HotspotInvitationCodec.SecurityOpen;
             if (security == HotspotInvitationCodec.SecurityOpen || usedSavedProfile)
@@ -307,8 +326,13 @@ public sealed class WindowsWiFiAdapterJoinEngine
                     RequiresPasswordRetry: requiresPasswordRetry);
             }
 
-            Guid adapterGuid = matchedAdapter.NetworkAdapter.NetworkAdapterId;
-            (string? localIp, string? gatewayIp) = await WaitForAdapterIpAsync(adapterGuid, cancellationToken)
+            (string? localIp, string? gatewayIp) = await WaitForSettledAdapterIpv4Async(
+                priorSsid,
+                priorIp,
+                priorGw,
+                ssid,
+                () => WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(adapterGuid),
+                cancellationToken)
                 .ConfigureAwait(false);
             if (localIp == null)
             {
@@ -382,18 +406,82 @@ public sealed class WindowsWiFiAdapterJoinEngine
         return null;
     }
 
-    private static async Task<(string? LocalIp, string? GatewayIp)> WaitForAdapterIpAsync(
-        Guid adapterGuid,
-        CancellationToken cancellationToken)
+    public static async Task<(string? LocalIp, string? GatewayIp)> WaitForSettledAdapterIpv4Async(
+        string? previousSsid,
+        string? previousIp,
+        string? previousGateway,
+        string targetSsid,
+        Func<(string? LocalIp, string? GatewayIp)> resolveIpAndGateway,
+        CancellationToken cancellationToken,
+        int timeoutMs = 16_000,
+        int staleLeaseGraceMs = 3_500,
+        int gatewayGraceMs = 1_200,
+        int pollIntervalMs = 200)
     {
-        long deadline = Environment.TickCount64 + 16_000;
+        ArgumentNullException.ThrowIfNull(resolveIpAndGateway);
+
+        bool switchingSsid = !string.Equals(previousSsid, targetSsid, StringComparison.Ordinal);
+        bool sawIpCleared = false;
+        long? firstUnchangedSeenAt = null;
+        long? firstMissingGwSeenAt = null;
+        long deadline = Environment.TickCount64 + Math.Max(0, timeoutMs);
+
         while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
         {
-            (string? ip, string? gw) = WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(adapterGuid);
-            if (ip != null) return (ip, gw);
-            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+            long now = Environment.TickCount64;
+            (string? ip, string? gw) = resolveIpAndGateway();
+            if (string.IsNullOrWhiteSpace(ip))
+            {
+                sawIpCleared = true;
+                firstUnchangedSeenAt = null;
+                firstMissingGwSeenAt = null;
+                await Task.Delay(pollIntervalMs, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            bool ipChanged = !string.Equals(ip, previousIp, StringComparison.Ordinal);
+            bool gwChanged = !string.IsNullOrWhiteSpace(gw) &&
+                             !string.Equals(gw, previousGateway, StringComparison.Ordinal);
+            if (switchingSsid &&
+                !string.IsNullOrWhiteSpace(previousIp) &&
+                !sawIpCleared &&
+                !ipChanged &&
+                !gwChanged)
+            {
+                firstUnchangedSeenAt ??= now;
+                if (now - firstUnchangedSeenAt.Value < staleLeaseGraceMs)
+                {
+                    await Task.Delay(pollIntervalMs, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(gw))
+            {
+                firstMissingGwSeenAt ??= now;
+                if (now - firstMissingGwSeenAt.Value < gatewayGraceMs)
+                {
+                    await Task.Delay(pollIntervalMs, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
+            return (ip, gw);
         }
-        return WindowsWlanProfileManager.ResolveAdapterIpv4AndGateway(adapterGuid);
+
+        (string? finalIp, string? finalGw) = resolveIpAndGateway();
+        if (switchingSsid &&
+            !string.IsNullOrWhiteSpace(previousIp) &&
+            !sawIpCleared &&
+            string.Equals(finalIp, previousIp, StringComparison.Ordinal) &&
+            string.Equals(finalGw, previousGateway, StringComparison.Ordinal))
+        {
+            return firstUnchangedSeenAt.HasValue &&
+                   Environment.TickCount64 - firstUnchangedSeenAt.Value >= staleLeaseGraceMs
+                ? (finalIp, finalGw)
+                : (null, null);
+        }
+        return (finalIp, finalGw);
     }
 
     private static string MapSecurity(NetworkAuthenticationType auth) => auth.ToString() switch

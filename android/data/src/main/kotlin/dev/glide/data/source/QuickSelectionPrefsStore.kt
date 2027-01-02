@@ -99,6 +99,30 @@ class QuickSelectionPrefsStore(context: Context) {
         prefs.edit().putString(KEY_RECENT_FILES, array.toString()).apply()
     }
 
+    suspend fun removeRecentUris(deadUris: Set<Uri>): Unit = withContext(Dispatchers.IO) {
+        if (deadUris.isEmpty()) return@withContext
+        val deadKeys = deadUris.map { it.toString() }.toSet()
+        val existing = getRecentSelected()
+        val filtered = existing.filterNot { it.uri.toString() in deadKeys }
+        if (filtered.size == existing.size) return@withContext
+        val array = JSONArray()
+        filtered.forEach { entry ->
+            array.put(
+                JSONObject().apply {
+                    put("uri", entry.uri.toString())
+                    put("name", entry.displayName)
+                    put("size", entry.sizeBytes)
+                    put("mime", entry.mimeType)
+                    put("ts", entry.dateModifiedSec)
+                    if (!entry.bucketName.isNullOrBlank()) put("bucket", entry.bucketName)
+                    if (entry.durationMs > 0L) put("duration", entry.durationMs)
+                    if (!entry.sourceLabel.isNullOrBlank()) put("source", entry.sourceLabel)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_RECENT_FILES, array.toString()).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "glide_quick_selection"
         private const val KEY_PINNED_FOLDERS = "pinned_folders_v1"

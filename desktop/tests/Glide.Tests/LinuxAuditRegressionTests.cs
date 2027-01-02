@@ -577,6 +577,121 @@ public sealed class LinuxAuditRegressionTests
         }
     }
 
+    [Fact]
+    public async Task SendTrustedAsync_DistinctEnrolledPeerOnline_ReportsUnavailableWithoutPokingOtherPeer()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"glide_multipeer_fallback_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            string srcFile = Path.Combine(tempRoot, "payload.bin");
+            File.WriteAllBytes(srcFile, new byte[256]);
+
+            var senderTrust = CreateTrustManager(Path.Combine(tempRoot, "sender"));
+            var oppoTrust = CreateTrustManager(Path.Combine(tempRoot, "oppo"));
+            var redmiTrust = CreateTrustManager(Path.Combine(tempRoot, "redmi"));
+
+            string oppoFp = oppoTrust.Initialize().LocalFingerprintHex;
+            string redmiFp = redmiTrust.Initialize().LocalFingerprintHex;
+            senderTrust.Initialize();
+
+            // Reserve and immediately close a port so OPPO's saved endpoint deterministically refuses connection.
+            int deadOppoPort;
+            using (var deadListener = new TlsSocketListener(port: 0))
+            {
+                deadOppoPort = deadListener.BoundPort;
+            }
+
+            using var redmiListener = new TlsSocketListener(port: 0);
+            int redmiConnections = 0;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var redmiAcceptTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await using var conn = await redmiListener.AcceptConnectionAsync(cts.Token);
+                    Interlocked.Increment(ref redmiConnections);
+                }
+                catch { }
+            }, cts.Token);
+
+            senderTrust.EnrollVerifiedPeer(
+                new VerifiedDesktopPeerIdentity(
+                    oppoFp,
+                    Convert.ToHexStringLower(oppoTrust.LocalPublicKeyDer()),
+                    "OPPO Reno7 5G",
+                    "android",
+                    "127.0.0.1",
+                    deadOppoPort),
+                userApproved: true);
+            senderTrust.EnrollVerifiedPeer(
+                new VerifiedDesktopPeerIdentity(
+                    redmiFp,
+                    Convert.ToHexStringLower(redmiTrust.LocalPublicKeyDer()),
+                    "REDMI Note 17 5G",
+                    "android",
+                    "127.0.0.1",
+                    redmiListener.BoundPort),
+                userApproved: true);
+
+            var engine = new DesktopTransferEngine();
+
+            var lanOppo = new DesktopTrustedPeer(
+                oppoFp,
+                Convert.ToHexStringLower(oppoTrust.LocalPublicKeyDer()),
+                "OPPO Reno7 5G",
+                1,
+                1,
+                Platform: "android",
+                LastKnownHost: "192.168.0.125",
+                LastKnownPort: 34075);
+            var discoveredRedmiOnLan = new DiscoveredPeer(
+                "REDMI Note 17 5G",
+                "192.168.0.207",
+                39647,
+                new string('c', 32),
+                LanDiscoveryConstants.DeviceTypePhone,
+                SupportsTrustedReconnect: true);
+
+            var resolved = TrustedEndpointResolver.ResolveCandidates(
+                lanOppo,
+                [discoveredRedmiOnLan],
+                excludedDistinctPeerNames: ["REDMI Note 17 5G"]);
+            Assert.DoesNotContain(resolved, c => c.Endpoint.Address == "192.168.0.207");
+
+            // Even when passed directly in CandidateDetails (as MainViewModel does), SendTrustedAsync must skip REDMI
+            // and return DeviceUnavailable rather than CouldNotVerifyDevice.
+            var request = new DesktopSendRequest(
+                Host: "127.0.0.1",
+                Port: deadOppoPort,
+                Files: [new DesktopTransferFile(srcFile)],
+                LocalDeviceName: "Windows-Sender",
+                TrustManager: senderTrust,
+                ExpectedPeerFingerprintHex: oppoFp,
+                CandidateDetails:
+                [
+                    new TrustedEndpointCandidate(
+                        new LanEndpoint("127.0.0.1", redmiListener.BoundPort),
+                        IsSavedEndpoint: false,
+                        DisplayNameMatched: false,
+                        AdvertisedPresenceId: discoveredRedmiOnLan.PresenceId,
+                        AdvertisedDeviceName: discoveredRedmiOnLan.DeviceName)
+                ]);
+
+            DesktopTransferResult result = await engine.SendTrustedAsync(request, new AutoAcceptInteraction(), cts.Token);
+            cts.Cancel();
+            try { await redmiAcceptTask; } catch { }
+
+            Assert.False(result.Success);
+            Assert.Equal(TrustedEndpointResolver.DeviceUnavailableMessage, result.Message);
+            Assert.Equal(0, redmiConnections);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
     // =========================================================================
     // 7. Stalled Profile 2 sessions bounded by deadlines & 4-slot admission concurrency
     // =========================================================================

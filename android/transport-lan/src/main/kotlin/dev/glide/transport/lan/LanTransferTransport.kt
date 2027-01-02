@@ -66,8 +66,15 @@ class LanTransferTransport(
     val networkScope: LanNetworkScope,
     private val allowLoopbackForTesting: Boolean = false,
     private val coroutineScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    customNsdDiscoveryAdapter: dev.glide.transport.lan.discovery.NsdDiscoveryAdapter? = null
+    customNsdDiscoveryAdapter: dev.glide.transport.lan.discovery.NsdDiscoveryAdapter? = null,
+    private val inboundStreamSilenceTimeoutMs: Long = DEFAULT_INBOUND_STREAM_SILENCE_TIMEOUT_MS,
+    private val inboundStreamWatchdogPollMs: Long = DEFAULT_INBOUND_STREAM_WATCHDOG_POLL_MS
 ) : TransferTransport, AuthenticatedChannelContextProvider, Closeable {
+
+    companion object {
+        const val DEFAULT_INBOUND_STREAM_SILENCE_TIMEOUT_MS = 15_000L
+        const val DEFAULT_INBOUND_STREAM_WATCHDOG_POLL_MS = 2_000L
+    }
 
     val nsdDiscoveryAdapter: dev.glide.transport.lan.discovery.NsdDiscoveryAdapter? =
         customNsdDiscoveryAdapter ?: networkScope.context?.let { ctx ->
@@ -126,6 +133,13 @@ class LanTransferTransport(
         val bootstrapRole: String
     )
 
+    data class TrustedCandidateEndpoint(
+        val endpoint: dev.glide.core.pairing.LanEndpoint,
+        val expectedPresenceId: String? = null,
+        val isSavedEndpoint: Boolean = false,
+        val displayNameMatched: Boolean = true
+    )
+
     data class PendingTrustedPeer(
         val expectedFingerprintHex: String,
         val expectedPublicKeyDerHex: String,
@@ -133,7 +147,8 @@ class LanTransferTransport(
         val endpoints: List<dev.glide.core.pairing.LanEndpoint>,
         val localIdentityPublicKeyDer: ByteArray,
         val expectedPresenceId: String? = null,
-        val resume: TrustedResumeOpening? = null
+        val resume: TrustedResumeOpening? = null,
+        val candidates: List<TrustedCandidateEndpoint> = emptyList()
     )
 
     data class TrustedResumeOpening(
@@ -670,128 +685,219 @@ class LanTransferTransport(
         trustedPeer: PendingTrustedPeer,
         localDeviceName: String
     ) {
-        if (trustedPeer.endpoints.isEmpty()) {
+        val candidateList = if (trustedPeer.candidates.isNotEmpty()) {
+            trustedPeer.candidates
+        } else {
+            trustedPeer.endpoints.map { endpoint ->
+                TrustedCandidateEndpoint(
+                    endpoint = endpoint,
+                    expectedPresenceId = trustedPeer.expectedPresenceId,
+                    isSavedEndpoint = false,
+                    displayNameMatched = true
+                )
+            }
+        }
+        if (candidateList.isEmpty()) {
             throw IOException("Couldn’t reach this device — check the local network")
         }
 
-        var sslSocket: SSLSocket? = null
-        for (endpoint in trustedPeer.endpoints) {
-            try {
-                val inetAddress = InetAddress.getByName(endpoint.address)
-                val subnets = (networkScope.networkState.value as? LanNetworkState.Available)?.subnets
-                    ?: emptyList()
-                val addressResult = dev.glide.transport.lan.network.LanAddressValidator.validateAddress(
-                    address = inetAddress,
-                    activeSubnets = subnets,
-                    allowLoopbackForTesting = allowLoopbackForTesting
-                )
-                if (addressResult !is dev.glide.transport.lan.network.LanAddressValidationResult.Valid) {
-                    continue
-                }
-                sslSocket = connector.connect(
-                    address = inetAddress,
-                    port = endpoint.port,
-                    expectedSpkiSha256Hex = null
-                )
-                break
+        val subnets = (networkScope.networkState.value as? LanNetworkState.Available)?.subnets
+            ?: emptyList()
+        val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+
+        var sawBusy = false
+        var sawIdentityChanged = false
+        var sawSameNameMismatch = false
+
+        for (candidate in candidateList) {
+            val endpoint = candidate.endpoint
+            val inetAddress = try {
+                InetAddress.getByName(endpoint.address)
             } catch (_: Throwable) {
-                // try next endpoint
+                continue
             }
-        }
-
-        if (sslSocket == null) {
-            throw IOException("Couldn’t reach this device — check the local network")
-        }
-
-        val inputStream = sslSocket.inputStream
-        val outputStream = sslSocket.outputStream
-
-        try {
-            val serverCert = sslSocket.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
-                ?: throw IOException("Identity changed — pair again")
-            val serverSpkiHex = dev.glide.transport.lan.tls.PinnedTrustManager.computeSpkiSha256Hex(serverCert)
-
-            outputStream.write(dev.glide.core.pairing.Profile2Constants.GLD2_MAGIC_BYTES)
-            outputStream.flush()
-
-            val senderSessionId = UUID.randomUUID().toString().lowercase()
-            val nonceBytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-            val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
-            val open = dev.glide.core.pairing.Profile2Message.SessionOpen(
-                sessionId = senderSessionId,
-                purpose = if (trustedPeer.resume == null) dev.glide.core.pairing.Profile2Constants.PURPOSE_TRUSTED_SEND
-                    else dev.glide.core.pairing.Profile2Constants.PURPOSE_TRUSTED_RESUME,
-                authMethod = dev.glide.core.pairing.Profile2Constants.AUTH_METHOD_IDENTITY_V1,
-                initiatorNonce = encoder.encodeToString(nonceBytes),
-                initiatorDeviceName = localDeviceName,
-                initiatorPlatform = "android",
-                initiatorIdentityPublicKey = encoder.encodeToString(trustedPeer.localIdentityPublicKeyDer),
-                expectedPresenceId = trustedPeer.expectedPresenceId,
-                expectedPeerIdentityFingerprint = trustedPeer.expectedFingerprintHex,
-                originalSessionId = trustedPeer.resume?.originalSessionId,
-                initiatorRole = trustedPeer.resume?.initiatorRole,
-                resumeManifestDigest = trustedPeer.resume?.manifestDigest
+            val addressResult = dev.glide.transport.lan.network.LanAddressValidator.validateAddress(
+                address = inetAddress,
+                activeSubnets = subnets,
+                allowLoopbackForTesting = allowLoopbackForTesting
             )
-            dev.glide.core.pairing.Profile2WireCodec.writeMessage(outputStream, open)
-
-            val ack = dev.glide.core.pairing.Profile2WireCodec.readMessage(inputStream)
-                as? dev.glide.core.pairing.Profile2Message.SessionOpenAck
-                ?: throw IOException("Identity changed — pair again")
-
-            if (ack.sessionId != senderSessionId) {
-                throw IOException("Identity changed — pair again")
+            if (addressResult !is dev.glide.transport.lan.network.LanAddressValidationResult.Valid) {
+                continue
             }
 
-            if (!ack.accepted) {
-                val mapped = when (ack.errorCode) {
-                    dev.glide.core.pairing.Profile2Constants.ERROR_BUSY -> "This device is busy — try again"
-                    dev.glide.core.pairing.Profile2Constants.ERROR_EXPIRED -> "Code expired — get a new code"
-                    dev.glide.core.pairing.Profile2Constants.ERROR_UNSUPPORTED_VERSION -> "This device cannot resume the accepted batch"
-                    else -> "Identity changed — pair again"
+            var attemptPresenceId: String? = candidate.expectedPresenceId
+            var retriedWithoutPresence = false
+
+            while (true) {
+                val sslSocket = try {
+                    connector.connect(
+                        address = inetAddress,
+                        port = endpoint.port,
+                        expectedSpkiSha256Hex = null
+                    )
+                } catch (_: Throwable) {
+                    break
                 }
-                throw IOException(mapped)
+
+                var handedOff = false
+                try {
+                    val inputStream = sslSocket.inputStream
+                    val outputStream = sslSocket.outputStream
+
+                    val serverCert = sslSocket.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
+                    if (serverCert == null) {
+                        if (candidate.isSavedEndpoint) sawIdentityChanged = true
+                        else if (candidate.displayNameMatched) sawSameNameMismatch = true
+                        break
+                    }
+                    val serverSpkiHex = dev.glide.transport.lan.tls.PinnedTrustManager.computeSpkiSha256Hex(serverCert)
+
+                    outputStream.write(dev.glide.core.pairing.Profile2Constants.GLD2_MAGIC_BYTES)
+                    outputStream.flush()
+
+                    val senderSessionId = UUID.randomUUID().toString().lowercase()
+                    val nonceBytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                    val open = dev.glide.core.pairing.Profile2Message.SessionOpen(
+                        sessionId = senderSessionId,
+                        purpose = if (trustedPeer.resume == null) dev.glide.core.pairing.Profile2Constants.PURPOSE_TRUSTED_SEND
+                            else dev.glide.core.pairing.Profile2Constants.PURPOSE_TRUSTED_RESUME,
+                        authMethod = dev.glide.core.pairing.Profile2Constants.AUTH_METHOD_IDENTITY_V1,
+                        initiatorNonce = encoder.encodeToString(nonceBytes),
+                        initiatorDeviceName = localDeviceName,
+                        initiatorPlatform = "android",
+                        initiatorIdentityPublicKey = encoder.encodeToString(trustedPeer.localIdentityPublicKeyDer),
+                        expectedPresenceId = attemptPresenceId,
+                        expectedPeerIdentityFingerprint = trustedPeer.expectedFingerprintHex,
+                        originalSessionId = trustedPeer.resume?.originalSessionId,
+                        initiatorRole = trustedPeer.resume?.initiatorRole,
+                        resumeManifestDigest = trustedPeer.resume?.manifestDigest
+                    )
+                    dev.glide.core.pairing.Profile2WireCodec.writeMessage(outputStream, open)
+
+                    val ack = dev.glide.core.pairing.Profile2WireCodec.readMessage(inputStream)
+                        as? dev.glide.core.pairing.Profile2Message.SessionOpenAck
+                    if (ack == null || ack.sessionId != senderSessionId) {
+                        if (candidate.isSavedEndpoint) sawIdentityChanged = true
+                        else if (candidate.displayNameMatched) sawSameNameMismatch = true
+                        break
+                    }
+
+                    val responderKeyBytes = ack.responderIdentityPublicKey
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { runCatching { java.util.Base64.getUrlDecoder().decode(it) }.getOrNull() }
+                    val responderFp = responderKeyBytes?.let {
+                        runCatching { dev.glide.core.identity.PeerIdentityVerifier.deriveFingerprint(it) }.getOrNull()
+                    }
+                    val responderPubHex = responderKeyBytes?.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                    val responderMatchesExpectedFp =
+                        responderFp != null && responderFp == trustedPeer.expectedFingerprintHex
+
+                    if (!ack.accepted) {
+                        if (ack.errorCode == dev.glide.core.pairing.Profile2Constants.ERROR_STALE_PRESENCE) {
+                            if (attemptPresenceId != null && !retriedWithoutPresence) {
+                                retriedWithoutPresence = true
+                                attemptPresenceId = null
+                                continue
+                            }
+                            break
+                        }
+                        when (ack.errorCode) {
+                            dev.glide.core.pairing.Profile2Constants.ERROR_BUSY -> {
+                                if (responderMatchesExpectedFp || candidate.isSavedEndpoint || candidate.displayNameMatched) {
+                                    sawBusy = true
+                                }
+                                break
+                            }
+                            dev.glide.core.pairing.Profile2Constants.ERROR_EXPIRED -> {
+                                if (responderMatchesExpectedFp) {
+                                    throw IOException("Code expired — get a new code")
+                                }
+                                break
+                            }
+                            dev.glide.core.pairing.Profile2Constants.ERROR_UNSUPPORTED_VERSION -> {
+                                if (responderMatchesExpectedFp || candidate.isSavedEndpoint) {
+                                    throw IOException("This device cannot resume the accepted batch")
+                                }
+                                break
+                            }
+                            else -> {
+                                if (responderMatchesExpectedFp ||
+                                    candidate.isSavedEndpoint ||
+                                    (responderFp == null && candidate.displayNameMatched && candidateList.size == 1)
+                                ) {
+                                    sawIdentityChanged = true
+                                }
+                                break
+                            }
+                        }
+                    }
+
+                    if (!responderMatchesExpectedFp || responderPubHex != trustedPeer.expectedPublicKeyDerHex) {
+                        if (candidate.isSavedEndpoint) {
+                            sawIdentityChanged = true
+                        } else if (candidate.displayNameMatched) {
+                            sawSameNameMismatch = true
+                        }
+                        break
+                    }
+
+                    val writer = LanRecordWriter(outputStream, coalesceDataWrites = true)
+                    val peerDevice = PeerDevice(
+                        id = peerId,
+                        displayName = ack.responderDeviceName ?: trustedPeer.displayName
+                    )
+
+                    sslSocket.soTimeout = 0
+                    val readerJob = coroutineScope.launch(start = CoroutineStart.LAZY) {
+                        readLoop(peerId, sslSocket, inputStream)
+                    }
+
+                    activeConnections[peerId] = ActiveConnection(
+                        peerId = peerId,
+                        socket = sslSocket,
+                        writer = writer,
+                        readerJob = readerJob,
+                        channelContext = AuthenticatedChannelContext(
+                            sessionId = SessionId(senderSessionId),
+                            channelBindingHex = serverSpkiHex
+                        ),
+                        trustedPeerFingerprintHex = trustedPeer.expectedFingerprintHex,
+                        resume = trustedPeer.resume
+                    )
+                    handedOff = true
+                    readerJob.start()
+                    _connectionEvents.emit(ConnectionEvent.Connected(peerDevice))
+                    return
+                } catch (e: IOException) {
+                    if (e.message == "Code expired — get a new code" ||
+                        e.message == "This device cannot resume the accepted batch"
+                    ) {
+                        throw e
+                    }
+                    if (handedOff) throw e
+                    if (candidate.isSavedEndpoint) sawIdentityChanged = true
+                    else if (candidate.displayNameMatched) sawSameNameMismatch = true
+                    break
+                } catch (e: Throwable) {
+                    if (handedOff) throw e
+                    if (candidate.isSavedEndpoint) sawIdentityChanged = true
+                    else if (candidate.displayNameMatched) sawSameNameMismatch = true
+                    break
+                } finally {
+                    if (!handedOff) {
+                        runCatching { sslSocket.close() }
+                    }
+                }
             }
-
-            val responderSpki = java.util.Base64.getUrlDecoder().decode(ack.responderIdentityPublicKey ?: "")
-            val responderFp = dev.glide.core.identity.PeerIdentityVerifier.deriveFingerprint(responderSpki)
-            val responderPubHex = responderSpki.joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            if (responderFp != trustedPeer.expectedFingerprintHex ||
-                responderPubHex != trustedPeer.expectedPublicKeyDerHex
-            ) {
-                throw IOException("Identity changed — pair again")
-            }
-
-            val writer = LanRecordWriter(outputStream, coalesceDataWrites = true)
-            val peerDevice = PeerDevice(
-                id = peerId,
-                displayName = ack.responderDeviceName ?: trustedPeer.displayName
-            )
-
-            sslSocket.soTimeout = 0
-            val readerJob = coroutineScope.launch(start = CoroutineStart.LAZY) {
-                readLoop(peerId, sslSocket, inputStream)
-            }
-
-            activeConnections[peerId] = ActiveConnection(
-                peerId = peerId,
-                socket = sslSocket,
-                writer = writer,
-                readerJob = readerJob,
-                channelContext = AuthenticatedChannelContext(
-                    sessionId = SessionId(senderSessionId),
-                    channelBindingHex = serverSpkiHex
-                ),
-                trustedPeerFingerprintHex = trustedPeer.expectedFingerprintHex,
-                resume = trustedPeer.resume
-            )
-
-            readerJob.start()
-
-            _connectionEvents.emit(ConnectionEvent.Connected(peerDevice))
-        } catch (e: Throwable) {
-            try { sslSocket.close() } catch (_: Exception) {}
-            throw e
         }
+
+        val failureMessage = when {
+            sawBusy -> "This device is busy — try again"
+            sawIdentityChanged -> "Identity changed — pair again"
+            sawSameNameMismatch -> "Could not verify ${trustedPeer.displayName} — check that Glide is open on the paired device"
+            else -> "Couldn’t reach this device — check the local network"
+        }
+        throw IOException(failureMessage)
     }
 
     override fun authenticatedChannelContext(
@@ -851,13 +957,22 @@ class LanTransferTransport(
     override suspend fun disconnect(peerId: PeerId) {
         val connection = activeConnections.remove(peerId)
         if (connection != null) {
-            connection.readerJob.cancel()
-            try { connection.socket.close() } catch (_: Exception) {}
             if (inboundAcceptedSocket === connection.socket) {
                 inboundAcceptedSocket = null
                 inboundSessionReserved.set(false)
             }
+            connection.readerJob.cancel()
+            // Fail active inbound pipes and emit Disconnected BEFORE closing SSLSocket so
+            // JSSE/Conscrypt SSLSocket.close() read-lock contention can never stall teardown
+            // or leave the receiver returning ERROR_BUSY on Resume.
+            streamBridge.failActiveInboundStreams(peerId, IOException("Peer disconnected"))
+            _connectionEvents.emit(ConnectionEvent.Disconnected(peerId))
+            coroutineScope.launch(Dispatchers.IO) {
+                runCatching { connection.socket.close() }
+            }
+            return
         }
+        streamBridge.failActiveInboundStreams(peerId, IOException("Peer disconnected"))
         _connectionEvents.emit(ConnectionEvent.Disconnected(peerId))
     }
 
@@ -867,9 +982,30 @@ class LanTransferTransport(
         inputStream: java.io.InputStream
     ) {
         val reader = BufferedLanRecordReader(inputStream)
+        val lastActivityNanos = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+        val silenceTimeoutNanos = inboundStreamSilenceTimeoutMs.coerceAtLeast(100L) * 1_000_000L
+        val pollMs = inboundStreamWatchdogPollMs.coerceAtLeast(50L)
+        val watchdog = coroutineScope.launch {
+            while (isActive && !socket.isClosed) {
+                kotlinx.coroutines.delay(pollMs)
+                if (streamBridge.hasActiveInboundStreams(peerId)) {
+                    val silentNanos = System.nanoTime() - lastActivityNanos.get()
+                    if (silentNanos >= silenceTimeoutNanos) {
+                        safeLogE("LanTransferTransport", "Inbound stream silent for ${silentNanos / 1_000_000L}ms; disconnecting stalled peer")
+                        disconnect(peerId)
+                        break
+                    }
+                } else {
+                    // Keep AwaitingConsent (up to 120s human approval) and idle periods exempt
+                    lastActivityNanos.set(System.nanoTime())
+                }
+            }
+        }
         try {
             while (coroutineScope.isActive && !socket.isClosed) {
-                when (val pooled = reader.readPooledRecord()) {
+                val pooled = reader.readPooledRecord()
+                lastActivityNanos.set(System.nanoTime())
+                when (pooled) {
                     is PooledLanRecord.OwnedData -> {
                         try {
                             streamBridge.handleIncomingData(
@@ -921,7 +1057,11 @@ class LanTransferTransport(
             if (!expectedClose) {
                 safeLogE("LanTransferTransport", "LAN read loop terminated (${e.javaClass.simpleName})")
             }
-            disconnect(peerId)
+            if (activeConnections.containsKey(peerId)) {
+                disconnect(peerId)
+            }
+        } finally {
+            watchdog.cancel()
         }
     }
 

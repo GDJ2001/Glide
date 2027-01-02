@@ -874,6 +874,39 @@ public sealed class DesktopTransferEngineTests : IDisposable
         Assert.Equal(payload, receivedBytes);
     }
 
+    [Fact]
+    public async Task TlsSocketConnection_AbortTransport_DeliversEofPromptly()
+    {
+        using var listener = new TlsSocketListener(0);
+        var client = new Glide.Transport.Sockets.TlsSocketClient();
+
+        var acceptTask = listener.AcceptConnectionAsync();
+        await using var senderConn = await client.ConnectAsync(
+            "127.0.0.1",
+            listener.BoundPort,
+            expectedSpkiSha256: null,
+            CancellationToken.None);
+        await using var receiverConn = await acceptTask;
+
+        // AbortTransport must queue a TCP FIN (Shutdown(Both)) so the remote peer unblocks promptly
+        // with EOF (0) or a transport close exception instead of hanging in ESTABLISHED.
+        senderConn.AbortTransport();
+
+        byte[] buf = new byte[64];
+        using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        bool terminatedPromptly;
+        try
+        {
+            int read = await receiverConn.TransportStream.ReadAsync(buf.AsMemory(), readCts.Token);
+            terminatedPromptly = read == 0;
+        }
+        catch (IOException)
+        {
+            terminatedPromptly = true;
+        }
+        Assert.True(terminatedPromptly);
+    }
+
     public void Dispose()
     {
         try
